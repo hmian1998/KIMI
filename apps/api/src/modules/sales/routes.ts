@@ -563,7 +563,7 @@ function buildDraftPrintBody(draft: DraftSaleWithRelations) {
       <tr><td class="label">Sub Total</td><td class="num">${Number(draft.subTotal).toFixed(2)}</td></tr>
       <tr><td class="label grand">Current Estimate</td><td class="num grand">${Number(draft.netTotal).toFixed(2)}</td></tr>
     </table>
-    <div class="print-note">Draft demand only. Inventory and accounts are posted only after final invoice confirmation.</div>
+    <div class="print-note">Draft — not yet an invoice. Inventory & accounts post on confirmation.</div>
   `;
 }
 
@@ -2572,7 +2572,6 @@ salesRouter.get(
           ? `Mechanic: ${sale.serviceJob?.assignedTo?.fullName ?? sale.serviceJob?.assignedTo?.username}`
           : '',
         sale.serviceJob?.odometerKm != null ? `Reading (KM): ${sale.serviceJob.odometerKm}` : '',
-        `Price Tier: ${sale.pricingMode}`,
         `Payment: ${sale.paymentMethod ?? 'N/A'}`,
         sale.manualBookNo && sale.manualPageNo ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo}` : '',
         `Paid: ${formatMoney(sale.paidTotal)}`,
@@ -2640,7 +2639,7 @@ salesRouter.get(
               }
             : null,
       qrValue,
-      qrCaption: 'Internal Tracking QR',
+      qrCaption: sale.shop.qrCaption?.trim() || 'Scan to Verify',
       trackingCode
     });
 

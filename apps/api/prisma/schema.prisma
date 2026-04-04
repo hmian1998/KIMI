@@ -254,6 +254,13 @@ enum CampaignDiscountType {
   FREE_SERVICE
 }
 
+enum CampaignStatus {
+  PENDING_APPROVAL
+  ACTIVE
+  REJECTED
+  INACTIVE
+}
+
 enum TreasuryMovementType {
   RECEIVE
   TRANSFER
@@ -292,6 +299,7 @@ model Shop {
   bankName           String?
   bankAccountName    String?
   bankAccountNumber  String?
+  qrCaption          String?
   supportsWholesalePricing Boolean          @default(false)
   supportsPurchasing Boolean                @default(true)
   supportsSales      Boolean                @default(true)
@@ -394,6 +402,7 @@ model User {
   financialTransactions  FinancialTransaction[] @relation("FinancialTxnCreatedBy")
   auditLogs              AuditLog[]
   createdServiceCampaigns    ServiceCampaign[]  @relation("ServiceCampaignCreatedBy")
+  approvedServiceCampaigns   ServiceCampaign[]  @relation("ServiceCampaignApprovedBy")
   createdInterShopRequests   InterShopRequest[] @relation("InterShopRequestCreatedBy")
   approvedInterShopRequests  InterShopRequest[] @relation("InterShopRequestApprovedBy")
   dispatchedInterShopRequests InterShopRequest[] @relation("InterShopRequestDispatchedBy")
@@ -1135,26 +1144,34 @@ model ServicePlatform {
 }
 
 model ServiceCampaign {
-  id             String               @id @default(uuid())
-  shopId         String
-  name           String
-  description    String?
-  discountType   CampaignDiscountType
-  discountValue  Decimal              @db.Decimal(5, 2)
-  serviceTypeId  String?
-  isActive       Boolean              @default(true)
-  startsAt       DateTime?
-  endsAt         DateTime?
-  createdById    String?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
-  shop           Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  serviceType    ServiceType?         @relation(fields: [serviceTypeId], references: [id], onDelete: SetNull)
-  createdBy      User?                @relation("ServiceCampaignCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
-  sales          Sale[]
+  id                  String               @id @default(uuid())
+  shopId              String
+  name                String
+  description         String?
+  discountType        CampaignDiscountType
+  discountValue       Decimal              @db.Decimal(5, 2)
+  maxCapAmount        Decimal?             @db.Decimal(12, 2)
+  serviceTypeId       String?
+  status              CampaignStatus       @default(PENDING_APPROVAL)
+  approvalNotes       String?
+  approvedById        String?
+  approvedAt          DateTime?
+  sourceCampaignId    String?
+  startsAt            DateTime?
+  endsAt              DateTime?
+  createdById         String?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  shop                Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  serviceType         ServiceType?         @relation(fields: [serviceTypeId], references: [id], onDelete: SetNull)
+  createdBy           User?                @relation("ServiceCampaignCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy          User?                @relation("ServiceCampaignApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  sales               Sale[]
+  copies              ServiceCampaign[]    @relation("CampaignCopies")
+  sourceCampaign      ServiceCampaign?     @relation("CampaignCopies", fields: [sourceCampaignId], references: [id], onDelete: SetNull)
 
   @@unique([shopId, name])
-  @@index([shopId, isActive])
+  @@index([shopId, status])
 }
 
 model ServiceJobItem {

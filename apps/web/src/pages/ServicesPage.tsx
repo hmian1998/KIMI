@@ -405,6 +405,7 @@ interface ServiceModalFeedback {
 }
 
 type CampaignDiscountType = 'FLAT_PERCENT' | 'LABOUR_PERCENT' | 'PARTS_PERCENT' | 'FREE_SERVICE';
+type CampaignStatus = 'PENDING_APPROVAL' | 'ACTIVE' | 'REJECTED' | 'INACTIVE';
 
 interface ServiceCampaign {
   id: string;
@@ -413,13 +414,19 @@ interface ServiceCampaign {
   description?: string | null;
   discountType: CampaignDiscountType;
   discountValue: number | string;
+  maxCapAmount?: number | string | null;
   serviceTypeId?: string | null;
   serviceType?: { id: string; name: string } | null;
-  isActive: boolean;
+  status: CampaignStatus;
+  approvalNotes?: string | null;
+  approvedBy?: { id: string; fullName: string } | null;
+  approvedAt?: string | null;
+  sourceCampaignId?: string | null;
   startsAt?: string | null;
   endsAt?: string | null;
   createdBy?: { id: string; fullName: string } | null;
   createdAt: string;
+  _count?: { sales: number };
 }
 
 function normalizeVehicleIdentity(value?: string | null): string {
@@ -590,8 +597,16 @@ export function ServicesPage() {
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [campaignModalSubmitting, setCampaignModalSubmitting] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<ServiceCampaign | null>(null);
-  const [campaignIncludeInactive, setCampaignIncludeInactive] = useState(false);
+  const [campaignIncludeAll, setCampaignIncludeAll] = useState(true);
   const [billingCampaignId, setBillingCampaignId] = useState<string | null>(null);
+  const [campaignCopyModalOpen, setCampaignCopyModalOpen] = useState(false);
+  const [campaignCopyTarget, setCampaignCopyTarget] = useState<ServiceCampaign | null>(null);
+  const [campaignCopyShopId, setCampaignCopyShopId] = useState<string>('');
+  const [campaignCopySubmitting, setCampaignCopySubmitting] = useState(false);
+  const [campaignReviewTarget, setCampaignReviewTarget] = useState<ServiceCampaign | null>(null);
+  const [campaignReviewNotes, setCampaignReviewNotes] = useState('');
+  const [campaignReviewModalOpen, setCampaignReviewModalOpen] = useState(false);
+  const [campaignReviewSubmitting, setCampaignReviewSubmitting] = useState(false);
   const [campaignForm] = Form.useForm();
   const duplicatePartPromptResolverRef = useRef<((value: boolean) => void) | null>(null);
   const assignedAnimationTimerRef = useRef<number | null>(null);
@@ -726,12 +741,12 @@ export function ServicesPage() {
     }
   }, [activeServiceTab, selectedShopId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadCampaigns = useCallback(async (includeInactive?: boolean) => {
+  const loadCampaigns = useCallback(async (includeAll?: boolean) => {
     if (!selectedShopId) return;
     setCampaignsLoading(true);
     try {
       const res = await api.get('/service-campaigns', {
-        params: { shopId: selectedShopId, includeInactive: includeInactive ?? campaignIncludeInactive }
+        params: { shopId: selectedShopId, includeAll: includeAll ?? campaignIncludeAll }
       });
       setCampaigns(res.data);
     } catch {
@@ -739,7 +754,7 @@ export function ServicesPage() {
     } finally {
       setCampaignsLoading(false);
     }
-  }, [selectedShopId, campaignIncludeInactive]);
+  }, [selectedShopId, campaignIncludeAll]);
 
   const load = useCallback(async () => {
     if (!selectedShopId) {
@@ -2827,6 +2842,7 @@ export function ServicesPage() {
         description: campaign.description ?? '',
         discountType: campaign.discountType,
         discountValue: Number(campaign.discountValue),
+        maxCapAmount: campaign.maxCapAmount != null ? Number(campaign.maxCapAmount) : undefined,
         serviceTypeId: campaign.serviceTypeId ?? undefined,
         startsAt: campaign.startsAt ? dayjs(campaign.startsAt).format('YYYY-MM-DDTHH:mm') : '',
         endsAt: campaign.endsAt ? dayjs(campaign.endsAt).format('YYYY-MM-DDTHH:mm') : ''
@@ -2879,12 +2895,74 @@ export function ServicesPage() {
     }
   };
 
-  const toggleCampaign = async (campaign: ServiceCampaign) => {
+  const deactivateCampaign = async (campaign: ServiceCampaign) => {
     try {
-      await api.patch(`/service-campaigns/${campaign.id}/toggle`);
-      await loadCampaigns(campaignIncludeInactive);
+      await api.patch(`/service-campaigns/${campaign.id}/deactivate`);
+      message.success('Campaign deactivated');
+      await loadCampaigns();
     } catch (error: unknown) {
-      message.error(getApiErrorMessage(error, 'Failed to toggle campaign'));
+      message.error(getApiErrorMessage(error, 'Failed to deactivate campaign'));
+    }
+  };
+
+  const reactivateCampaign = async (campaign: ServiceCampaign) => {
+    try {
+      await api.patch(`/service-campaigns/${campaign.id}/reactivate`);
+      message.success('Campaign reactivated');
+      await loadCampaigns();
+    } catch (error: unknown) {
+      message.error(getApiErrorMessage(error, 'Failed to reactivate campaign'));
+    }
+  };
+
+  const openCampaignReview = (campaign: ServiceCampaign) => {
+    setCampaignReviewTarget(campaign);
+    setCampaignReviewNotes('');
+    setCampaignReviewModalOpen(true);
+  };
+
+  const submitCampaignReview = async (decision: 'APPROVE' | 'REJECT') => {
+    if (!campaignReviewTarget) return;
+    setCampaignReviewSubmitting(true);
+    try {
+      await api.patch(`/service-campaigns/${campaignReviewTarget.id}/review`, {
+        decision,
+        approvalNotes: campaignReviewNotes || undefined
+      });
+      message.success(`Campaign ${decision === 'APPROVE' ? 'approved' : 'rejected'}`);
+      setCampaignReviewModalOpen(false);
+      setCampaignReviewTarget(null);
+      await loadCampaigns();
+    } catch (error: unknown) {
+      message.error(getApiErrorMessage(error, 'Failed to submit review'));
+    } finally {
+      setCampaignReviewSubmitting(false);
+    }
+  };
+
+  const openCampaignCopy = (campaign: ServiceCampaign) => {
+    setCampaignCopyTarget(campaign);
+    setCampaignCopyShopId('');
+    setCampaignCopyModalOpen(true);
+  };
+
+  const submitCampaignCopy = async () => {
+    if (!campaignCopyTarget || !campaignCopyShopId) {
+      message.error('Select a target shop');
+      return;
+    }
+    setCampaignCopySubmitting(true);
+    try {
+      await api.post(`/service-campaigns/${campaignCopyTarget.id}/copy`, {
+        targetShopId: campaignCopyShopId
+      });
+      message.success('Campaign copied — awaiting admin approval in target shop');
+      setCampaignCopyModalOpen(false);
+      setCampaignCopyTarget(null);
+    } catch (error: unknown) {
+      message.error(getApiErrorMessage(error, 'Failed to copy campaign'));
+    } finally {
+      setCampaignCopySubmitting(false);
     }
   };
 
@@ -2892,7 +2970,7 @@ export function ServicesPage() {
     try {
       await api.delete(`/service-campaigns/${campaign.id}`);
       message.success('Campaign deleted');
-      await loadCampaigns(campaignIncludeInactive);
+      await loadCampaigns();
     } catch (error: unknown) {
       message.error(getApiErrorMessage(error, 'Failed to delete campaign'));
     }
@@ -5285,13 +5363,13 @@ export function ServicesPage() {
                           extra={
                             <Space>
                               <Checkbox
-                                checked={campaignIncludeInactive}
+                                checked={campaignIncludeAll}
                                 onChange={(e) => {
-                                  setCampaignIncludeInactive(e.target.checked);
+                                  setCampaignIncludeAll(e.target.checked);
                                   loadCampaigns(e.target.checked);
                                 }}
                               >
-                                Show inactive
+                                Show all statuses
                               </Checkbox>
                               <Button type="primary" onClick={() => openCampaignModal()}>
                                 New Campaign
@@ -5303,8 +5381,8 @@ export function ServicesPage() {
                             type="info"
                             showIcon
                             style={{ marginBottom: 12 }}
-                            message="Campaign discounts"
-                            description="Create campaigns here. When billing a service job, the billing staff can select an active campaign to apply the discount automatically."
+                            message="Campaign workflow"
+                            description="Manager creates → System Admin approves. Only ACTIVE campaigns appear in billing. System Admin can deactivate, reactivate, or copy to other shops."
                           />
                           <Table<ServiceCampaign>
                             rowKey="id"
@@ -5317,77 +5395,105 @@ export function ServicesPage() {
                               {
                                 title: 'Name',
                                 dataIndex: 'name',
-                                render: (name: string, row) => (
+                                render: (name: string, row: ServiceCampaign) => (
                                   <Space direction="vertical" size={0}>
                                     <Typography.Text strong>{name}</Typography.Text>
                                     {row.description ? (
                                       <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.description}</Typography.Text>
                                     ) : null}
+                                    {row.sourceCampaignId ? <Tag color="cyan" style={{ fontSize: 11 }}>Copied</Tag> : null}
                                   </Space>
                                 )
                               },
                               {
                                 title: 'Discount',
+                                width: 200,
                                 render: (_: unknown, row: ServiceCampaign) => (
-                                  <Tag color="volcano">{campaignDiscountLabel(row)}</Tag>
-                                ),
-                                width: 200
+                                  <Space direction="vertical" size={0}>
+                                    <Tag color="volcano">{campaignDiscountLabel(row)}</Tag>
+                                    {row.maxCapAmount != null && Number(row.maxCapAmount) > 0 ? (
+                                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                                        Max cap: {Number(row.maxCapAmount).toFixed(2)}
+                                      </Typography.Text>
+                                    ) : null}
+                                  </Space>
+                                )
                               },
                               {
                                 title: 'Applies To',
+                                width: 150,
                                 render: (_: unknown, row: ServiceCampaign) =>
                                   row.serviceType ? (
                                     <Tag color="geekblue">{row.serviceType.name}</Tag>
                                   ) : (
                                     <Typography.Text type="secondary">All jobs</Typography.Text>
-                                  ),
-                                width: 160
+                                  )
                               },
                               {
                                 title: 'Valid Period',
+                                width: 180,
                                 render: (_: unknown, row: ServiceCampaign) => {
                                   if (!row.startsAt && !row.endsAt) return <Typography.Text type="secondary">Always</Typography.Text>;
-                                  const start = row.startsAt ? dayjs(row.startsAt).format('DD MMM YYYY') : '—';
-                                  const end = row.endsAt ? dayjs(row.endsAt).format('DD MMM YYYY') : '—';
+                                  const start = row.startsAt ? dayjs(row.startsAt).format('DD MMM YY') : '—';
+                                  const end = row.endsAt ? dayjs(row.endsAt).format('DD MMM YY') : '—';
                                   return <Typography.Text>{start} → {end}</Typography.Text>;
-                                },
-                                width: 200
+                                }
                               },
                               {
                                 title: 'Status',
-                                dataIndex: 'isActive',
-                                width: 100,
-                                render: (isActive: boolean) => (
-                                  <Tag color={isActive ? 'green' : 'default'}>{isActive ? 'Active' : 'Inactive'}</Tag>
-                                )
+                                width: 150,
+                                render: (_: unknown, row: ServiceCampaign) => {
+                                  const colorMap: Record<CampaignStatus, string> = {
+                                    ACTIVE: 'green',
+                                    PENDING_APPROVAL: 'gold',
+                                    REJECTED: 'red',
+                                    INACTIVE: 'default'
+                                  };
+                                  return (
+                                    <Space direction="vertical" size={0}>
+                                      <Tag color={colorMap[row.status]}>{row.status.replace('_', ' ')}</Tag>
+                                      {row.approvalNotes ? (
+                                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>{row.approvalNotes}</Typography.Text>
+                                      ) : null}
+                                    </Space>
+                                  );
+                                }
                               },
                               {
                                 title: 'Actions',
-                                width: 180,
+                                width: 280,
                                 render: (_: unknown, row: ServiceCampaign) => (
-                                  <Space size={4}>
+                                  <Space size={4} wrap>
                                     <Button size="small" onClick={() => openCampaignModal(row)}>Edit</Button>
-                                    <Button
-                                      size="small"
-                                      onClick={() => toggleCampaign(row)}
-                                    >
-                                      {row.isActive ? 'Deactivate' : 'Activate'}
-                                    </Button>
-                                    <Button
-                                      size="small"
-                                      danger
-                                      onClick={() =>
-                                        Modal.confirm({
-                                          title: `Delete "${row.name}"?`,
-                                          content: 'This cannot be undone. If the campaign has been used in invoices, deletion will be blocked.',
-                                          okText: 'Delete',
-                                          okButtonProps: { danger: true },
-                                          onOk: () => deleteCampaign(row)
-                                        })
-                                      }
-                                    >
-                                      Delete
-                                    </Button>
+                                    {isSystemAdmin && row.status === 'PENDING_APPROVAL' ? (
+                                      <Button size="small" type="primary" onClick={() => openCampaignReview(row)}>Review</Button>
+                                    ) : null}
+                                    {isSystemAdmin && row.status === 'ACTIVE' ? (
+                                      <Button size="small" onClick={() => deactivateCampaign(row)}>Deactivate</Button>
+                                    ) : null}
+                                    {isSystemAdmin && row.status === 'INACTIVE' ? (
+                                      <Button size="small" onClick={() => reactivateCampaign(row)}>Reactivate</Button>
+                                    ) : null}
+                                    {isSystemAdmin ? (
+                                      <Button size="small" onClick={() => openCampaignCopy(row)}>Copy</Button>
+                                    ) : null}
+                                    {isSystemAdmin ? (
+                                      <Button
+                                        size="small"
+                                        danger
+                                        onClick={() =>
+                                          Modal.confirm({
+                                            title: `Delete "${row.name}"?`,
+                                            content: 'Only possible if the campaign has never been used in any invoice.',
+                                            okText: 'Delete',
+                                            okButtonProps: { danger: true },
+                                            onOk: () => deleteCampaign(row)
+                                          })
+                                        }
+                                      >
+                                        Delete
+                                      </Button>
+                                    ) : null}
                                   </Space>
                                 )
                               }
@@ -5591,7 +5697,7 @@ export function ServicesPage() {
                   value={billingCampaignId ?? undefined}
                   onChange={(value) => setBillingCampaignId(value ?? null)}
                   options={campaigns
-                    .filter((c) => c.isActive)
+                    .filter((c) => c.status === 'ACTIVE')
                     .map((c) => ({
                       value: c.id,
                       label: `${c.name} — ${campaignDiscountLabel(c)}`
@@ -7030,6 +7136,13 @@ export function ServicesPage() {
               options={types.map((t) => ({ value: t.id, label: t.name }))}
             />
           </Form.Item>
+          <Form.Item
+            name="maxCapAmount"
+            label="Maximum Discount Cap (optional)"
+            tooltip="Total discount will be capped at this amount. Leave blank for no cap."
+          >
+            <InputNumber min={0} step={100} style={{ width: '100%' }} placeholder="e.g. 500 — leave blank for unlimited" addonBefore="PKR" />
+          </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item name="startsAt" label="Starts At (optional)">
@@ -7043,6 +7156,94 @@ export function ServicesPage() {
             </Col>
           </Row>
         </Form>
+      </Modal>
+
+      {/* Campaign Review Modal — System Admin approve/reject */}
+      <Modal
+        open={campaignReviewModalOpen}
+        title={`Review Campaign — ${campaignReviewTarget?.name ?? ''}`}
+        onCancel={() => {
+          setCampaignReviewModalOpen(false);
+          setCampaignReviewTarget(null);
+          setCampaignReviewNotes('');
+        }}
+        footer={
+          <Space>
+            <Button
+              onClick={() => {
+                setCampaignReviewModalOpen(false);
+                setCampaignReviewTarget(null);
+                setCampaignReviewNotes('');
+              }}
+            >
+              Cancel
+            </Button>
+            <Button danger loading={campaignReviewSubmitting} onClick={() => void submitCampaignReview('REJECT')}>
+              Reject
+            </Button>
+            <Button type="primary" loading={campaignReviewSubmitting} onClick={() => void submitCampaignReview('APPROVE')}>
+              Approve &amp; Activate
+            </Button>
+          </Space>
+        }
+        width={480}
+        destroyOnClose
+      >
+        {campaignReviewTarget ? (
+          <Space direction="vertical" style={{ width: '100%' }}>
+            <Descriptions size="small" column={1} bordered>
+              <Descriptions.Item label="Type">{campaignReviewTarget.discountType.replace(/_/g, ' ')}</Descriptions.Item>
+              <Descriptions.Item label="Value">{campaignDiscountLabel(campaignReviewTarget)}</Descriptions.Item>
+              {campaignReviewTarget.maxCapAmount != null && Number(campaignReviewTarget.maxCapAmount) > 0 ? (
+                <Descriptions.Item label="Max Cap">PKR {Number(campaignReviewTarget.maxCapAmount).toFixed(2)}</Descriptions.Item>
+              ) : null}
+              {campaignReviewTarget.description ? (
+                <Descriptions.Item label="Description">{campaignReviewTarget.description}</Descriptions.Item>
+              ) : null}
+            </Descriptions>
+            <Form.Item label="Approval Notes (optional)" style={{ marginBottom: 0 }}>
+              <Input.TextArea
+                rows={3}
+                placeholder="Optional note for the campaign creator..."
+                value={campaignReviewNotes}
+                onChange={(e) => setCampaignReviewNotes(e.target.value)}
+              />
+            </Form.Item>
+          </Space>
+        ) : null}
+      </Modal>
+
+      {/* Campaign Copy Modal — copy to another shop */}
+      <Modal
+        open={campaignCopyModalOpen}
+        title={`Copy Campaign — ${campaignCopyTarget?.name ?? ''}`}
+        okText="Copy to Shop (Pending Approval)"
+        confirmLoading={campaignCopySubmitting}
+        onOk={() => void submitCampaignCopy()}
+        onCancel={() => {
+          setCampaignCopyModalOpen(false);
+          setCampaignCopyTarget(null);
+          setCampaignCopyShopId('');
+        }}
+        width={440}
+        destroyOnClose
+      >
+        <Space direction="vertical" style={{ width: '100%' }}>
+          <Typography.Text type="secondary">
+            The copied campaign will be created as <Tag color="gold">PENDING APPROVAL</Tag> in the target shop and must be approved by a System Admin before it becomes active.
+          </Typography.Text>
+          <Form.Item label="Target Shop" required style={{ marginBottom: 0 }}>
+            <Select
+              style={{ width: '100%' }}
+              placeholder="Select target shop"
+              value={campaignCopyShopId || undefined}
+              onChange={(value) => setCampaignCopyShopId(value)}
+              options={shops
+                .filter((s) => s.id !== selectedShopId)
+                .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+            />
+          </Form.Item>
+        </Space>
       </Modal>
     </>
   );

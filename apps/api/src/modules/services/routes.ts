@@ -4056,6 +4056,7 @@ servicesRouter.post(
       name: string;
       discountType: CampaignDiscountType;
       discountValue: number;
+      maxCapAmount: number | null;
       serviceTypeId: string | null;
     } | null = null;
 
@@ -4064,8 +4065,8 @@ servicesRouter.post(
       if (!campaign || campaign.shopId !== job.shopId) {
         throw new HttpError(404, 'Selected campaign not found in this shop.');
       }
-      if (!campaign.isActive) {
-        throw new HttpError(409, `Campaign "${campaign.name}" is no longer active.`);
+      if (campaign.status !== 'ACTIVE') {
+        throw new HttpError(409, `Campaign "${campaign.name}" is not active (status: ${campaign.status}).`);
       }
       const now = new Date();
       if (campaign.startsAt && campaign.startsAt > now) {
@@ -4079,6 +4080,7 @@ servicesRouter.post(
         name: campaign.name,
         discountType: campaign.discountType,
         discountValue: Number(campaign.discountValue),
+        maxCapAmount: campaign.maxCapAmount !== null ? Number(campaign.maxCapAmount) : null,
         serviceTypeId: campaign.serviceTypeId
       };
     }
@@ -4166,6 +4168,17 @@ servicesRouter.post(
           400,
           `${job.jobNo} has no issued part/service lines. Add at least one line before Save Bill & Print.`
         );
+      }
+
+      // Apply maxCapAmount: if total campaign discount exceeds cap, scale down proportionally
+      if (resolvedCampaign?.maxCapAmount !== null && resolvedCampaign?.maxCapAmount !== undefined) {
+        const totalDiscount = invoiceItems.reduce((sum, item) => sum + item.discount, 0);
+        if (totalDiscount > resolvedCampaign.maxCapAmount && totalDiscount > 0) {
+          const scale = resolvedCampaign.maxCapAmount / totalDiscount;
+          for (const item of invoiceItems) {
+            item.discount = Math.round(item.discount * scale * 100) / 100;
+          }
+        }
       }
 
       const invoiceGrandTotal = invoiceItems.reduce(
@@ -4304,7 +4317,7 @@ servicesRouter.get(
         { label: 'Grand Total', value: formatMoney(job.grandTotal), emphasize: true }
       ],
       qrValue,
-      qrCaption: 'Internal Tracking QR',
+      qrCaption: job.shop.qrCaption?.trim() || 'Scan to Verify',
       trackingCode
     });
 
