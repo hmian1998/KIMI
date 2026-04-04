@@ -247,6 +247,13 @@ enum DeleteRequestActionType {
   DELETED
 }
 
+enum CampaignDiscountType {
+  FLAT_PERCENT
+  LABOUR_PERCENT
+  PARTS_PERCENT
+  FREE_SERVICE
+}
+
 enum TreasuryMovementType {
   RECEIVE
   TRANSFER
@@ -338,6 +345,7 @@ model Shop {
   scrapCategories     ScrapCategory[]
   scrapLedgerEntries  ScrapLedgerEntry[]
   printLogs           PrintLog[]
+  serviceCampaigns    ServiceCampaign[]
 }
 
 model User {
@@ -385,6 +393,7 @@ model User {
   paidPayrolls           Payroll[]              @relation("PayrollPaidBy")
   financialTransactions  FinancialTransaction[] @relation("FinancialTxnCreatedBy")
   auditLogs              AuditLog[]
+  createdServiceCampaigns    ServiceCampaign[]  @relation("ServiceCampaignCreatedBy")
   createdInterShopRequests   InterShopRequest[] @relation("InterShopRequestCreatedBy")
   approvedInterShopRequests  InterShopRequest[] @relation("InterShopRequestApprovedBy")
   dispatchedInterShopRequests InterShopRequest[] @relation("InterShopRequestDispatchedBy")
@@ -894,6 +903,8 @@ model Sale {
   paidTotal        Decimal     @db.Decimal(12, 2)
   dueTotal         Decimal     @db.Decimal(12, 2)
   notes            String?
+  campaignId       String?
+  campaignNameSnapshot String?
   createdById      String?
   createdAt        DateTime    @default(now())
   updatedAt        DateTime    @updatedAt
@@ -902,6 +913,7 @@ model Sale {
   serviceJob       ServiceJob? @relation(fields: [serviceJobId], references: [id], onDelete: SetNull)
   servicePlatform  ServicePlatform? @relation("SaleServicePlatform", fields: [servicePlatformId], references: [id], onDelete: SetNull)
   onlineOrder      OnlineOrder? @relation(fields: [onlineOrderId], references: [id], onDelete: SetNull)
+  campaign         ServiceCampaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
   createdBy        User?       @relation("SaleCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
   items            SaleItem[]
   payments         SalePayment[]
@@ -1004,6 +1016,7 @@ model ServiceType {
   shop        Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
   bookings    ServiceBooking[]
   jobs        ServiceJob[]
+  campaigns   ServiceCampaign[]
 
   @@unique([shopId, name])
   @@index([shopId, isActive])
@@ -1119,6 +1132,29 @@ model ServicePlatform {
   @@unique([shopId, platformNo])
   @@index([shopId, status])
   @@index([assignedMechanicId])
+}
+
+model ServiceCampaign {
+  id             String               @id @default(uuid())
+  shopId         String
+  name           String
+  description    String?
+  discountType   CampaignDiscountType
+  discountValue  Decimal              @db.Decimal(5, 2)
+  serviceTypeId  String?
+  isActive       Boolean              @default(true)
+  startsAt       DateTime?
+  endsAt         DateTime?
+  createdById    String?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  shop           Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  serviceType    ServiceType?         @relation(fields: [serviceTypeId], references: [id], onDelete: SetNull)
+  createdBy      User?                @relation("ServiceCampaignCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  sales          Sale[]
+
+  @@unique([shopId, name])
+  @@index([shopId, isActive])
 }
 
 model ServiceJobItem {

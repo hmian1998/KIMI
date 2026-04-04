@@ -1,0 +1,50 @@
+import { Router } from 'express';
+import { authRouter } from '../modules/auth/routes.js';
+import { communicationsRouter } from '../modules/communications/routes.js';
+import { customersRouter } from '../modules/customers/routes.js';
+import { dashboardRouter } from '../modules/dashboard/routes.js';
+import { financeRouter } from '../modules/finance/routes.js';
+import { hrRouter } from '../modules/hr/routes.js';
+import { integrationsRouter } from '../modules/integrations/routes.js';
+import { inventoryRouter } from '../modules/inventory/routes.js';
+import { onlineRouter } from '../modules/online/routes.js';
+import { purchasesRouter } from '../modules/purchases/routes.js';
+import { printingRouter } from '../modules/printing/routes.js';
+import { reportsRouter } from '../modules/reports/routes.js';
+import { salesRouter } from '../modules/sales/routes.js';
+import { servicesRouter } from '../modules/services/routes.js';
+import { campaignsRouter } from '../modules/services/campaigns.js';
+import { settingsRouter } from '../modules/settings/routes.js';
+import { shopsRouter } from '../modules/shops/routes.js';
+import { suppliersRouter } from '../modules/suppliers/routes.js';
+import { transfersRouter } from '../modules/transfers/routes.js';
+import { usersRouter } from '../modules/users/routes.js';
+import { warrantiesRouter } from '../modules/warranties/routes.js';
+
+export const apiRouter = Router();
+
+apiRouter.get('/health', (_req, res) => {
+  res.json({ ok: true });
+});
+
+apiRouter.use('/auth', authRouter);
+apiRouter.use('/shops', shopsRouter);
+apiRouter.use('/users', usersRouter);
+apiRouter.use('/customers', customersRouter);
+apiRouter.use('/suppliers', suppliersRouter);
+apiRouter.use('/inventory', inventoryRouter);
+apiRouter.use('/transfers', transfersRouter);
+apiRouter.use('/purchases', purchasesRouter);
+apiRouter.use('/prints', printingRouter);
+apiRouter.use('/sales', salesRouter);
+apiRouter.use('/services', servicesRouter);
+apiRouter.use('/service-campaigns', campaignsRouter);
+apiRouter.use('/warranties', warrantiesRouter);
+apiRouter.use('/finance', financeRouter);
+apiRouter.use('/hr', hrRouter);
+apiRouter.use('/communications', communicationsRouter);
+apiRouter.use('/integrations', integrationsRouter);
+apiRouter.use('/online', onlineRouter);
+apiRouter.use('/reports', reportsRouter);
+apiRouter.use('/dashboard', dashboardRouter);
+apiRouter.use('/settings', settingsRouter);

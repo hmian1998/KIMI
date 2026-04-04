@@ -1,6 +1,7 @@
 import {
   AttendanceStatus,
   BookingStatus,
+  CampaignDiscountType,
   FinancialDirection,
   FinancialSource,
   InventoryTxnType,
@@ -158,7 +159,8 @@ const nillInvoiceSchema = z.object({
 });
 
 const serviceGenerateInvoiceSchema = z.object({
-  paymentMethod: z.enum(SALE_PAYMENT_METHODS).optional()
+  paymentMethod: z.enum(SALE_PAYMENT_METHODS).optional(),
+  campaignId: z.string().uuid().optional()
 });
 
 const initPlatformsSchema = z.object({
@@ -4026,7 +4028,7 @@ servicesRouter.post(
   validateBody(serviceGenerateInvoiceSchema),
   asyncHandler(async (req, res) => {
     assertCanFinalizeServiceBilling(req);
-    const { paymentMethod } = req.body as z.infer<typeof serviceGenerateInvoiceSchema>;
+    const { paymentMethod, campaignId } = req.body as z.infer<typeof serviceGenerateInvoiceSchema>;
     const job = await prisma.serviceJob.findUnique({
       where: { id: req.params.id },
       include: { items: true }
@@ -4046,6 +4048,39 @@ servicesRouter.post(
 
     if (job.status !== ServiceJobStatus.WAITING_BILL) {
       throw new HttpError(400, 'Complete inspection and move to waiting bill before saving bill');
+    }
+
+    // Validate campaign if provided
+    let resolvedCampaign: {
+      id: string;
+      name: string;
+      discountType: CampaignDiscountType;
+      discountValue: number;
+      serviceTypeId: string | null;
+    } | null = null;
+
+    if (campaignId) {
+      const campaign = await prisma.serviceCampaign.findUnique({ where: { id: campaignId } });
+      if (!campaign || campaign.shopId !== job.shopId) {
+        throw new HttpError(404, 'Selected campaign not found in this shop.');
+      }
+      if (!campaign.isActive) {
+        throw new HttpError(409, `Campaign "${campaign.name}" is no longer active.`);
+      }
+      const now = new Date();
+      if (campaign.startsAt && campaign.startsAt > now) {
+        throw new HttpError(409, `Campaign "${campaign.name}" has not started yet.`);
+      }
+      if (campaign.endsAt && campaign.endsAt < now) {
+        throw new HttpError(409, `Campaign "${campaign.name}" has already ended.`);
+      }
+      resolvedCampaign = {
+        id: campaign.id,
+        name: campaign.name,
+        discountType: campaign.discountType,
+        discountValue: Number(campaign.discountValue),
+        serviceTypeId: campaign.serviceTypeId
+      };
     }
 
     const sale = await prisma.$transaction(async (tx) => {
@@ -4093,12 +4128,34 @@ servicesRouter.post(
         )
         .map((item) => {
           const isWarrantyLine = Boolean(item.warrantySelected) && Number(item.warrantyMonths ?? 0) > 0;
+          const effectiveUnitPrice = isWarrantyLine ? 0 : Number(item.unitPrice);
+          const lineSubTotal = Number(item.quantity) * effectiveUnitPrice;
+
+          // Apply campaign discount per line
+          let lineDiscount = 0;
+          if (resolvedCampaign && effectiveUnitPrice > 0) {
+            const pct = resolvedCampaign.discountValue / 100;
+            const isLaborItem = item.itemType === 'LABOR';
+            const isPartItem = item.itemType === 'PART';
+
+            if (resolvedCampaign.discountType === CampaignDiscountType.FLAT_PERCENT) {
+              lineDiscount = Math.round(lineSubTotal * pct * 100) / 100;
+            } else if (resolvedCampaign.discountType === CampaignDiscountType.LABOUR_PERCENT && isLaborItem) {
+              lineDiscount = Math.round(lineSubTotal * pct * 100) / 100;
+            } else if (resolvedCampaign.discountType === CampaignDiscountType.PARTS_PERCENT && isPartItem) {
+              lineDiscount = Math.round(lineSubTotal * pct * 100) / 100;
+            } else if (resolvedCampaign.discountType === CampaignDiscountType.FREE_SERVICE && isLaborItem) {
+              // FREE_SERVICE: 100% off all labour (ignores discountValue)
+              lineDiscount = lineSubTotal;
+            }
+          }
+
           return {
             partId: item.partId ?? undefined,
             description: item.description,
             quantity: Number(item.quantity),
-            unitPrice: isWarrantyLine ? 0 : Number(item.unitPrice),
-            discount: 0,
+            unitPrice: effectiveUnitPrice,
+            discount: lineDiscount,
             warrantyMonths: item.warrantySelected ? Number(item.warrantyMonths ?? 0) : 0,
             warrantyProvider: item.warrantySelected ? item.warrantyProvider ?? undefined : undefined
           };
@@ -4112,7 +4169,7 @@ servicesRouter.post(
       }
 
       const invoiceGrandTotal = invoiceItems.reduce(
-        (sum, item) => sum + Number(item.quantity) * Number(item.unitPrice),
+        (sum, item) => sum + item.quantity * item.unitPrice - item.discount,
         0
       );
 
@@ -4130,6 +4187,8 @@ servicesRouter.post(
           servicePlatformNoSnapshot: platformSnapshot.servicePlatformNoSnapshot,
           servicePlatformNameSnapshot: platformSnapshot.servicePlatformNameSnapshot,
           paymentMethod,
+          campaignId: resolvedCampaign?.id,
+          campaignNameSnapshot: resolvedCampaign?.name,
           notes: `Service billing for ${job.jobNo}`,
           items: invoiceItems
         },

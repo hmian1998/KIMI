@@ -47,6 +47,8 @@ export interface CreateSaleInput {
   taxTotal?: number;
   paidTotal?: number;
   notes?: string;
+  campaignId?: string;
+  campaignNameSnapshot?: string;
   items: CreateSaleItemInput[];
 }
 
@@ -901,6 +903,8 @@ export async function createSaleFlow(
           servicePlatformNoSnapshot: input.servicePlatformNoSnapshot,
           servicePlatformNameSnapshot: input.servicePlatformNameSnapshot,
           onlineOrderId: input.onlineOrderId,
+          campaignId: input.campaignId ?? null,
+          campaignNameSnapshot: input.campaignNameSnapshot ?? null,
           invoiceNo,
           saleDate: new Date(),
           status: SaleStatus.CONFIRMED,
