@@ -75,6 +75,7 @@ interface VehicleModelRow {
 export function SettingsPage() {
   const { selectedShopId, shops: authShops, user } = useAuth();
   const isSystemAdmin = user?.roles.includes('System Admin') === true;
+  const canEditPricing = isSystemAdmin || (user?.permissions.includes('service.manage') === true);
 
   // ── Audit ─────────────────────────────────────────────────────────────────
   const [logs, setLogs] = useState<any[]>([]);
@@ -109,7 +110,7 @@ export function SettingsPage() {
   const [modelForm] = Form.useForm();
 
   // ── Active tab ────────────────────────────────────────────────────────────
-  const [activeTab, setActiveTab] = useState('shop-settings');
+  const [activeTab, setActiveTab] = useState(isSystemAdmin ? 'shop-settings' : 'pricing');
 
   const loadShops = async () => {
     setShopsLoading(true);
@@ -183,10 +184,8 @@ export function SettingsPage() {
   };
 
   useEffect(() => {
-    if (isSystemAdmin) {
-      void loadShops();
-      void loadVehicleModels();
-    }
+    if (isSystemAdmin) void loadShops();
+    if (canEditPricing) void loadVehicleModels();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -320,15 +319,15 @@ export function SettingsPage() {
     }
   };
 
-  if (!isSystemAdmin) {
+  if (!isSystemAdmin && !canEditPricing) {
     return (
       <>
         <Typography.Title level={3}>Settings</Typography.Title>
         <Alert
           type="warning"
           showIcon
-          message="System Admin access required"
-          description="Full platform settings, shop configuration, and audit logs are restricted to System Admin."
+          message="Access restricted"
+          description="You do not have permission to access any settings."
         />
       </>
     );
@@ -339,17 +338,19 @@ export function SettingsPage() {
   return (
     <>
       <Typography.Title level={3} style={{ marginBottom: 4 }}>
-        Super Admin Hub
+        {isSystemAdmin ? 'Super Admin Hub' : 'Service Pricing'}
       </Typography.Title>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
-        Full platform control — shop identities, printable content, service pricing, audit trail.
+        {isSystemAdmin
+          ? 'Full platform control — shop identities, printable content, service pricing, audit trail.'
+          : 'Configure model-wise service pricing for your shops.'}
       </Typography.Paragraph>
 
       <Tabs
         activeKey={activeTab}
         onChange={setActiveTab}
         items={[
-          {
+          ...(isSystemAdmin ? [{
             key: 'shop-settings',
             label: 'Shop Settings',
             children: (
@@ -421,7 +422,8 @@ export function SettingsPage() {
                 ))}
               </Card>
             )
-          },
+          }
+        ] : []),
           {
             key: 'pricing',
             label: 'Service Type Pricing',
@@ -526,7 +528,7 @@ export function SettingsPage() {
               </Row>
             )
           },
-          {
+          ...(isSystemAdmin ? [{
             key: 'vehicle-models',
             label: 'Vehicle Models',
             children: (
@@ -549,9 +551,12 @@ export function SettingsPage() {
                   </Space>
                 }
               >
-                <Typography.Paragraph type="secondary">
-                  These models appear in service jobs, bookings, and model-wise pricing. Changes apply platform-wide.
-                </Typography.Paragraph>
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 12 }}
+                  message="Platform-wide — models added here are available in all shops for service jobs, bookings, and model-wise pricing."
+                />
                 <Table<VehicleModelRow>
                   rowKey="id"
                   size="small"
@@ -640,7 +645,7 @@ export function SettingsPage() {
                 />
               </Card>
             )
-          }
+          }] : [])
         ]}
       />
 
