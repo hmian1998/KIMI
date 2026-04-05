@@ -7,7 +7,6 @@ type DB = PrismaClient | Prisma.TransactionClient;
 export interface ThermalBrandProfile {
   name: string;
   subtitle?: string | null;
-  address?: string | null;
   footerLines?: string[];
 }
 
@@ -78,7 +77,6 @@ export function formatMoney(value: number | string | Prisma.Decimal | null | und
 export function buildBrandProfile(shop: {
   code?: string | null;
   name: string;
-  address?: string | null;
   receiptHeaderTitle?: string | null;
   receiptHeaderSubtitle?: string | null;
   receiptFooterLine1?: string | null;
@@ -91,7 +89,6 @@ export function buildBrandProfile(shop: {
   return {
     name: shop.receiptHeaderTitle?.trim() || shop.name,
     subtitle: shop.receiptHeaderSubtitle?.trim() || null,
-    address: shop.address?.trim() || null,
     footerLines: footerLines.length ? footerLines : DEFAULT_FOOTER_LINES
   };
 }
@@ -140,8 +137,7 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
 
   const brandLines = [
     `<div class="brand">${escapeHtml(input.brand.name)}</div>`,
-    input.brand.subtitle ? `<div class="addr">${escapeHtml(input.brand.subtitle)}</div>` : '',
-    input.brand.address ? `<div class="addr">${escapeHtml(input.brand.address)}</div>` : ''
+    input.brand.subtitle ? `<div class="addr">${escapeHtml(input.brand.subtitle)}</div>` : ''
   ]
     .filter(Boolean)
     .join('');

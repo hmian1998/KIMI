@@ -2590,6 +2590,7 @@ salesRouter.get(
         `${isServiceInvoice ? 'Reg Number' : 'Business Name'}: ${businessName}`,
         contactName && contactName !== businessName ? `Contact: ${contactName}` : '',
         `Mobile: ${customerPhone}`,
+        sale.customer?.address?.trim() ? `Address: ${sale.customer.address.trim()}` : '',
         sale.serviceJob?.jobNo ? `Job Card: ${sale.serviceJob.jobNo}` : '',
         sale.serviceJob?.vehicleChassisNo ? `Chassis #: ${sale.serviceJob.vehicleChassisNo}` : '',
         sale.serviceJob?.vehicleEngineNo ? `Engine #: ${sale.serviceJob.vehicleEngineNo}` : '',
