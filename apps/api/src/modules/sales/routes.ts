@@ -2508,6 +2508,32 @@ salesRouter.get(
     const approvedCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.APPROVED;
     const pendingCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.REQUESTED;
     const rejectedCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.REJECTED;
+
+    // Payment label for bold display
+    const dueAmount = Number(sale.dueTotal ?? 0);
+    const paidAmount = Number(sale.paidTotal ?? 0);
+    const paymentReceiptLabel =
+      paidAmount === 0
+        ? 'CREDIT (DUE)'
+        : dueAmount === 0
+          ? `${(sale.paymentMethod ?? 'CASH').replace(/_/g, ' ')} RECEIVED`
+          : 'PARTIAL RECEIVED';
+
+    // Customer past outstanding balance (all prior confirmed/partial sales excluding this one)
+    let pastBalanceAmount = 0;
+    if (sale.customerId) {
+      const pastAgg = await prisma.sale.aggregate({
+        where: {
+          customerId: sale.customerId,
+          shopId: sale.shopId,
+          id: { not: sale.id },
+          status: { notIn: [SaleStatus.CANCELLED, SaleStatus.DRAFT] },
+          dueTotal: { gt: 0 }
+        },
+        _sum: { dueTotal: true }
+      });
+      pastBalanceAmount = Number(pastAgg._sum.dueTotal ?? 0);
+    }
     const servicePartRows = sale.items
       .filter((item) => Boolean(item.partId))
       .map((item, index) => [
@@ -2572,10 +2598,7 @@ salesRouter.get(
           ? `Mechanic: ${sale.serviceJob?.assignedTo?.fullName ?? sale.serviceJob?.assignedTo?.username}`
           : '',
         sale.serviceJob?.odometerKm != null ? `Reading (KM): ${sale.serviceJob.odometerKm}` : '',
-        `Payment: ${sale.paymentMethod ?? 'N/A'}`,
-        sale.manualBookNo && sale.manualPageNo ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo}` : '',
-        `Paid: ${formatMoney(sale.paidTotal)}`,
-        `Due: ${formatMoney(sale.dueTotal)}`
+        sale.manualBookNo && sale.manualPageNo ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo}` : ''
       ].filter(Boolean),
       sections: isServiceInvoice
         ? [
@@ -2617,8 +2640,20 @@ salesRouter.get(
         Number(sale.discountTotal ?? 0) > 0 ? { label: 'Discount', value: formatMoney(sale.discountTotal) } : null,
         Number(sale.taxTotal ?? 0) > 0 ? { label: 'Tax', value: formatMoney(sale.taxTotal) } : null,
         { label: isServiceInvoice ? 'Total Amount' : 'Net Amount', value: formatMoney(sale.netTotal), emphasize: true },
-        { label: isServiceInvoice ? 'Receive Amount' : 'Collect Amount', value: formatMoney(sale.paidTotal), emphasize: true }
-      ].filter(Boolean) as Array<{ label: string; value: string; emphasize?: boolean }>,
+        // Bold payment receipt label (CASH RECEIVED / CARD RECEIVED / PARTIAL RECEIVED / CREDIT)
+        { label: paymentReceiptLabel, value: formatMoney(sale.paidTotal), emphasize: true },
+        dueAmount > 0 ? { label: 'DUE', value: formatMoney(sale.dueTotal), emphasize: true } : null,
+        // Customer account balance breakdown (only when they carry a prior outstanding balance)
+        ...(pastBalanceAmount > 0
+          ? [
+              { label: '', value: '', separator: true } as const,
+              { label: 'Previous Balance', value: formatMoney(pastBalanceAmount) },
+              { label: '+ This Bill', value: formatMoney(sale.netTotal) },
+              { label: '- Payment', value: formatMoney(sale.paidTotal) },
+              { label: 'Balance Payable', value: formatMoney(pastBalanceAmount + dueAmount), emphasize: true }
+            ]
+          : [])
+      ].filter(Boolean) as Array<{ label: string; value: string | number; emphasize?: boolean; separator?: boolean }>,
       notes: [
         approvedCreditVoid
           ? `VOIDED through approved admin control.${latestCreditVoidRequest?.reason ? ` Reason: ${latestCreditVoidRequest.reason}` : ''}`

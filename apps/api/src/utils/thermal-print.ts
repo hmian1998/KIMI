@@ -7,6 +7,7 @@ type DB = PrismaClient | Prisma.TransactionClient;
 export interface ThermalBrandProfile {
   name: string;
   subtitle?: string | null;
+  address?: string | null;
   footerLines?: string[];
 }
 
@@ -25,6 +26,8 @@ export interface ThermalSummaryLine {
   label: string;
   value: string | number;
   emphasize?: boolean;
+  /** Renders as a full-width dashed separator row; label/value are ignored */
+  separator?: boolean;
 }
 
 export interface ThermalStatusBanner {
@@ -75,6 +78,7 @@ export function formatMoney(value: number | string | Prisma.Decimal | null | und
 export function buildBrandProfile(shop: {
   code?: string | null;
   name: string;
+  address?: string | null;
   receiptHeaderTitle?: string | null;
   receiptHeaderSubtitle?: string | null;
   receiptFooterLine1?: string | null;
@@ -87,6 +91,7 @@ export function buildBrandProfile(shop: {
   return {
     name: shop.receiptHeaderTitle?.trim() || shop.name,
     subtitle: shop.receiptHeaderSubtitle?.trim() || null,
+    address: shop.address?.trim() || null,
     footerLines: footerLines.length ? footerLines : DEFAULT_FOOTER_LINES
   };
 }
@@ -174,6 +179,9 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
 
   const summaryHtml = (input.summaryLines ?? [])
     .map((line) => {
+      if (line.separator) {
+        return `<tr><td colspan="2" style="padding:3px 0;border-top:1px dashed #999;font-size:7px;"></td></tr>`;
+      }
       const value = typeof line.value === 'number' ? formatMoney(line.value) : escapeHtml(String(line.value));
       return `<tr><td>${escapeHtml(line.label)}</td><td class="right${line.emphasize ? ' emph' : ''}">${value}</td></tr>`;
     })
