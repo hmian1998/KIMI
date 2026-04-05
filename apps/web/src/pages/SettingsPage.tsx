@@ -195,7 +195,7 @@ export function SettingsPage() {
 
   useEffect(() => {
     if (activeTab === 'pricing' && pricingShopId) void loadServiceTypes(pricingShopId);
-  }, [pricingShopId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeTab, pricingShopId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (selectedTypeId && vehicleModels.length > 0) void loadModelPrices(selectedTypeId);
