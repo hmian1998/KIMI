@@ -48,11 +48,35 @@ vehicleModelsRouter.put(
   asyncHandler(async (req, res) => {
     const existing = await prisma.vehicleModel.findUnique({ where: { id: req.params.id } });
     if (!existing) throw new HttpError(404, 'Vehicle model not found');
-    if (req.body.name && req.body.name !== existing.name) {
+
+    const nameChanging = req.body.name && req.body.name !== existing.name;
+    if (nameChanging) {
       const conflict = await prisma.vehicleModel.findUnique({ where: { name: req.body.name } });
       if (conflict) throw new HttpError(409, `Name "${req.body.name}" is already in use`);
     }
+
     const model = await prisma.vehicleModel.update({ where: { id: req.params.id }, data: req.body });
+
+    // Cascade the name change to all tables that store vehicleModel as a plain string
+    if (nameChanging) {
+      const oldName = existing.name;
+      const newName = req.body.name as string;
+      await Promise.all([
+        prisma.serviceTypeModelPrice.updateMany({
+          where: { vehicleModel: oldName },
+          data: { vehicleModel: newName }
+        }),
+        prisma.serviceBooking.updateMany({
+          where: { vehicleModel: oldName },
+          data: { vehicleModel: newName }
+        }),
+        prisma.serviceJob.updateMany({
+          where: { vehicleModel: oldName },
+          data: { vehicleModel: newName }
+        })
+      ]);
+    }
+
     res.json(model);
   })
 );
