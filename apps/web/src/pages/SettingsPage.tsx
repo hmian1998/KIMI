@@ -257,8 +257,8 @@ export function SettingsPage() {
     try {
       await api.put(`/shops/${editingShop.id}`, { ...values, code: editingShop.code });
       message.success(`${editingShop.code} updated`);
-      closeShopModal();
       await loadShops();
+      closeShopModal();
     } catch (error) {
       message.error(getApiErrorMessage(error, 'Failed to update shop'));
     } finally {

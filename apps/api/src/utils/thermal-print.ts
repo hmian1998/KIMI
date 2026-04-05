@@ -7,9 +7,6 @@ type DB = PrismaClient | Prisma.TransactionClient;
 export interface ThermalBrandProfile {
   name: string;
   subtitle?: string | null;
-  address?: string | null;
-  phone?: string | null;
-  email?: string | null;
   footerLines?: string[];
 }
 
@@ -78,9 +75,6 @@ export function formatMoney(value: number | string | Prisma.Decimal | null | und
 export function buildBrandProfile(shop: {
   code?: string | null;
   name: string;
-  address?: string | null;
-  phone?: string | null;
-  email?: string | null;
   receiptHeaderTitle?: string | null;
   receiptHeaderSubtitle?: string | null;
   receiptFooterLine1?: string | null;
@@ -93,9 +87,6 @@ export function buildBrandProfile(shop: {
   return {
     name: shop.receiptHeaderTitle?.trim() || shop.name,
     subtitle: shop.receiptHeaderSubtitle?.trim() || null,
-    address: shop.address?.trim() || null,
-    phone: shop.phone?.trim() || null,
-    email: shop.email?.trim() || null,
     footerLines: footerLines.length ? footerLines : DEFAULT_FOOTER_LINES
   };
 }
