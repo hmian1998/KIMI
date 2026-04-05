@@ -101,6 +101,9 @@ export function SettingsPage() {
   const [vehicleModels, setVehicleModels] = useState<VehicleModelRow[]>([]);
   const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
   const [savingPrices, setSavingPrices] = useState(false);
+  const [copyPricesOpen, setCopyPricesOpen] = useState(false);
+  const [copyTargetShopId, setCopyTargetShopId] = useState<string | undefined>(undefined);
+  const [copyingPrices, setCopyingPrices] = useState(false);
 
   // ── Vehicle model management ───────────────────────────────────────────────
   const [vehicleModelsLoading, setVehicleModelsLoading] = useState(false);
@@ -282,6 +285,25 @@ export function SettingsPage() {
     }
   };
 
+  const submitCopyPrices = async () => {
+    if (!pricingShopId || !copyTargetShopId) return;
+    setCopyingPrices(true);
+    try {
+      const res = await api.post<{ ok: boolean; copied: number; skipped: number }>('/services/copy-model-prices', {
+        fromShopId: pricingShopId,
+        toShopId: copyTargetShopId
+      });
+      const { copied, skipped } = res.data;
+      message.success(`Copied prices for ${copied} service type(s)${skipped > 0 ? `, ${skipped} skipped (no matching name)` : ''}`);
+      setCopyPricesOpen(false);
+      setCopyTargetShopId(undefined);
+    } catch (error) {
+      message.error(getApiErrorMessage(error, 'Failed to copy prices'));
+    } finally {
+      setCopyingPrices(false);
+    }
+  };
+
   const submitAddModel = async () => {
     let values: { name: string; sortOrder?: number };
     try {
@@ -434,13 +456,20 @@ export function SettingsPage() {
                     title="Service Types"
                     size="small"
                     extra={
-                      <Select
-                        placeholder="Select shop"
-                        style={{ width: 200 }}
-                        value={pricingShopId || undefined}
-                        onChange={(v) => setPricingShopId(v)}
-                        options={serviceShops.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
-                      />
+                      <Space>
+                        <Select
+                          placeholder="Select shop"
+                          style={{ width: 200 }}
+                          value={pricingShopId || undefined}
+                          onChange={(v) => setPricingShopId(v)}
+                          options={serviceShops.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+                        />
+                        {isSystemAdmin && pricingShopId && serviceShops.length > 1 && (
+                          <Button size="small" onClick={() => { setCopyTargetShopId(undefined); setCopyPricesOpen(true); }}>
+                            Copy to Shop
+                          </Button>
+                        )}
+                      </Space>
                     }
                   >
                     {!pricingShopId ? (
@@ -799,6 +828,32 @@ export function SettingsPage() {
             </Form.Item>
           ) : null}
         </Form>
+      </Modal>
+
+      {/* Copy Model Prices Modal */}
+      <Modal
+        open={copyPricesOpen}
+        title="Copy Model Prices to Another Shop"
+        okText="Copy Prices"
+        confirmLoading={copyingPrices}
+        okButtonProps={{ disabled: !copyTargetShopId }}
+        onOk={() => void submitCopyPrices()}
+        onCancel={() => { setCopyPricesOpen(false); setCopyTargetShopId(undefined); }}
+        width={440}
+      >
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
+          Copies all model-wise price overrides from <strong>{serviceShops.find((s) => s.id === pricingShopId)?.name ?? 'selected shop'}</strong> to the target shop.
+          Service types are matched by name — types with no match in the target shop are skipped.
+        </Typography.Paragraph>
+        <Select
+          placeholder="Select target shop"
+          style={{ width: '100%' }}
+          value={copyTargetShopId}
+          onChange={(v) => setCopyTargetShopId(v)}
+          options={serviceShops
+            .filter((s) => s.id !== pricingShopId)
+            .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+        />
       </Modal>
     </>
   );

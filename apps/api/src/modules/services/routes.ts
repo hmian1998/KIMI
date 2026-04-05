@@ -1833,6 +1833,48 @@ servicesRouter.put(
   })
 );
 
+// POST /services/copy-model-prices — copy all model prices from one shop's service types to another (System Admin only)
+servicesRouter.post(
+  '/copy-model-prices',
+  requireRole(['System Admin'], 'Only System Admin can copy model prices between shops'),
+  validateBody(z.object({ fromShopId: z.string().uuid(), toShopId: z.string().uuid() })),
+  asyncHandler(async (req, res) => {
+    const { fromShopId, toShopId } = req.body as { fromShopId: string; toShopId: string };
+    if (fromShopId === toShopId) throw new HttpError(400, 'Source and target shops must be different');
+
+    // Load all service types with model prices from the source shop
+    const sourceTypes = await prisma.serviceType.findMany({
+      where: { shopId: fromShopId },
+      include: { modelPrices: true }
+    });
+
+    // Load target shop service types (keyed by name for matching)
+    const targetTypes = await prisma.serviceType.findMany({ where: { shopId: toShopId } });
+    const targetByName = new Map(targetTypes.map((t) => [t.name.toLowerCase(), t.id]));
+
+    let copied = 0;
+    let skipped = 0;
+
+    for (const src of sourceTypes) {
+      if (src.modelPrices.length === 0) continue;
+      const targetId = targetByName.get(src.name.toLowerCase());
+      if (!targetId) { skipped++; continue; }
+
+      await prisma.$transaction([
+        prisma.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: targetId } }),
+        ...src.modelPrices.map((p) =>
+          prisma.serviceTypeModelPrice.create({
+            data: { serviceTypeId: targetId, vehicleModel: p.vehicleModel, price: p.price }
+          })
+        )
+      ]);
+      copied++;
+    }
+
+    res.json({ ok: true, copied, skipped });
+  })
+);
+
 servicesRouter.get(
   '/mechanics',
   asyncHandler(async (req, res) => {
