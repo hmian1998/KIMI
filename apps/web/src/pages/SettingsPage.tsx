@@ -96,7 +96,6 @@ export function SettingsPage() {
   const [serviceTypesLoading, setServiceTypesLoading] = useState(false);
   const [pricingShopId, setPricingShopId] = useState<string>('');
   const [selectedTypeId, setSelectedTypeId] = useState<string | null>(null);
-  const [modelPrices, setModelPrices] = useState<ModelPriceRow[]>([]);
   const [modelPricesLoading, setModelPricesLoading] = useState(false);
   const [vehicleModels, setVehicleModels] = useState<VehicleModelRow[]>([]);
   const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
@@ -172,7 +171,6 @@ export function SettingsPage() {
     setModelPricesLoading(true);
     try {
       const res = await api.get<ModelPriceRow[]>(`/services/types/${serviceTypeId}/model-prices`);
-      setModelPrices(res.data);
       const edits: Record<string, string> = {};
       for (const vm of vehicleModels) {
         const existing = res.data.find((p) => p.vehicleModel === vm.name);
