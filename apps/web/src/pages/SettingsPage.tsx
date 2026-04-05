@@ -101,6 +101,7 @@ export function SettingsPage() {
   const [priceEdits, setPriceEdits] = useState<Record<string, string>>({});
   const [savingPrices, setSavingPrices] = useState(false);
   const [copyPricesOpen, setCopyPricesOpen] = useState(false);
+  const [copySourceShopId, setCopySourceShopId] = useState<string | undefined>(undefined);
   const [copyTargetShopId, setCopyTargetShopId] = useState<string | undefined>(undefined);
   const [copyingPrices, setCopyingPrices] = useState(false);
 
@@ -284,11 +285,15 @@ export function SettingsPage() {
   };
 
   const submitCopyPrices = async () => {
-    if (!pricingShopId || !copyTargetShopId) return;
+    if (!copySourceShopId || !copyTargetShopId) return;
+    if (copySourceShopId === copyTargetShopId) {
+      message.warning('Source and target shops must be different.');
+      return;
+    }
     setCopyingPrices(true);
     try {
       const res = await api.post<{ ok: boolean; copied: number; skipped: number }>('/services/copy-model-prices', {
-        fromShopId: pricingShopId,
+        fromShopId: copySourceShopId,
         toShopId: copyTargetShopId
       });
       const { copied, skipped } = res.data;
@@ -300,6 +305,7 @@ export function SettingsPage() {
         message.success(`Copied prices for ${copied} service type(s)${skipped > 0 ? `, ${skipped} skipped (no name match)` : ''}`);
       }
       setCopyPricesOpen(false);
+      setCopySourceShopId(undefined);
       setCopyTargetShopId(undefined);
     } catch (error) {
       message.error(getApiErrorMessage(error, 'Failed to copy prices'));
@@ -468,9 +474,9 @@ export function SettingsPage() {
                           onChange={(v) => setPricingShopId(v)}
                           options={serviceShops.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
                         />
-                        {isSystemAdmin && pricingShopId && serviceShops.length > 1 && (
-                          <Button size="small" onClick={() => { setCopyTargetShopId(undefined); setCopyPricesOpen(true); }}>
-                            Copy to Shop
+                        {isSystemAdmin && serviceShops.length > 1 && (
+                          <Button size="small" onClick={() => { setCopySourceShopId(pricingShopId || undefined); setCopyTargetShopId(undefined); setCopyPricesOpen(true); }}>
+                            Copy Prices Between Shops
                           </Button>
                         )}
                       </Space>
@@ -831,27 +837,42 @@ export function SettingsPage() {
       {/* Copy Model Prices Modal */}
       <Modal
         open={copyPricesOpen}
-        title="Copy Model Prices to Another Shop"
+        title="Copy Model Prices Between Shops"
         okText="Copy Prices"
         confirmLoading={copyingPrices}
-        okButtonProps={{ disabled: !copyTargetShopId }}
+        okButtonProps={{ disabled: !copySourceShopId || !copyTargetShopId || copySourceShopId === copyTargetShopId }}
         onOk={() => void submitCopyPrices()}
-        onCancel={() => { setCopyPricesOpen(false); setCopyTargetShopId(undefined); }}
-        width={440}
+        onCancel={() => { setCopyPricesOpen(false); setCopySourceShopId(undefined); setCopyTargetShopId(undefined); }}
+        width={460}
       >
         <Typography.Paragraph type="secondary" style={{ marginBottom: 16 }}>
-          Copies all model-wise price overrides from <strong>{serviceShops.find((s) => s.id === pricingShopId)?.name ?? 'selected shop'}</strong> to the target shop.
-          Service types are matched by name — types with no match in the target shop are skipped.
+          Copies all model-wise price overrides from the source shop to the target shop.
+          Service types are matched by name — types with no name match are skipped.
         </Typography.Paragraph>
-        <Select
-          placeholder="Select target shop"
-          style={{ width: '100%' }}
-          value={copyTargetShopId}
-          onChange={(v) => setCopyTargetShopId(v)}
-          options={serviceShops
-            .filter((s) => s.id !== pricingShopId)
-            .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
-        />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <div style={{ marginBottom: 4, fontWeight: 500 }}>Copy FROM (source)</div>
+            <Select
+              placeholder="Select source shop"
+              style={{ width: '100%' }}
+              value={copySourceShopId}
+              onChange={(v) => setCopySourceShopId(v)}
+              options={serviceShops.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+            />
+          </div>
+          <div>
+            <div style={{ marginBottom: 4, fontWeight: 500 }}>Copy TO (target)</div>
+            <Select
+              placeholder="Select target shop"
+              style={{ width: '100%' }}
+              value={copyTargetShopId}
+              onChange={(v) => setCopyTargetShopId(v)}
+              options={serviceShops
+                .filter((s) => s.id !== copySourceShopId)
+                .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+            />
+          </div>
+        </div>
       </Modal>
     </>
   );
