@@ -294,7 +294,13 @@ export function SettingsPage() {
         toShopId: copyTargetShopId
       });
       const { copied, skipped } = res.data;
-      message.success(`Copied prices for ${copied} service type(s)${skipped > 0 ? `, ${skipped} skipped (no matching name)` : ''}`);
+      if (copied === 0 && skipped === 0) {
+        message.warning('No model prices found in the source shop — set prices first, then copy.');
+      } else if (copied === 0) {
+        message.warning(`No service types matched by name (${skipped} skipped). Ensure both shops have the same service type names.`);
+      } else {
+        message.success(`Copied prices for ${copied} service type(s)${skipped > 0 ? `, ${skipped} skipped (no name match)` : ''}`);
+      }
       setCopyPricesOpen(false);
       setCopyTargetShopId(undefined);
     } catch (error) {
