@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   CreditSaleVoidRequestStatus,
+  CreditVoucherEditRequestStatus,
   FinancialDirection,
   FinancialSource,
   InventoryTxnType,
@@ -159,6 +160,28 @@ const saleReturnReviewSchema = z
 const creditSaleVoidRequestSchema = z.object({
   reason: z.string().trim().min(5).max(500)
 });
+
+const creditVoucherEditRequestSchema = z.object({
+  newBookNo: z.coerce.number().int().min(1),
+  newPageNo: z.coerce.number().int().min(1),
+  reason: z.string().trim().min(5).max(500),
+  detailNotes: z.string().trim().max(1000).optional()
+});
+
+const creditVoucherEditReviewSchema = z
+  .object({
+    decision: z.enum(['APPROVE', 'REJECT']),
+    reviewNotes: z.string().trim().max(500).optional()
+  })
+  .superRefine((value, ctx) => {
+    if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 5)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['reviewNotes'],
+        message: 'Review notes are required when rejecting a voucher edit request (minimum 5 characters)'
+      });
+    }
+  });
 
 const creditSaleVoidReviewSchema = z
   .object({
@@ -2405,6 +2428,188 @@ salesRouter.post(
   })
 );
 
+// ── Credit Voucher Edit Request ─────────────────────────────────────────────
+
+salesRouter.post(
+  '/:id/voucher-edit-request',
+  validateBody(creditVoucherEditRequestSchema),
+  asyncHandler(async (req, res) => {
+    const canRequest =
+      req.user?.roles.includes('System Admin') ||
+      req.user?.permissions.includes(PERMISSIONS.SALES_MANAGE) ||
+      req.user?.permissions.includes(PERMISSIONS.ACCOUNTS_MANAGE);
+
+    if (!canRequest) {
+      throw new HttpError(403, 'Sales or Accounts access is required to request a voucher edit.');
+    }
+
+    const sale = await prisma.sale.findUniqueOrThrow({
+      where: { id: req.params.id },
+      select: {
+        id: true, shopId: true, invoiceNo: true, status: true,
+        manualBookNo: true, manualPageNo: true, paidTotal: true, dueTotal: true
+      }
+    });
+    assertShopAccess(req, sale.shopId);
+
+    if (sale.status !== SaleStatus.CONFIRMED) {
+      throw new HttpError(400, 'Voucher edit requests can only be raised on confirmed sales.');
+    }
+    if (!sale.manualBookNo || !sale.manualPageNo) {
+      throw new HttpError(400, 'This sale does not have a manual credit voucher assigned.');
+    }
+
+    const { newBookNo, newPageNo, reason, detailNotes } = req.body as z.infer<typeof creditVoucherEditRequestSchema>;
+
+    // Check for duplicate B#/P# on another confirmed sale
+    const conflict = await prisma.sale.findFirst({
+      where: {
+        shopId: sale.shopId,
+        manualBookNo: newBookNo,
+        manualPageNo: newPageNo,
+        id: { not: sale.id },
+        status: { not: SaleStatus.CANCELLED }
+      },
+      select: { invoiceNo: true }
+    });
+    if (conflict) {
+      throw new HttpError(
+        409,
+        `B# ${newBookNo} / P# ${newPageNo} is already assigned to invoice ${conflict.invoiceNo}.`
+      );
+    }
+
+    const existing = await prisma.creditVoucherEditRequest.findFirst({
+      where: { saleId: sale.id, status: CreditVoucherEditRequestStatus.REQUESTED }
+    });
+    if (existing) {
+      throw new HttpError(409, `A voucher edit request is already pending for ${sale.invoiceNo}.`);
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const request = await tx.creditVoucherEditRequest.create({
+        data: {
+          saleId: sale.id,
+          shopId: sale.shopId,
+          invoiceNo: sale.invoiceNo,
+          currentBookNo: sale.manualBookNo!,
+          currentPageNo: sale.manualPageNo!,
+          newBookNo,
+          newPageNo,
+          reason: reason.trim(),
+          detailNotes: detailNotes?.trim() || null,
+          requestedById: req.user?.id
+        },
+        include: {
+          requestedBy: { select: { id: true, fullName: true, username: true } },
+          reviewedBy: { select: { id: true, fullName: true, username: true } }
+        }
+      });
+
+      await audit(tx, {
+        shopId: sale.shopId,
+        userId: req.user?.id,
+        action: 'CREATE',
+        entity: 'CreditVoucherEditRequest',
+        entityId: request.id,
+        details: {
+          invoiceNo: sale.invoiceNo,
+          currentBookNo: sale.manualBookNo,
+          currentPageNo: sale.manualPageNo,
+          newBookNo,
+          newPageNo,
+          reason: reason.trim()
+        }
+      });
+
+      return request;
+    });
+
+    res.status(201).json({
+      message: `Voucher edit request submitted for ${sale.invoiceNo}`,
+      request: created
+    });
+  })
+);
+
+salesRouter.post(
+  '/voucher-edit-requests/:id/review',
+  requireRole(['System Admin'], 'Voucher edit request approval is restricted to System Admin'),
+  validateBody(creditVoucherEditReviewSchema),
+  asyncHandler(async (req, res) => {
+    const editRequest = await prisma.creditVoucherEditRequest.findUnique({
+      where: { id: req.params.id }
+    });
+    if (!editRequest) throw new HttpError(404, 'Voucher edit request not found.');
+    if (editRequest.status !== CreditVoucherEditRequestStatus.REQUESTED) {
+      throw new HttpError(409, 'Only pending voucher edit requests can be reviewed.');
+    }
+
+    const reviewed = await prisma.$transaction(async (tx) => {
+      if (req.body.decision === 'APPROVE') {
+        // Verify B#/P# still free at approval time
+        const conflict = await tx.sale.findFirst({
+          where: {
+            shopId: editRequest.shopId,
+            manualBookNo: editRequest.newBookNo,
+            manualPageNo: editRequest.newPageNo,
+            id: { not: editRequest.saleId },
+            status: { not: SaleStatus.CANCELLED }
+          },
+          select: { invoiceNo: true }
+        });
+        if (conflict) {
+          throw new HttpError(
+            409,
+            `B# ${editRequest.newBookNo} / P# ${editRequest.newPageNo} is now assigned to ${conflict.invoiceNo}. Reject and re-raise.`
+          );
+        }
+
+        await tx.sale.update({
+          where: { id: editRequest.saleId },
+          data: { manualBookNo: editRequest.newBookNo, manualPageNo: editRequest.newPageNo }
+        });
+      }
+
+      const updated = await tx.creditVoucherEditRequest.update({
+        where: { id: editRequest.id },
+        data: {
+          status:
+            req.body.decision === 'APPROVE'
+              ? CreditVoucherEditRequestStatus.APPROVED
+              : CreditVoucherEditRequestStatus.REJECTED,
+          reviewNotes: req.body.reviewNotes?.trim() || null,
+          reviewedById: req.user?.id,
+          reviewedAt: new Date()
+        },
+        include: {
+          requestedBy: { select: { id: true, fullName: true, username: true } },
+          reviewedBy: { select: { id: true, fullName: true, username: true } }
+        }
+      });
+
+      await audit(tx, {
+        shopId: editRequest.shopId,
+        userId: req.user?.id,
+        action: req.body.decision === 'APPROVE' ? 'APPROVE' : 'REJECT',
+        entity: 'CreditVoucherEditRequest',
+        entityId: updated.id,
+        details: {
+          invoiceNo: editRequest.invoiceNo,
+          decision: req.body.decision,
+          newBookNo: editRequest.newBookNo,
+          newPageNo: editRequest.newPageNo,
+          reviewNotes: req.body.reviewNotes?.trim() || null
+        }
+      });
+
+      return updated;
+    });
+
+    res.json(reviewed);
+  })
+);
+
 salesRouter.post(
   '/',
   requirePermission(PERMISSIONS.SALES_MANAGE),
@@ -2446,6 +2651,14 @@ salesRouter.get(
         },
         items: { include: { part: true } },
         creditSaleVoidRequests: {
+          orderBy: { requestedAt: 'desc' },
+          take: 1,
+          include: {
+            requestedBy: { select: { id: true, fullName: true, username: true } },
+            reviewedBy: { select: { id: true, fullName: true, username: true } }
+          }
+        },
+        voucherEditRequests: {
           orderBy: { requestedAt: 'desc' },
           take: 1,
           include: {
@@ -2599,7 +2812,9 @@ salesRouter.get(
           ? `Mechanic: ${sale.serviceJob?.assignedTo?.fullName ?? sale.serviceJob?.assignedTo?.username}`
           : '',
         sale.serviceJob?.odometerKm != null ? `Reading (KM): ${sale.serviceJob.odometerKm}` : '',
-        sale.manualBookNo && sale.manualPageNo ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo}` : ''
+        sale.manualBookNo && sale.manualPageNo
+          ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo} | Paid: ${formatMoney(paidAmount)} | Due: ${formatMoney(dueAmount)}`
+          : ''
       ].filter(Boolean),
       sections: isServiceInvoice
         ? [

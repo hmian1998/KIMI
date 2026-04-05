@@ -96,6 +96,12 @@ enum CreditSaleVoidRequestStatus {
   REJECTED
 }
 
+enum CreditVoucherEditRequestStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+}
+
 enum WarrantyStatus {
   ACTIVE
   EXPIRED
@@ -344,7 +350,8 @@ model Shop {
   deleteRequests     DeleteRequest[]
   treasuryMovements  TreasuryMovement[]
   voucherCancellationRequests VoucherCancellationRequest[]
-  creditSaleVoidRequests CreditSaleVoidRequest[]
+  creditSaleVoidRequests     CreditSaleVoidRequest[]
+  voucherEditRequests        CreditVoucherEditRequest[]
   purchaseCancellationRequests PurchaseCancellationRequest[]
   purchaseReturnRequests PurchaseReturnRequest[]
   stockAdjustmentRequests StockAdjustmentRequest[]
@@ -415,6 +422,8 @@ model User {
   reviewedVoucherCancellationRequests  VoucherCancellationRequest[] @relation("VoucherCancellationReviewedBy")
   requestedCreditSaleVoidRequests      CreditSaleVoidRequest[]      @relation("CreditSaleVoidRequestedBy")
   reviewedCreditSaleVoidRequests       CreditSaleVoidRequest[]      @relation("CreditSaleVoidReviewedBy")
+  requestedVoucherEditRequests         CreditVoucherEditRequest[]   @relation("VoucherEditRequestedBy")
+  reviewedVoucherEditRequests          CreditVoucherEditRequest[]   @relation("VoucherEditReviewedBy")
   requestedPurchaseCancellationRequests PurchaseCancellationRequest[] @relation("PurchaseCancellationRequestedBy")
   reviewedPurchaseCancellationRequests  PurchaseCancellationRequest[] @relation("PurchaseCancellationReviewedBy")
   requestedPurchaseReturnRequests       PurchaseReturnRequest[]       @relation("PurchaseReturnRequestedBy")
@@ -930,6 +939,7 @@ model Sale {
   returnRequests   SaleReturnRequest[]
   warranties       Warranty[]
   creditSaleVoidRequests CreditSaleVoidRequest[]
+  voucherEditRequests    CreditVoucherEditRequest[]
   scrapLedgerEntries ScrapLedgerEntry[]
 
   @@index([shopId, saleDate])
@@ -1563,6 +1573,32 @@ model CreditSaleVoidRequest {
   shop          Shop                         @relation(fields: [shopId], references: [id], onDelete: Cascade)
   requestedBy   User?                        @relation("CreditSaleVoidRequestedBy", fields: [requestedById], references: [id], onDelete: SetNull)
   reviewedBy    User?                        @relation("CreditSaleVoidReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([saleId, requestedAt])
+  @@index([shopId, status, requestedAt])
+}
+
+model CreditVoucherEditRequest {
+  id            String                         @id @default(uuid())
+  saleId        String
+  shopId        String
+  invoiceNo     String
+  currentBookNo Int
+  currentPageNo Int
+  newBookNo     Int
+  newPageNo     Int
+  reason        String
+  detailNotes   String?
+  status        CreditVoucherEditRequestStatus @default(REQUESTED)
+  reviewNotes   String?
+  requestedById String?
+  reviewedById  String?
+  requestedAt   DateTime                       @default(now())
+  reviewedAt    DateTime?
+  sale          Sale                           @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  shop          Shop                           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  requestedBy   User?                          @relation("VoucherEditRequestedBy", fields: [requestedById], references: [id], onDelete: SetNull)
+  reviewedBy    User?                          @relation("VoucherEditReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
 
   @@index([saleId, requestedAt])
   @@index([shopId, status, requestedAt])
