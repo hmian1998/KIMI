@@ -13,6 +13,7 @@ export interface ThermalBrandProfile {
 export interface ThermalColumn {
   label: string;
   align?: 'left' | 'right' | 'center';
+  bold?: boolean;
 }
 
 export interface ThermalSection {
@@ -160,8 +161,9 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
             `<tr>${row
               .map((value, index) => {
                 const column = section.columns[index];
-                const className =
+                const alignClass =
                   column?.align === 'right' ? 'right' : column?.align === 'center' ? 'center' : '';
+                const className = [alignClass, column?.bold ? 'emph' : ''].filter(Boolean).join(' ');
                 return `<td class="${className}">${escapeHtml(String(value ?? '-'))}</td>`;
               })
               .join('')}</tr>`

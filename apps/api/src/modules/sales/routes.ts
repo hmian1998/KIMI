@@ -2607,9 +2607,9 @@ salesRouter.get(
               title: 'PART DETAIL',
               columns: [
                 { label: '#' },
-                { label: 'PRODUCT' },
+                { label: 'PRODUCT', bold: true },
                 { label: 'QTY', align: 'right' },
-                { label: 'BILL', align: 'right' }
+                { label: 'BILL', align: 'right', bold: true }
               ],
               rows: servicePartRows
             },
@@ -2617,9 +2617,9 @@ salesRouter.get(
               title: 'SERVICE DETAIL',
               columns: [
                 { label: '#' },
-                { label: 'SERVICES' },
+                { label: 'SERVICES', bold: true },
                 { label: 'QTY', align: 'right' },
-                { label: 'BILL', align: 'right' }
+                { label: 'BILL', align: 'right', bold: true }
               ],
               rows: serviceLaborRows
             }
@@ -2629,9 +2629,9 @@ salesRouter.get(
               title: 'ITEM DETAIL',
               columns: [
                 { label: '#' },
-                { label: 'ITEM' },
+                { label: 'ITEM', bold: true },
                 { label: 'QTY', align: 'right' },
-                { label: 'AMOUNT', align: 'right' }
+                { label: 'AMOUNT', align: 'right', bold: true }
               ],
               rows: genericRows
             }
