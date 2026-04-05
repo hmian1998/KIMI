@@ -35,10 +35,13 @@ export interface ThermalStatusBanner {
   text: string;
 }
 
+/** A meta line can be a plain string or an object with optional bold flag */
+export type ThermalMetaLine = string | { text: string; bold?: boolean };
+
 export interface ThermalReceiptInput {
   title: string;
   brand: ThermalBrandProfile;
-  metaLines: string[];
+  metaLines: ThermalMetaLine[];
   sections?: ThermalSection[];
   summaryLines?: ThermalSummaryLine[];
   notes?: string[];
@@ -143,7 +146,12 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
     .filter(Boolean)
     .join('');
 
-  const metaHtml = input.metaLines.map((line) => escapeHtml(line)).join('<br/>');
+  const metaHtml = input.metaLines
+    .map((line) => {
+      if (typeof line === 'string') return escapeHtml(line);
+      return line.bold ? `<strong>${escapeHtml(line.text)}</strong>` : escapeHtml(line.text);
+    })
+    .join('<br/>');
   const footerLines = (input.brand.footerLines?.length ? input.brand.footerLines : DEFAULT_FOOTER_LINES)
     .map((line) => escapeHtml(String(line || '').trim()))
     .filter(Boolean)

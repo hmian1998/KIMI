@@ -2587,9 +2587,9 @@ salesRouter.get(
       metaLines: [
         `Invoice: ${sale.invoiceNo}`,
         `Bill Date & Time: ${dayjs(sale.saleDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `${isServiceInvoice ? 'Reg Number' : 'Business Name'}: ${businessName}`,
+        { text: `${isServiceInvoice ? 'Reg Number' : 'Business Name'}: ${businessName}`, bold: true },
         contactName && contactName !== businessName ? `Contact: ${contactName}` : '',
-        `Mobile: ${customerPhone}`,
+        { text: `Mobile: ${customerPhone}`, bold: true },
         sale.customer?.address?.trim() ? `Address: ${sale.customer.address.trim()}` : '',
         sale.serviceJob?.jobNo ? `Job Card: ${sale.serviceJob.jobNo}` : '',
         sale.serviceJob?.vehicleChassisNo ? `Chassis #: ${sale.serviceJob.vehicleChassisNo}` : '',
