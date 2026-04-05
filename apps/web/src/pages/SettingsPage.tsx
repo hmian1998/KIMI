@@ -291,17 +291,18 @@ export function SettingsPage() {
     }
     setCopyingPrices(true);
     try {
-      const res = await api.post<{ ok: boolean; copied: number; skipped: number }>('/services/copy-model-prices', {
+      const res = await api.post<{ ok: boolean; copied: number; created: number }>('/services/copy-model-prices', {
         fromShopId: copySourceShopId,
         toShopId: copyTargetShopId
       });
-      const { copied, skipped } = res.data;
-      if (copied === 0 && skipped === 0) {
+      const { copied, created } = res.data;
+      if (copied === 0) {
         message.warning('No model prices found in the source shop — set prices first, then copy.');
-      } else if (copied === 0) {
-        message.warning(`No service types matched by name (${skipped} skipped). Ensure both shops have the same service type names.`);
       } else {
-        message.success(`Copied prices for ${copied} service type(s)${skipped > 0 ? `, ${skipped} skipped (no name match)` : ''}`);
+        const parts: string[] = [];
+        if (created > 0) parts.push(`${created} service type(s) created`);
+        if (copied - created > 0) parts.push(`${copied - created} updated`);
+        message.success(`Prices copied — ${parts.join(', ')}`);
       }
       setCopyPricesOpen(false);
       setCopySourceShopId(undefined);

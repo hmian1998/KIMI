@@ -146,23 +146,7 @@ export const SUPPORTING_ROLE_FIELDS = [
   { key: 'engineAssistantTwo', label: 'Engine Helper 2' }
 ] as const;
 
-const EXPENSE_LABELS = [
-  'Lunch',
-  'Chaye',
-  'Faqeer',
-  'Coldrink',
-  'Petrol WS Bike',
-  'Dinner / Breakfast',
-  'Chand Ghari Karaya',
-  '',
-  '',
-  '',
-  '',
-  '',
-  '',
-  '',
-  ''
-] as const;
+const EXPENSE_ROWS_COUNT = 15;
 
 const SUPPORTING_SLIP_LABELS = [
   'Expense Slip Bss92',
@@ -232,9 +216,9 @@ function buildCompactAmountRows(
 }
 
 function buildExpenseRows(): ServiceDailySheetExpenseRow[] {
-  return EXPENSE_LABELS.map((label, index) => ({
+  return Array.from({ length: EXPENSE_ROWS_COUNT }, (_, index) => ({
     sr: index + 1,
-    label,
+    label: '',
     amount: null
   }));
 }

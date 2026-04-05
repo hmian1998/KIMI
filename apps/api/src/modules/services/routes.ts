@@ -480,11 +480,7 @@ function applyAutoFillToServiceDailySheetPayload(
 ): ServiceDailySheetPayload {
   return {
     ...payload,
-    expenses: payload.expenses.map((row, index) => ({
-      ...row,
-      label: autoFillPayload.expenses[index]?.label?.trim() ? autoFillPayload.expenses[index].label : row.label,
-      amount: autoFillPayload.expenses[index]?.amount ?? null
-    })),
+    expenses: autoFillPayload.expenses,
     financialSummary: {
       ...payload.financialSummary,
       totalCredit: autoFillPayload.financialSummary.totalCredit,
@@ -829,11 +825,21 @@ async function buildServiceDailySheetAutoFillPayload(shopId: string, sheetDate: 
     .map(([label, amount]) => ({ label, amount: roundMoney(amount) }))
     .sort((left, right) => right.amount - left.amount || left.label.localeCompare(right.label));
 
-  payload.expenses = payload.expenses.map((row, index) => ({
-    ...row,
-    label: groupedExpenses[index]?.label ?? row.label,
-    amount: groupedExpenses[index]?.amount ?? null
+  // Rebuild expense rows from actual system data only — no hardcoded labels
+  const realExpenseRows = groupedExpenses.map((exp, i) => ({
+    sr: i + 1,
+    label: exp.label,
+    amount: exp.amount
   }));
+  const blankCount = Math.max(0, 15 - realExpenseRows.length);
+  payload.expenses = [
+    ...realExpenseRows,
+    ...Array.from({ length: blankCount }, (_, i) => ({
+      sr: realExpenseRows.length + i + 1,
+      label: '',
+      amount: null as number | null
+    }))
+  ];
   payload.financialSummary.totalCredit = roundMoney(Number(totalCreditAggregate._sum.dueTotal ?? 0));
   payload.financialSummary.todayPendingCards = roundMoney(todayPendingCards);
   payload.financialSummary.totalPendingCards = roundMoney(totalPendingCards);
@@ -1866,18 +1872,34 @@ servicesRouter.post(
     const targetByName = new Map(targetTypes.map((t) => [t.name.toLowerCase(), t.id]));
 
     let copied = 0;
-    let skipped = 0;
+    let created = 0;
 
     for (const src of sourceTypes) {
       if (src.modelPrices.length === 0) continue;
-      const targetId = targetByName.get(src.name.toLowerCase());
-      if (!targetId) { skipped++; continue; }
 
+      let targetId = targetByName.get(src.name.toLowerCase());
+
+      if (!targetId) {
+        // Service type doesn't exist in target shop — create it to avoid skipping
+        const newType = await prisma.serviceType.create({
+          data: {
+            shopId: toShopId,
+            name: src.name,
+            description: src.description ?? undefined,
+            basePrice: Number(src.basePrice),
+            isActive: src.isActive
+          }
+        });
+        targetId = newType.id;
+        created++;
+      }
+
+      const resolvedTargetId = targetId;
       await prisma.$transaction(async (tx) => {
-        await tx.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: targetId } });
+        await tx.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: resolvedTargetId } });
         await tx.serviceTypeModelPrice.createMany({
           data: src.modelPrices.map((p) => ({
-            serviceTypeId: targetId,
+            serviceTypeId: resolvedTargetId,
             vehicleModel: p.vehicleModel,
             price: Number(p.price)
           }))
@@ -1886,7 +1908,7 @@ servicesRouter.post(
       copied++;
     }
 
-    res.json({ ok: true, copied, skipped });
+    res.json({ ok: true, copied, created });
   })
 );
 
@@ -1928,6 +1950,24 @@ servicesRouter.get(
     });
 
     res.json(mechanics);
+  })
+);
+
+// GET /services/daily-sheets/live — lightweight live-figures-only endpoint for polling
+servicesRouter.get(
+  '/daily-sheets/live',
+  requirePermission(PERMISSIONS.SERVICE_MANAGE),
+  requireRole(['System Admin', 'Shop Manager'], 'Daily service sheet is restricted to shop manager or system admin'),
+  validateQuery(serviceDailySheetQuerySchema),
+  asyncHandler(async (req, res) => {
+    const shopId = req.query.shopId as string;
+    const sheetDate = dayjs((req.query.sheetDate as string | undefined) ?? undefined)
+      .startOf('day')
+      .toDate();
+    assertShopAccess(req, shopId);
+    await getServiceShopOrThrow(shopId);
+    const autoFillPayload = await buildServiceDailySheetAutoFillPayload(shopId, sheetDate);
+    res.json({ autoFillPayload });
   })
 );
 
