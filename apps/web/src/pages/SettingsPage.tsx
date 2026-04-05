@@ -156,7 +156,6 @@ export function SettingsPage() {
   const loadServiceTypes = async (shopId: string) => {
     setServiceTypesLoading(true);
     setSelectedTypeId(null);
-    setModelPrices([]);
     setPriceEdits({});
     try {
       const res = await api.get<ServiceTypeRow[]>('/services/types', { params: { shopId } });
