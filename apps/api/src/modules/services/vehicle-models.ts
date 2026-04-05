@@ -57,11 +57,12 @@ vehicleModelsRouter.put(
 
     const model = await prisma.vehicleModel.update({ where: { id: req.params.id }, data: req.body });
 
-    // Cascade the name change to all tables that store vehicleModel as a plain string
+    // Cascade the name change to every place that stores vehicleModel as a string
     if (nameChanging) {
       const oldName = existing.name;
       const newName = req.body.name as string;
       await Promise.all([
+        // Scalar string fields — plain updateMany
         prisma.serviceTypeModelPrice.updateMany({
           where: { vehicleModel: oldName },
           data: { vehicleModel: newName }
@@ -73,7 +74,13 @@ vehicleModelsRouter.put(
         prisma.serviceJob.updateMany({
           where: { vehicleModel: oldName },
           data: { vehicleModel: newName }
-        })
+        }),
+        // String[] array field — requires raw SQL array_replace
+        prisma.$executeRaw`
+          UPDATE "Part"
+          SET "applicableModels" = array_replace("applicableModels", ${oldName}, ${newName})
+          WHERE ${oldName} = ANY("applicableModels")
+        `
       ]);
     }
 
