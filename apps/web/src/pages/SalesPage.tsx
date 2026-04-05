@@ -241,6 +241,7 @@ interface InvoiceViewSale {
   } | null;
   creditSaleVoidRequests?: CreditSaleVoidRequest[];
   voucherEditRequests?: CreditVoucherEditRequest[];
+  returnRequests?: SaleReturnRequest[];
   items?: SaleInvoiceItem[];
 }
 
@@ -1918,18 +1919,6 @@ export function SalesPage() {
     );
   };
 
-  const renderSaleInvoiceActions = (sale: Sale) => (
-    <Space wrap size={8} className="app-table-action-group app-table-action-group--invoice">
-      <Button onClick={() => void openInvoiceView(sale.id)}>View</Button>
-      <Button onClick={() => void openPrintDocument(`/sales/${sale.id}/print`)}>
-        Print Invoice
-      </Button>
-      {renderCreditSaleVoidButton(sale)}
-      {renderVoucherEditButton(sale)}
-      {renderReturnRequestButton(sale)}
-    </Space>
-  );
-
   const buildDraftMenuItems = (): MenuProps['items'] => [
     {
       key: 'print-demand',
@@ -2445,7 +2434,7 @@ export function SalesPage() {
     );
   };
 
-  const renderReturnRequestButton = (sale: Sale) => {
+  const renderReturnRequestButton = (sale: Sale | InvoiceViewSale) => {
     const latestRequest = getLatestReturnRequest(sale);
     const latestCreditVoidRequest = getLatestCreditSaleVoidRequest(sale);
     const isPending = latestRequest?.status === 'REQUESTED';
@@ -2456,7 +2445,7 @@ export function SalesPage() {
         danger
         disabled={sale.status === 'CANCELLED' || sale.status === 'DRAFT' || isPending || creditVoidBlocksReturn}
         onClick={() => {
-          setReturnTarget(sale);
+          setReturnTarget(sale as Sale);
           setReturnReason('');
           setReturnQtyByItemId(
             Object.fromEntries(
@@ -2636,8 +2625,13 @@ export function SalesPage() {
         rowKey="id"
         loading={salesLoading}
         virtual
+        className="sales-register-table"
         dataSource={visibleSales}
         scroll={{ x: 'max-content', y: 540 }}
+        onRow={(row) => ({
+          onClick: () => void openInvoiceView(row.id),
+          style: { cursor: 'pointer' }
+        })}
         columns={[
           { title: 'Invoice', dataIndex: 'invoiceNo' },
           {
@@ -2674,11 +2668,6 @@ export function SalesPage() {
           {
             title: 'Return',
             render: (_, row) => renderReturnStatus(row)
-          },
-          {
-            title: 'Actions',
-            width: 320,
-            render: (_, row) => renderSaleInvoiceActions(row)
           }
         ]}
       />
@@ -2774,8 +2763,13 @@ export function SalesPage() {
         rowKey="id"
         loading={salesLoading}
         virtual
+        className="sales-register-table"
         dataSource={sales}
         scroll={{ x: 'max-content', y: 540 }}
+        onRow={(row) => ({
+          onClick: () => void openInvoiceView(row.id),
+          style: { cursor: 'pointer' }
+        })}
         columns={[
           { title: 'Invoice', dataIndex: 'invoiceNo' },
           {
@@ -2816,11 +2810,6 @@ export function SalesPage() {
           {
             title: 'Return',
             render: (_, row) => renderReturnStatus(row)
-          },
-          {
-            title: 'Actions',
-            width: 320,
-            render: (_, row) => renderSaleInvoiceActions(row)
           }
         ]}
       />
@@ -3048,7 +3037,7 @@ export function SalesPage() {
 
       <Modal
         open={invoiceViewOpen}
-        title={invoiceViewTarget ? `Invoice View - ${invoiceViewTarget.invoiceNo}` : 'Invoice View'}
+        title={invoiceViewTarget ? `Invoice — ${invoiceViewTarget.invoiceNo}` : 'Invoice Details'}
         width={980}
         footer={[
           <Button
@@ -3078,6 +3067,9 @@ export function SalesPage() {
           ) : null,
           invoiceViewTarget ? (
             <span key="edit-voucher-action">{renderVoucherEditButton(invoiceViewTarget)}</span>
+          ) : null,
+          invoiceViewTarget ? (
+            <span key="return-action">{renderReturnRequestButton(invoiceViewTarget)}</span>
           ) : null
         ]}
         onCancel={() => {

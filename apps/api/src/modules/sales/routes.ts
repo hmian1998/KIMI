@@ -2650,6 +2650,21 @@ salesRouter.get(
           }
         },
         items: { include: { part: true } },
+        returnRequests: {
+          orderBy: { requestedAt: 'desc' },
+          take: 1,
+          include: {
+            requestedBy: { select: { id: true, fullName: true, username: true } },
+            reviewedBy: { select: { id: true, fullName: true, username: true } },
+            items: {
+              include: {
+                saleItem: {
+                  include: { part: { select: { code: true, name: true } } }
+                }
+              }
+            }
+          }
+        },
         creditSaleVoidRequests: {
           orderBy: { requestedAt: 'desc' },
           take: 1,
