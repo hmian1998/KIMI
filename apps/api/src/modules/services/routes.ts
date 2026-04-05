@@ -1778,6 +1778,61 @@ servicesRouter.post(
   })
 );
 
+// ── Model Prices per Service Type ────────────────────────────────────────────
+
+const modelPriceSchema = z.object({
+  vehicleModel: z.string().trim().min(1).max(120),
+  price: z.coerce.number().nonnegative()
+});
+
+const modelPricesBulkSchema = z.object({
+  prices: z.array(modelPriceSchema)
+});
+
+// GET /services/types/:id/model-prices
+servicesRouter.get(
+  '/types/:id/model-prices',
+  asyncHandler(async (req, res) => {
+    const type = await prisma.serviceType.findUnique({ where: { id: req.params.id }, select: { shopId: true } });
+    if (!type) throw new HttpError(404, 'Service type not found');
+    assertShopAccess(req, type.shopId);
+    const prices = await prisma.serviceTypeModelPrice.findMany({
+      where: { serviceTypeId: req.params.id },
+      orderBy: { vehicleModel: 'asc' }
+    });
+    res.json(prices);
+  })
+);
+
+// PUT /services/types/:id/model-prices — bulk upsert (replace all)
+servicesRouter.put(
+  '/types/:id/model-prices',
+  requirePermission(PERMISSIONS.SERVICE_MANAGE),
+  validateBody(modelPricesBulkSchema),
+  asyncHandler(async (req, res) => {
+    const type = await prisma.serviceType.findUnique({ where: { id: req.params.id }, select: { shopId: true } });
+    if (!type) throw new HttpError(404, 'Service type not found');
+    assertShopAccess(req, type.shopId);
+
+    const { prices } = req.body as { prices: { vehicleModel: string; price: number }[] };
+
+    await prisma.$transaction([
+      prisma.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: req.params.id } }),
+      ...prices.map((p) =>
+        prisma.serviceTypeModelPrice.create({
+          data: { serviceTypeId: req.params.id, vehicleModel: p.vehicleModel, price: p.price }
+        })
+      )
+    ]);
+
+    const updated = await prisma.serviceTypeModelPrice.findMany({
+      where: { serviceTypeId: req.params.id },
+      orderBy: { vehicleModel: 'asc' }
+    });
+    res.json(updated);
+  })
+);
+
 servicesRouter.get(
   '/mechanics',
   asyncHandler(async (req, res) => {

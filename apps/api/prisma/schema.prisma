@@ -1026,9 +1026,31 @@ model ServiceType {
   bookings    ServiceBooking[]
   jobs        ServiceJob[]
   campaigns   ServiceCampaign[]
+  modelPrices ServiceTypeModelPrice[]
 
   @@unique([shopId, name])
   @@index([shopId, isActive])
+}
+
+model ServiceTypeModelPrice {
+  id            String      @id @default(uuid())
+  serviceTypeId String
+  vehicleModel  String
+  price         Decimal     @db.Decimal(12, 2)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+  serviceType   ServiceType @relation(fields: [serviceTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([serviceTypeId, vehicleModel])
+  @@index([serviceTypeId])
+}
+
+model VehicleModel {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  isActive  Boolean  @default(true)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
 }
 
 model ServiceBooking {
