@@ -741,14 +741,15 @@ export function ServicesPage() {
     }
   }, [activeServiceTab, selectedShopId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const loadCampaigns = useCallback(async (includeAll?: boolean) => {
+  const loadCampaigns = useCallback(async (includeAll?: boolean): Promise<ServiceCampaign[] | undefined> => {
     if (!selectedShopId) return;
     setCampaignsLoading(true);
     try {
-      const res = await api.get('/service-campaigns', {
+      const res = await api.get<ServiceCampaign[]>('/service-campaigns', {
         params: { shopId: selectedShopId, includeAll: includeAll ?? campaignIncludeAll }
       });
       setCampaigns(res.data);
+      return res.data;
     } catch {
       message.error('Failed to load campaigns');
     } finally {
@@ -2806,7 +2807,15 @@ export function ServicesPage() {
     setBillingReviewConfirmed(false);
     setBillingReviewPaymentMethod(null);
     setBillingCampaignId(null);
-    loadCampaigns(false);
+    void (async () => {
+      const fresh = await loadCampaigns(false);
+      if (fresh) {
+        const active = fresh.filter((c) => c.status === 'ACTIVE');
+        if (active.length === 1) {
+          setBillingCampaignId(active[0].id);
+        }
+      }
+    })();
   };
 
   function campaignDiscountLabel(c: ServiceCampaign): string {
@@ -2822,7 +2831,7 @@ export function ServicesPage() {
   function computeBillingCampaignDiscount(rows: BillingReviewRow[], campaign: ServiceCampaign | null): number {
     if (!campaign) return 0;
     const pct = Number(campaign.discountValue) / 100;
-    return rows.reduce((sum, row) => {
+    const rawDiscount = rows.reduce((sum, row) => {
       const isLabour = row.type === 'SERVICE';
       const isPart = row.type === 'PART';
       let lineDiscount = 0;
@@ -2832,6 +2841,8 @@ export function ServicesPage() {
       else if (campaign.discountType === 'FREE_SERVICE' && isLabour) lineDiscount = row.lineTotal;
       return sum + lineDiscount;
     }, 0);
+    const cap = campaign.maxCapAmount != null ? Number(campaign.maxCapAmount) : Infinity;
+    return Math.min(rawDiscount, cap);
   }
 
   const openCampaignModal = (campaign?: ServiceCampaign) => {
@@ -5707,7 +5718,12 @@ export function ServicesPage() {
                   <Alert
                     type="success"
                     showIcon
-                    message={`Campaign discount: −${billingCampaignDiscount.toFixed(2)}`}
+                    message={`Campaign discount: −${billingCampaignDiscount.toFixed(2)}${
+                      billingActiveCampaign.maxCapAmount != null &&
+                      billingCampaignDiscount >= Number(billingActiveCampaign.maxCapAmount)
+                        ? ` (capped at ${Number(billingActiveCampaign.maxCapAmount).toFixed(2)})`
+                        : ''
+                    }`}
                     description={`Discounted total: ${billingReviewGrandTotal.toFixed(2)}`}
                   />
                 ) : null}
