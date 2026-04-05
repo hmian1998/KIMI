@@ -526,12 +526,6 @@ export function SettingsPage() {
                       <Alert type="warning" message="No vehicle models defined. Add models in the Vehicle Models tab." />
                     ) : (
                       <>
-                        <Alert
-                          type="info"
-                          showIcon
-                          style={{ marginBottom: 12 }}
-                          message="Leave blank to use the service's base price for that model. Enter a price to override."
-                        />
                         <Table
                           rowKey="name"
                           size="small"
@@ -540,13 +534,13 @@ export function SettingsPage() {
                           columns={[
                             { title: 'Vehicle Model', dataIndex: 'name', width: 200 },
                             {
-                              title: 'Price (PKR)',
+                              title: 'Price Override (PKR) — blank uses base price',
                               render: (_, vm: VehicleModelRow) => (
                                 <Input
                                   type="number"
                                   min={0}
                                   step={50}
-                                  placeholder={`Base: ${Number(serviceTypes.find((t) => t.id === selectedTypeId)?.basePrice ?? 0).toFixed(2)}`}
+                                  placeholder={`Default: ${Number(serviceTypes.find((t) => t.id === selectedTypeId)?.basePrice ?? 0).toFixed(2)}`}
                                   value={priceEdits[vm.name] ?? ''}
                                   onChange={(e) => setPriceEdits((prev) => ({ ...prev, [vm.name]: e.target.value }))}
                                   style={{ width: 160 }}
