@@ -157,11 +157,7 @@ export function TransfersPage() {
   const [clockTick, setClockTick] = useState(() => Date.now());
   const [duplicateDemandPrompt, setDuplicateDemandPrompt] = useState<DuplicateDemandPrompt | null>(null);
   const [requestCreateOpen, setRequestCreateOpen] = useState(false);
-  const [isPushMode, setIsPushMode] = useState(false);
-  const [pushSelectedKeys, setPushSelectedKeys] = useState<string[]>([]);
-  const [pushQtyByPartId, setPushQtyByPartId] = useState<Record<string, number>>({});
   const selectedSupplyingShopId = Form.useWatch('toShopId', form) as string | undefined;
-  const selectedDestinationShopId = Form.useWatch('fromShopId', form) as string | undefined;
   const requestPartId = Form.useWatch('partId', itemForm) as string | undefined;
   const initialDemandCountRef = useRef<number | null>(null);
   const duplicateDemandResolverRef = useRef<((value: boolean) => void) | null>(null);
@@ -381,37 +377,12 @@ export function TransfersPage() {
   }, [allShops, form, selectedShopId]);
 
   useEffect(() => {
-    if (isPushMode) {
-      // Push mode: current shop supplies, destination shop receives
-      setPushSelectedKeys([]);
-      setPushQtyByPartId({});
-      if (!selectedShopId || !selectedDestinationShopId || selectedDestinationShopId === selectedShopId) {
-        setDemandableParts([]);
-        return;
-      }
-      void api
-        .get('/transfers/parts-catalog', {
-          params: { requestingShopId: selectedDestinationShopId, supplyingShopId: selectedShopId }
-        })
-        .then((r) => {
-          const parts: InventoryPart[] = r.data;
-          setDemandableParts(parts);
-          // Pre-fill qty with each part's full available quantity
-          const defaultQty: Record<string, number> = {};
-          for (const p of parts) {
-            defaultQty[p.id] = Math.max(1, Number(p.availableQuantity ?? 1));
-          }
-          setPushQtyByPartId(defaultQty);
-        })
-        .catch(() => setDemandableParts([]));
-    } else {
-      if (!selectedSupplyingShopId) {
-        setDemandableParts([]);
-        return;
-      }
-      void loadDemandableParts(selectedSupplyingShopId);
+    if (!selectedSupplyingShopId) {
+      setDemandableParts([]);
+      return;
     }
-  }, [isPushMode, selectedSupplyingShopId, selectedDestinationShopId, selectedShopId, loadDemandableParts]); // eslint-disable-line react-hooks/exhaustive-deps
+    void loadDemandableParts(selectedSupplyingShopId);
+  }, [selectedSupplyingShopId, loadDemandableParts]);
 
   useEffect(() => {
     if (!selectedShopId) {
@@ -671,16 +642,8 @@ export function TransfersPage() {
   };
 
   const createRequest = async (values: any) => {
-    let submitItems = items;
-
-    if (isPushMode) {
-      submitItems = pushSelectedKeys
-        .map((partId) => ({ partId, quantityRequested: Math.max(1, pushQtyByPartId[partId] ?? 1) }))
-        .filter((item) => item.quantityRequested > 0);
-    }
-
-    if (submitItems.length === 0) {
-      const detail = isPushMode ? 'Select at least one part to push' : 'Add at least one demand item';
+    if (items.length === 0) {
+      const detail = 'Add at least one demand item';
       setRequestFormFeedback({ type: 'error', message: detail });
       message.error(detail);
       return;
@@ -688,19 +651,15 @@ export function TransfersPage() {
 
     try {
       setRequestFormFeedback(null);
-      const payload = isPushMode
-        ? { fromShopId: values.fromShopId, toShopId: selectedShopId, notes: values.notes, items: submitItems }
-        : { fromShopId: selectedShopId, toShopId: values.toShopId, notes: values.notes, items: submitItems };
+      const payload = { fromShopId: selectedShopId, toShopId: values.toShopId, notes: values.notes, items };
 
       const response = await api.post<TransferRequest>('/transfers/requests', payload);
-      message.success(isPushMode ? 'Supply push request created' : 'Inter-shop demand request created');
+      message.success('Inter-shop demand request created');
       syncTransferResponse(response.data);
       form.resetFields();
-      form.setFieldsValue(isPushMode ? {} : { fromShopId: selectedShopId });
+      form.setFieldsValue({ fromShopId: selectedShopId });
       setItems([]);
-      setPushSelectedKeys([]);
-      setPushQtyByPartId({});
-      setRequestFormFeedback({ type: 'success', message: isPushMode ? 'Supply push created — approve and dispatch from this shop.' : 'Inter-shop demand request created successfully.' });
+      setRequestFormFeedback({ type: 'success', message: 'Inter-shop demand request created successfully.' });
       setRequestCreateOpen(false);
     } catch (error) {
       const detail = getApiErrorMessage(error, 'Failed to create transfer request');
@@ -1571,10 +1530,10 @@ export function TransfersPage() {
 
       <Modal
         open={requestCreateOpen}
-        title={isPushMode ? 'Push Parts to Another Shop' : 'Create Internal Demand Request'}
+        title="Create Internal Demand Request"
         footer={null}
         width={860}
-        onCancel={() => { setRequestCreateOpen(false); setIsPushMode(false); setPushSelectedKeys([]); setPushQtyByPartId({}); }}
+        onCancel={() => setRequestCreateOpen(false)}
         destroyOnClose={false}
       >
         <Form form={form} layout="vertical" onFinish={createRequest}>
@@ -1582,218 +1541,104 @@ export function TransfersPage() {
             <Alert style={{ marginBottom: 12 }} type={requestFormFeedback.type} showIcon message={requestFormFeedback.message} />
           ) : null}
 
-          <div style={{ marginBottom: 16, display: 'flex', gap: 8 }}>
-            <Button
-              type={!isPushMode ? 'primary' : 'default'}
-              onClick={() => { setIsPushMode(false); setItems([]); setPushSelectedKeys([]); setPushQtyByPartId({}); itemForm.resetFields(); form.setFieldsValue({ fromShopId: selectedShopId, toShopId: undefined }); }}
-            >
-              Demand from Supplier
-            </Button>
-            <Button
-              type={isPushMode ? 'primary' : 'default'}
-              onClick={() => { setIsPushMode(true); setItems([]); setPushSelectedKeys([]); setPushQtyByPartId({}); itemForm.resetFields(); form.setFieldsValue({ fromShopId: undefined, toShopId: selectedShopId }); }}
-            >
-              Push from This Shop
-            </Button>
-          </div>
-
-          {isPushMode ? (
-            <>
-              <Form.Item label="Supplying Shop (This Shop)" style={{ marginBottom: 8 }}>
-                <Select disabled value={selectedShopId} options={requestingShopOptions} />
-              </Form.Item>
-              <Form.Item name="fromShopId" label="Destination Shop (Receives Parts)" rules={[{ required: true }]}>
-                <Select
-                  showSearch
-                  optionFilterProp="label"
-                  placeholder="Select shop to push parts to..."
-                  options={requestingShopOptions.filter((shop) => shop.value !== selectedShopId)}
-                />
-              </Form.Item>
-            </>
-          ) : (
-            <>
-              <Form.Item name="fromShopId" label="Requesting Shop" rules={[{ required: true }]}>
-                <Select showSearch optionFilterProp="label" options={requestingShopOptions} disabled />
-              </Form.Item>
-              <Form.Item name="toShopId" label="Supplying Shop" rules={[{ required: true }]}>
-                <Select
-                  showSearch
-                  optionFilterProp="label"
-                  options={requestingShopOptions.filter((shop) => shop.value !== form.getFieldValue('fromShopId'))}
-                />
-              </Form.Item>
-            </>
-          )}
+          <Form.Item name="fromShopId" label="Requesting Shop" rules={[{ required: true }]}>
+            <Select showSearch optionFilterProp="label" options={requestingShopOptions} disabled />
+          </Form.Item>
+          <Form.Item name="toShopId" label="Supplying Shop" rules={[{ required: true }]}>
+            <Select
+              showSearch
+              optionFilterProp="label"
+              options={requestingShopOptions.filter((shop) => shop.value !== form.getFieldValue('fromShopId'))}
+            />
+          </Form.Item>
 
           <Form.Item name="notes" label="Request Notes">
             <Input.TextArea rows={3} />
           </Form.Item>
 
-          {isPushMode ? (
-            <Card
-              size="small"
-              title={`Parts to Push (${pushSelectedKeys.length} selected)`}
-              extra={
-                demandableParts.length > 0 ? (
-                  <Space>
-                    <Button
-                      size="small"
-                      onClick={() => {
-                        setPushSelectedKeys(demandableParts.map((p) => p.id));
-                      }}
-                    >
-                      Select All
-                    </Button>
-                    <Button
-                      size="small"
-                      onClick={() => setPushSelectedKeys([])}
-                      disabled={pushSelectedKeys.length === 0}
-                    >
-                      Deselect All
-                    </Button>
-                  </Space>
-                ) : null
-              }
-            >
-              {!selectedDestinationShopId || selectedDestinationShopId === selectedShopId ? (
-                <Typography.Text type="secondary">Select a destination shop above to load available parts.</Typography.Text>
-              ) : demandableParts.length === 0 ? (
-                <Typography.Text type="secondary">No parts available to push to this shop.</Typography.Text>
-              ) : (
-                <Table
-                  size="small"
-                  rowKey={(row) => row.id}
-                  pagination={{ pageSize: 8, showSizeChanger: false, size: 'small' }}
-                  dataSource={demandableParts}
-                  rowSelection={{
-                    type: 'checkbox',
-                    selectedRowKeys: pushSelectedKeys,
-                    onChange: (keys) => setPushSelectedKeys(keys as string[])
-                  }}
-                  columns={[
-                    {
-                      title: 'Code',
-                      dataIndex: 'code',
-                      width: 110
-                    },
-                    {
-                      title: 'Part Name',
-                      dataIndex: 'name'
-                    },
-                    {
-                      title: 'Avail @ This Shop',
-                      width: 130,
-                      align: 'right' as const,
-                      render: (_: unknown, row: InventoryPart) => Number(row.availableQuantity ?? 0)
-                    },
-                    {
-                      title: 'Push Qty',
-                      width: 110,
-                      render: (_: unknown, row: InventoryPart) => (
-                        <InputNumber
-                          min={1}
-                          max={Number(row.availableQuantity ?? 9999) || 9999}
-                          size="small"
-                          style={{ width: '100%' }}
-                          value={pushQtyByPartId[row.id] ?? Math.max(1, Number(row.availableQuantity ?? 1))}
-                          onChange={(v) =>
-                            setPushQtyByPartId((prev) => ({ ...prev, [row.id]: Number(v ?? 1) }))
-                          }
-                        />
-                      )
-                    }
-                  ]}
-                />
-              )}
-            </Card>
-          ) : (
-            <>
-              <Card size="small" title="Demand Items">
-                <Form form={itemForm} layout="vertical">
-                  <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
-                    <Select
-                      showSearch
-                      placeholder="Search Main Store / supplying shop part..."
-                      optionRender={renderDemandablePartOption}
-                      filterOption={(input, option) =>
-                        matchesOptionSearch(option as { searchText?: string; data?: { searchText?: string } } | undefined, input)
-                      }
-                      options={demandablePartOptions}
-                      popupClassName="transfer-part-select-dropdown"
-                      popupMatchSelectWidth={620}
-                    />
-                  </Form.Item>
-                  {selectedDemandPart ? (
-                    <div className="transfer-part-selected-card">
-                      <div className="transfer-part-selected-card__title">
-                        <Typography.Text strong>{selectedDemandPart.code}</Typography.Text>
-                        <Typography.Text>{selectedDemandPart.name}</Typography.Text>
-                      </div>
-                      <Space wrap size={8}>
-                        <Tag color="green">Supply Available {Number(selectedDemandPart.availableQuantity ?? 0)}</Tag>
-                        <Tag color="blue">Your Shop Available {selectedShopStockByCode[selectedDemandPart.code] ?? 0}</Tag>
-                      </Space>
-                    </div>
-                  ) : null}
-                  <Form.Item name="quantityRequested" label="Demand Qty" rules={[{ required: true }]}>
-                    <InputNumber min={1} style={{ width: '100%' }} />
-                  </Form.Item>
-                  <Form.Item name="notes" label="Item Notes">
-                    <Input />
-                  </Form.Item>
-                  <Button onClick={addItem} block>
-                    Add Demand Item
-                  </Button>
-                </Form>
-              </Card>
-
-              <Table
-                style={{ marginTop: 12 }}
-                size="small"
-                rowKey={(row) => row.partId}
-                pagination={false}
-                dataSource={items}
-                columns={[
-                  {
-                    title: 'Part',
-                    render: (_, row) => {
-                      const part = demandablePartById[row.partId];
-                      return part ? `${part.code} - ${part.name}` : row.partId;
-                    }
-                  },
-                  {
-                    title: 'Current @ Your Shop',
-                    render: (_, row) => {
-                      const part = demandablePartById[row.partId];
-                      if (!part) return '-';
-                      return selectedShopStockByCode[part.code] ?? 0;
-                    }
-                  },
-                  {
-                    title: 'Available @ Supply',
-                    render: (_, row) => {
-                      const part = demandablePartById[row.partId];
-                      if (!part) return '-';
-                      return Number(part.availableQuantity ?? 0);
-                    }
-                  },
-                  { title: 'Qty', dataIndex: 'quantityRequested' },
-                  {
-                    title: 'Action',
-                    render: (_, row) => (
-                      <Button danger onClick={() => setItems((prev) => prev.filter((item) => item.partId !== row.partId))}>
-                        Remove
-                      </Button>
-                    )
+          <Card size="small" title="Demand Items">
+            <Form form={itemForm} layout="vertical">
+              <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
+                <Select
+                  showSearch
+                  placeholder="Search Main Store / supplying shop part..."
+                  optionRender={renderDemandablePartOption}
+                  filterOption={(input, option) =>
+                    matchesOptionSearch(option as { searchText?: string; data?: { searchText?: string } } | undefined, input)
                   }
-                ]}
-              />
-            </>
-          )}
+                  options={demandablePartOptions}
+                  popupClassName="transfer-part-select-dropdown"
+                  popupMatchSelectWidth={620}
+                />
+              </Form.Item>
+              {selectedDemandPart ? (
+                <div className="transfer-part-selected-card">
+                  <div className="transfer-part-selected-card__title">
+                    <Typography.Text strong>{selectedDemandPart.code}</Typography.Text>
+                    <Typography.Text>{selectedDemandPart.name}</Typography.Text>
+                  </div>
+                  <Space wrap size={8}>
+                    <Tag color="green">Supply Available {Number(selectedDemandPart.availableQuantity ?? 0)}</Tag>
+                    <Tag color="blue">Your Shop Available {selectedShopStockByCode[selectedDemandPart.code] ?? 0}</Tag>
+                  </Space>
+                </div>
+              ) : null}
+              <Form.Item name="quantityRequested" label="Demand Qty" rules={[{ required: true }]}>
+                <InputNumber min={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item name="notes" label="Item Notes">
+                <Input />
+              </Form.Item>
+              <Button onClick={addItem} block>
+                Add Demand Item
+              </Button>
+            </Form>
+          </Card>
+
+          <Table
+            style={{ marginTop: 12 }}
+            size="small"
+            rowKey={(row) => row.partId}
+            pagination={false}
+            dataSource={items}
+            columns={[
+              {
+                title: 'Part',
+                render: (_, row) => {
+                  const part = demandablePartById[row.partId];
+                  return part ? `${part.code} - ${part.name}` : row.partId;
+                }
+              },
+              {
+                title: 'Current @ Your Shop',
+                render: (_, row) => {
+                  const part = demandablePartById[row.partId];
+                  if (!part) return '-';
+                  return selectedShopStockByCode[part.code] ?? 0;
+                }
+              },
+              {
+                title: 'Available @ Supply',
+                render: (_, row) => {
+                  const part = demandablePartById[row.partId];
+                  if (!part) return '-';
+                  return Number(part.availableQuantity ?? 0);
+                }
+              },
+              { title: 'Qty', dataIndex: 'quantityRequested' },
+              {
+                title: 'Action',
+                render: (_, row) => (
+                  <Button danger onClick={() => setItems((prev) => prev.filter((item) => item.partId !== row.partId))}>
+                    Remove
+                  </Button>
+                )
+              }
+            ]}
+          />
 
           <Button style={{ marginTop: 12 }} htmlType="submit" type="primary" block>
-            {isPushMode ? `Push ${pushSelectedKeys.length} Part${pushSelectedKeys.length === 1 ? '' : 's'} to Shop` : 'Create Request'}
+            Create Request
           </Button>
         </Form>
       </Modal>
