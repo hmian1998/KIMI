@@ -277,7 +277,7 @@ export function SettingsPage() {
         .map(([vehicleModel, price]) => ({ vehicleModel, price: Number(price) }));
       await api.put(`/services/types/${selectedTypeId}/model-prices`, { prices });
       message.success('Model prices saved');
-      await loadModelPrices(selectedTypeId);
+      await Promise.all([loadModelPrices(selectedTypeId), loadServiceTypes(pricingShopId)]);
     } catch (error) {
       message.error(getApiErrorMessage(error, 'Failed to save model prices'));
     } finally {

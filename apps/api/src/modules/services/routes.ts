@@ -1825,6 +1825,15 @@ servicesRouter.put(
       )
     ]);
 
+    // Set base price to the minimum model price so it reflects the lowest tier
+    if (prices.length > 0) {
+      const minPrice = Math.min(...prices.map((p) => p.price));
+      await prisma.serviceType.update({
+        where: { id: req.params.id },
+        data: { basePrice: minPrice }
+      });
+    }
+
     const updated = await prisma.serviceTypeModelPrice.findMany({
       where: { serviceTypeId: req.params.id },
       orderBy: { vehicleModel: 'asc' }
