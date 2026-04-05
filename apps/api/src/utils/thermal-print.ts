@@ -141,9 +141,7 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
   const brandLines = [
     `<div class="brand">${escapeHtml(input.brand.name)}</div>`,
     input.brand.subtitle ? `<div class="addr">${escapeHtml(input.brand.subtitle)}</div>` : '',
-    input.brand.address ? `<div class="addr">${escapeHtml(input.brand.address)}</div>` : '',
-    input.brand.phone ? `<div class="phone">${escapeHtml(input.brand.phone)}</div>` : '',
-    input.brand.email ? `<div class="phone">${escapeHtml(input.brand.email)}</div>` : ''
+    input.brand.address ? `<div class="addr">${escapeHtml(input.brand.address)}</div>` : ''
   ]
     .filter(Boolean)
     .join('');

@@ -706,6 +706,7 @@ model InventoryTransaction {
   createdBy   User?            @relation("InventoryTxnCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
 
   @@index([shopId, createdAt])
+  @@index([partId, shopId, createdAt])
   @@index([referenceType, referenceId])
 }
 
@@ -932,6 +933,9 @@ model Sale {
   scrapLedgerEntries ScrapLedgerEntry[]
 
   @@index([shopId, saleDate])
+  @@index([shopId, status])
+  @@index([shopId, status, saleDate])
+  @@index([customerId, shopId, status])
   @@index([manualBookNo, manualPageNo])
   @@index([customerId])
   @@index([servicePlatformId])
@@ -1356,6 +1360,7 @@ model FinancialTransaction {
   createdBy       User?              @relation("FinancialTxnCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
 
   @@index([shopId, transactionDate])
+  @@index([shopId, accountHeadId, transactionDate])
   @@index([source, sourceRefId])
 }
 
@@ -1713,6 +1718,7 @@ model SMSLog {
   shop         Shop?     @relation(fields: [shopId], references: [id], onDelete: SetNull)
   customer     Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
 
+  @@index([shopId, createdAt])
   @@index([createdAt])
 }
 
@@ -1724,6 +1730,8 @@ model CallLog {
   callTime    DateTime @default(now())
   createdAt   DateTime @default(now())
   shop        Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+
+  @@index([shopId, callTime])
 }
 
 model IntegrationConfig {
@@ -1759,6 +1767,7 @@ model AuditLog {
   shop       Shop?    @relation(fields: [shopId], references: [id], onDelete: SetNull)
   user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
 
+  @@index([shopId, createdAt])
   @@index([createdAt])
   @@index([entity, entityId])
 }

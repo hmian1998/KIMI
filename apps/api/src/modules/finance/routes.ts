@@ -2324,7 +2324,7 @@ financeRouter.get(
       </div>
       <table class="meta">
         <tr><td><strong>Customer Code</strong></td><td>${detail.customer.code}</td><td><strong>Business Name</strong></td><td>${detail.customer.businessName || detail.customer.fullName}</td></tr>
-        <tr><td><strong>Contact</strong></td><td>${detail.customer.fullName}</td><td><strong>Phone</strong></td><td>${detail.customer.phone}</td></tr>
+        <tr><td><strong>Contact</strong></td><td>${detail.customer?.fullName || '-'}</td><td><strong>Phone</strong></td><td>${detail.customer?.phone || '-'}</td></tr>
         <tr><td><strong>Region</strong></td><td>${detail.customer.region || '-'}</td><td><strong>Sales Manager</strong></td><td>${detail.customer.salesManagerName || '-'}</td></tr>
       </table>
       <table class="meta">
