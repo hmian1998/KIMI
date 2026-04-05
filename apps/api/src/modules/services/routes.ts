@@ -1816,14 +1816,18 @@ servicesRouter.put(
 
     const { prices } = req.body as { prices: { vehicleModel: string; price: number }[] };
 
-    await prisma.$transaction([
-      prisma.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: req.params.id } }),
-      ...prices.map((p) =>
-        prisma.serviceTypeModelPrice.create({
-          data: { serviceTypeId: req.params.id, vehicleModel: p.vehicleModel, price: p.price }
-        })
-      )
-    ]);
+    await prisma.$transaction(async (tx) => {
+      await tx.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: req.params.id } });
+      if (prices.length > 0) {
+        await tx.serviceTypeModelPrice.createMany({
+          data: prices.map((p) => ({
+            serviceTypeId: req.params.id,
+            vehicleModel: p.vehicleModel,
+            price: p.price
+          }))
+        });
+      }
+    });
 
     // Set base price to the minimum model price so it reflects the lowest tier
     if (prices.length > 0) {
@@ -1869,14 +1873,16 @@ servicesRouter.post(
       const targetId = targetByName.get(src.name.toLowerCase());
       if (!targetId) { skipped++; continue; }
 
-      await prisma.$transaction([
-        prisma.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: targetId } }),
-        ...src.modelPrices.map((p) =>
-          prisma.serviceTypeModelPrice.create({
-            data: { serviceTypeId: targetId, vehicleModel: p.vehicleModel, price: p.price }
-          })
-        )
-      ]);
+      await prisma.$transaction(async (tx) => {
+        await tx.serviceTypeModelPrice.deleteMany({ where: { serviceTypeId: targetId } });
+        await tx.serviceTypeModelPrice.createMany({
+          data: src.modelPrices.map((p) => ({
+            serviceTypeId: targetId,
+            vehicleModel: p.vehicleModel,
+            price: Number(p.price)
+          }))
+        });
+      });
       copied++;
     }
 
