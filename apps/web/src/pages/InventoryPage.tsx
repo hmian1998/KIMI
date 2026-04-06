@@ -313,6 +313,17 @@ export function InventoryPage() {
   const [updatePartFeedback, setUpdatePartFeedback] = useState<InventoryFeedback | null>(null);
   const [createPartFeedback, setCreatePartFeedback] = useState<InventoryFeedback | null>(null);
   const [deleteRequestFeedback, setDeleteRequestFeedback] = useState<InventoryFeedback | null>(null);
+  const [syncSourceShopId, setSyncSourceShopId] = useState<string>('');
+  const [syncTargetShopIds, setSyncTargetShopIds] = useState<string[]>([]);
+  const [syncLoading, setSyncLoading] = useState(false);
+  const [syncResult, setSyncResult] = useState<{
+    totalSourceParts: number;
+    categoriesCreated: number;
+    partsCreated: number;
+    partsUpdated: number;
+    stocksInitialized: number;
+    targetShops: string[];
+  } | null>(null);
   const [categorySetupOpen, setCategorySetupOpen] = useState(false);
   const [partSetupOpen, setPartSetupOpen] = useState(false);
   const [bulkToolsOpen, setBulkToolsOpen] = useState(false);
@@ -1141,6 +1152,25 @@ export function InventoryPage() {
       ]
     : [];
 
+  const runCatalogSync = async () => {
+    if (!syncSourceShopId) { message.error('Select a source shop.'); return; }
+    if (syncTargetShopIds.length === 0) { message.error('Select at least one target shop.'); return; }
+    setSyncLoading(true);
+    setSyncResult(null);
+    try {
+      const result = await api.post<typeof syncResult>('/inventory/parts/sync-catalog', {
+        sourceShopId: syncSourceShopId,
+        targetShopIds: syncTargetShopIds
+      });
+      setSyncResult(result.data);
+      message.success(`Sync complete — ${result.data?.partsCreated ?? 0} created, ${result.data?.partsUpdated ?? 0} updated.`);
+    } catch (err) {
+      message.error(getApiErrorMessage(err));
+    } finally {
+      setSyncLoading(false);
+    }
+  };
+
   return (
     <div className="inventory-page">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
@@ -1775,6 +1805,94 @@ export function InventoryPage() {
                   }
                 ]}
               />
+            </Card>
+          ) : null}
+
+          {isSystemAdmin ? (
+            <Card
+              title="Parts Catalog Sync"
+              className="inventory-panel-card"
+              extra={
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Copy all parts &amp; categories from one shop into selected shops (quantities untouched)
+                </Typography.Text>
+              }
+            >
+              <Space direction="vertical" size={14} style={{ width: '100%' }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message="One-click catalog mirror"
+                  description="Copies every non-archived part (with its category) from the source shop into each target shop. Parts that already exist in the target are updated (name, prices, models). Stock quantities are never changed. Missing categories are created automatically."
+                />
+                <Row gutter={16}>
+                  <Col xs={24} md={8}>
+                    <div style={{ marginBottom: 6, fontWeight: 600 }}>Source Shop</div>
+                    <Select
+                      style={{ width: '100%' }}
+                      placeholder="Select source shop"
+                      value={syncSourceShopId || undefined}
+                      onChange={(val) => {
+                        setSyncSourceShopId(val);
+                        setSyncTargetShopIds([]);
+                        setSyncResult(null);
+                      }}
+                      options={shops.map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+                    />
+                  </Col>
+                  <Col xs={24} md={16}>
+                    <div style={{ marginBottom: 6, fontWeight: 600 }}>Target Shops (multi-select)</div>
+                    <Select
+                      mode="multiple"
+                      style={{ width: '100%' }}
+                      placeholder="Select one or more target shops"
+                      value={syncTargetShopIds}
+                      onChange={(vals) => { setSyncTargetShopIds(vals); setSyncResult(null); }}
+                      options={shops
+                        .filter((s) => s.id !== syncSourceShopId)
+                        .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
+                      disabled={!syncSourceShopId}
+                    />
+                  </Col>
+                </Row>
+
+                {syncResult ? (
+                  <Alert
+                    type="success"
+                    showIcon
+                    message={`Sync complete — ${syncResult.targetShops.join(', ')}`}
+                    description={
+                      <Space direction="vertical" size={2}>
+                        <span>Source parts: <strong>{syncResult.totalSourceParts}</strong></span>
+                        <span>Parts created: <strong>{syncResult.partsCreated}</strong> &nbsp;|&nbsp; Parts updated: <strong>{syncResult.partsUpdated}</strong></span>
+                        <span>Stock records initialised: <strong>{syncResult.stocksInitialized}</strong> &nbsp;|&nbsp; Categories created: <strong>{syncResult.categoriesCreated}</strong></span>
+                      </Space>
+                    }
+                  />
+                ) : null}
+
+                <Popconfirm
+                  title="Sync Parts Catalog"
+                  description={
+                    <Space direction="vertical" size={2}>
+                      <span>This will copy all parts from the source shop into {syncTargetShopIds.length} target shop(s).</span>
+                      <span>Existing parts will be updated (name, price, models). Quantities are never modified.</span>
+                    </Space>
+                  }
+                  onConfirm={() => void runCatalogSync()}
+                  okText="Yes, Sync Now"
+                  cancelText="Cancel"
+                  disabled={!syncSourceShopId || syncTargetShopIds.length === 0}
+                >
+                  <Button
+                    type="primary"
+                    loading={syncLoading}
+                    disabled={!syncSourceShopId || syncTargetShopIds.length === 0}
+                  >
+                    {syncLoading ? 'Syncing…' : `Sync to ${syncTargetShopIds.length || '?'} Shop(s)`}
+                  </Button>
+                </Popconfirm>
+              </Space>
             </Card>
           ) : null}
         </Space>
