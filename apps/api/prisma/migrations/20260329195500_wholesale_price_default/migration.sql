@@ -1,0 +1,2 @@
+ALTER TABLE "Part"
+ALTER COLUMN "wholesalePrice" SET DEFAULT 0;

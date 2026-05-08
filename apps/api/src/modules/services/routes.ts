@@ -19,14 +19,20 @@ import dayjs from 'dayjs';
 import { Request, Router } from 'express';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
-import { matchesVehicleModel, toCanonicalVehicleModel } from '../../constants/vehicle-models.js';
+import { isCroDesignation, isServiceMechanicDesignation } from '../../constants/hr.js';
+import { matchesVehicleModel, toCanonicalVehicleModel, VEHICLE_MODELS } from '../../constants/vehicle-models.js';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission, requireRole } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
+import { CNIC_REGEX, isValidCnic, normalizeCnic } from '../../utils/cnic.js';
+import { assertAttendanceOperationsReady, buildTodayAttendanceDayGate } from '../../utils/attendance-control.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
 import { HttpError } from '../../utils/errors.js';
+import { syncSaleToFbrPos } from '../../utils/fbr-pos.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
+import { allocateFifoCostBatches, materializeReferenceAllocationsAsIncomingBatches } from '../../utils/inventory-costing.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
 import { sendSMS } from '../../utils/sms.js';
 import {
@@ -43,6 +49,41 @@ import {
   type ServiceDailySheetPayload
 } from './daily-sheet.js';
 import { createSaleFlow, SALE_PAYMENT_METHODS } from '../sales/service.js';
+import { normalizeUppercaseText } from '../../utils/text-normalization.js';
+
+const is99999PackageCode = (code?: string | null) => (code ?? '').trim().toUpperCase().startsWith('99999');
+
+const optionalVehicleModelSchema = z
+  .string()
+  .trim()
+  .max(80)
+  .optional()
+  .transform((value, ctx) => {
+    if (!value) {
+      return undefined;
+    }
+    const canonical = toCanonicalVehicleModel(value);
+    if (!canonical) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `Invalid vehicle model "${value}". Allowed: ${VEHICLE_MODELS.join(', ')}`
+      });
+      return z.NEVER;
+    }
+    return canonical;
+  });
+
+const requiredVehicleModelSchema = z.string().trim().min(1).max(120).transform((value, ctx) => {
+  const canonical = toCanonicalVehicleModel(value);
+  if (!canonical) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Invalid vehicle model "${value}". Allowed: ${VEHICLE_MODELS.join(', ')}`
+    });
+    return z.NEVER;
+  }
+  return canonical;
+});
 
 const serviceTypeSchema = z.object({
   shopId: z.string().uuid(),
@@ -50,6 +91,17 @@ const serviceTypeSchema = z.object({
   description: z.string().optional(),
   basePrice: z.coerce.number().nonnegative(),
   isActive: z.boolean().optional().default(true)
+});
+
+const serviceLookupQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  lookup: z.coerce.boolean().optional()
+});
+
+const servicePlatformListQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  showAll: z.coerce.boolean().optional(),
+  lookup: z.coerce.boolean().optional()
 });
 
 const notFutureDate = (label: string) =>
@@ -61,7 +113,7 @@ const bookingSchema = z.object({
   serviceTypeId: z.string().uuid(),
   vehicleType: z.string().max(50).optional(),
   vehicleMake: z.string().max(80).optional(),
-  vehicleModel: z.string().max(80).optional(),
+  vehicleModel: optionalVehicleModelSchema,
   vehicleYear: z.coerce.number().int().min(1900).max(2100).optional(),
   vehicleRegistrationNo: z.string().max(30).optional(),
   vehicleChassisNo: z.string().max(50).optional(),
@@ -81,7 +133,7 @@ const jobSchema = z.object({
   serviceTypeId: z.string().uuid().optional(),
   vehicleType: z.string().max(50).optional(),
   vehicleMake: z.string().max(80).optional(),
-  vehicleModel: z.string().max(80).optional(),
+  vehicleModel: optionalVehicleModelSchema,
   vehicleYear: z.coerce.number().int().min(1900).max(2100).optional(),
   vehicleRegistrationNo: z.string().max(30).optional(),
   vehicleChassisNo: z.string().max(50).optional(),
@@ -105,6 +157,7 @@ const laborSchema = z.object({
   warrantySelected: z.boolean().optional().default(false),
   warrantyProvider: z.string().max(30).optional(),
   warrantyReason: z.string().max(250).optional(),
+  customerCnic: z.string().trim().regex(CNIC_REGEX, 'Customer CNIC must be in 00000-0000000-0 format').optional(),
   vehicleChassisNo: z.string().max(50).optional(),
   vehicleEngineNo: z.string().max(50).optional(),
   vehiclePurchaseDate: notFutureDate('Date of purchase').optional()
@@ -118,6 +171,7 @@ const partUsageSchema = z.object({
   warrantySelected: z.boolean().optional().default(false),
   warrantyProvider: z.string().max(30).optional(),
   warrantyReason: z.string().max(250).optional(),
+  customerCnic: z.string().trim().regex(CNIC_REGEX, 'Customer CNIC must be in 00000-0000000-0 format').optional(),
   vehicleChassisNo: z.string().max(50).optional(),
   vehicleEngineNo: z.string().max(50).optional(),
   vehiclePurchaseDate: notFutureDate('Date of purchase').optional()
@@ -169,7 +223,7 @@ const initPlatformsSchema = z.object({
 });
 
 const assignPlatformSchema = z.object({
-  mechanicUserId: z.string().uuid().nullable(),
+  employeeId: z.string().uuid().nullable(),
   notes: z.string().optional()
 });
 
@@ -362,6 +416,7 @@ interface ServiceShopConfig {
   name: string;
   code: string;
   supportsServices: boolean;
+  servicePlatformManagedByParts: boolean;
   maxPlatforms: number;
   overtimeLimitMinutes: number;
 }
@@ -383,6 +438,7 @@ async function getServiceShopOrThrow(shopId: string): Promise<ServiceShopConfig>
       name: true,
       code: true,
       supportsServices: true,
+      servicePlatformManagedByParts: true,
       maxPlatforms: true,
       overtimeLimitMinutes: true
     }
@@ -964,9 +1020,24 @@ function renderPrintPage(title: string, body: string) {
 function isServiceStaffOnly(req: Request): boolean {
   return (
     req.user?.roles.includes('Service Staff') === true &&
+    req.user?.permissions.includes('service.manage') !== true &&
+    !isCroDesignation(req.user?.employeeProfile?.designation) &&
     !req.user.roles.includes('System Admin') &&
     !req.user.roles.includes('Shop Manager')
   );
+}
+
+function isCroDeskUser(req: Request): boolean {
+  return (
+    req.user?.roles.includes('Service Staff') === true &&
+    isCroDesignation(req.user?.employeeProfile?.designation) &&
+    !req.user.roles.includes('System Admin') &&
+    !req.user.roles.includes('Shop Manager')
+  );
+}
+
+function isFreeServiceTypeName(value?: string | null) {
+  return String(value ?? '').trim().toUpperCase().includes('FREE SERVICE');
 }
 
 function assertJobItemMutationAllowed(job: {
@@ -1029,6 +1100,54 @@ function normalizeVehicleIdentity(value: unknown): string | undefined {
   return normalized ? normalized.toUpperCase() : undefined;
 }
 
+async function assertCustomerHasValidCnic(
+  tx: Prisma.TransactionClient,
+  customerId: string,
+  message = 'Customer CNIC is required in 00000-0000000-0 format'
+) {
+  const customer = await tx.customer.findUnique({
+    where: { id: customerId },
+    select: { cnic: true }
+  });
+
+  if (!customer || !isValidCnic(customer.cnic)) {
+    throw new HttpError(400, message);
+  }
+}
+
+async function assertServiceCardCustomerCnic(
+  tx: Prisma.TransactionClient,
+  input: {
+    shopId: string;
+    customerId: string;
+    serviceTypeId?: string | null;
+    warrantySelected?: boolean;
+  }
+) {
+  if (!input.customerId) {
+    return;
+  }
+
+  let requiresCnic = Boolean(input.warrantySelected);
+  if (!requiresCnic && input.serviceTypeId) {
+    const serviceType = await tx.serviceType.findUnique({
+      where: { id: input.serviceTypeId },
+      select: { name: true }
+    });
+    requiresCnic = isFreeServiceTypeName(serviceType?.name);
+  }
+
+  if (!requiresCnic) {
+    return;
+  }
+
+  await assertCustomerHasValidCnic(
+    tx,
+    input.customerId,
+    'Warranty and Free Service require customer CNIC in 00000-0000000-0 format'
+  );
+}
+
 function formatVehicleQueueMatchLabel(
   params: {
     vehicleRegistrationNo?: string;
@@ -1073,6 +1192,7 @@ async function resolveIssuedLineWarrantyContext(
   job: {
     id: string;
     shopId: string;
+    customerId: string;
     vehicleChassisNo?: string | null;
     vehicleEngineNo?: string | null;
     vehiclePurchaseDate?: Date | null;
@@ -1081,6 +1201,7 @@ async function resolveIssuedLineWarrantyContext(
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: Date;
@@ -1088,6 +1209,30 @@ async function resolveIssuedLineWarrantyContext(
 ) {
   const selectedWarranty = Boolean(payload.warrantySelected);
   const selectedWarrantyReason = normalizeOptionalText(payload.warrantyReason) ?? null;
+
+  if (selectedWarranty) {
+    const submittedCustomerCnic = normalizeCnic(payload.customerCnic);
+    if (payload.customerCnic && !submittedCustomerCnic) {
+      throw new HttpError(400, 'Customer CNIC is required in 00000-0000000-0 format');
+    }
+    if (submittedCustomerCnic && !isValidCnic(submittedCustomerCnic)) {
+      throw new HttpError(400, 'Customer CNIC is required in 00000-0000000-0 format');
+    }
+    if (submittedCustomerCnic) {
+      await tx.customer.update({
+        where: { id: job.customerId },
+        data: { cnic: submittedCustomerCnic }
+      });
+    }
+  }
+
+  if (selectedWarranty) {
+    await assertServiceCardCustomerCnic(tx, {
+      shopId: job.shopId,
+      customerId: job.customerId,
+      warrantySelected: true
+    });
+  }
 
   let selectedWarrantyProvider: string | null = null;
   if (selectedWarranty) {
@@ -1184,15 +1329,76 @@ function hasPartsSectionApprovalPermission(req: Request): boolean {
   return req.user.permissions.includes(PERMISSIONS.INVENTORY_MANAGE);
 }
 
+function hasServicePlatformWorkflowPermission(req: Request, shop: ServiceShopConfig): boolean {
+  if (!req.user) {
+    return false;
+  }
+
+  if (isCroDeskUser(req)) {
+    return false;
+  }
+
+  if (
+    req.user.roles.includes('System Admin') ||
+    req.user.roles.includes('Shop Manager') ||
+    req.user.permissions.includes(PERMISSIONS.SERVICE_MANAGE)
+  ) {
+    return true;
+  }
+
+  return shop.servicePlatformManagedByParts && hasPartsSectionApprovalPermission(req);
+}
+
+function assertServicePlatformWorkflowAccess(req: Request, shop: ServiceShopConfig) {
+  if (!hasServicePlatformWorkflowPermission(req, shop)) {
+    throw new HttpError(
+      403,
+      shop.servicePlatformManagedByParts
+        ? 'This service platform action is allowed only for service managers or Parts section users in this shop'
+        : 'This service platform action is allowed only for service workflow users'
+    );
+  }
+}
+
+async function assertAttendanceReadyForServicePlatform(shop: ServiceShopConfig) {
+  const gate = await buildTodayAttendanceDayGate(prisma, {
+    id: shop.id,
+    code: shop.code,
+    name: shop.name
+  });
+  assertAttendanceOperationsReady(gate, 'Service Platform');
+}
+
+function assertServiceJobCardCreateAccess(req: Request, shop: ServiceShopConfig) {
+  if (isCroDeskUser(req)) {
+    return;
+  }
+
+  assertServicePlatformWorkflowAccess(req, shop);
+}
+
 function assertPartsDeskAccess(req: Request) {
   if (!hasPartsSectionApprovalPermission(req)) {
     throw new HttpError(403, 'This action is allowed only for Parts section users');
   }
 }
 
-function assertCanFinalizeServiceBilling(req: Request) {
+async function assertAttendanceReadyForPartsDesk(shop: ServiceShopConfig) {
+  const gate = await buildTodayAttendanceDayGate(prisma, {
+    id: shop.id,
+    code: shop.code,
+    name: shop.name
+  });
+  assertAttendanceOperationsReady(gate, 'Parts Desk');
+}
+
+function assertCanFinalizeServiceBilling(req: Request, shop?: ServiceShopConfig) {
   if (!req.user) {
     throw new HttpError(401, 'Authentication required');
+  }
+
+  if (isCroDeskUser(req)) {
+    throw new HttpError(403, 'CRO desk cannot generate invoices');
   }
 
   if (
@@ -1207,7 +1413,20 @@ function assertCanFinalizeServiceBilling(req: Request) {
     return;
   }
 
+  if (shop && shop.servicePlatformManagedByParts && req.user.permissions.includes(PERMISSIONS.SERVICE_MANAGE)) {
+    return;
+  }
+
   throw new HttpError(403, 'Billing is restricted to Parts section or management users');
+}
+
+async function assertAttendanceReadyForServiceBilling(shop: ServiceShopConfig) {
+  const gate = await buildTodayAttendanceDayGate(prisma, {
+    id: shop.id,
+    code: shop.code,
+    name: shop.name
+  });
+  assertAttendanceOperationsReady(gate, 'Service Billing');
 }
 
 async function assertVehicleIdentityConsistency(
@@ -1492,6 +1711,42 @@ async function ensureMechanic(tx: Prisma.TransactionClient, userId: string, shop
   return user;
 }
 
+async function ensureMechanicEmployee(tx: Prisma.TransactionClient, employeeId: string, shopId: string) {
+  const employee = await tx.employee.findUnique({
+    where: { id: employeeId },
+    include: {
+      user: {
+        include: {
+          userRoles: { include: { role: true } },
+          userShops: true
+        }
+      }
+    }
+  });
+
+  if (!employee || employee.shopId !== shopId) {
+    throw new HttpError(404, 'Assigned mechanic staff record not found for this shop');
+  }
+
+  if (!employee.isActive) {
+    throw new HttpError(400, 'Selected mechanic is inactive');
+  }
+
+  if (!isServiceMechanicDesignation(employee.designation)) {
+    throw new HttpError(400, 'Selected employee is not a mechanic');
+  }
+
+  if (employee.user) {
+    const hasServiceRole = employee.user.userRoles.some((userRole) => userRole.role.name === 'Service Staff');
+    const hasShopAccess = employee.user.userShops.some((userShop) => userShop.shopId === shopId);
+    if (!hasServiceRole || !hasShopAccess) {
+      throw new HttpError(400, 'Linked mechanic user is missing Service Staff access for this shop');
+    }
+  }
+
+  return employee;
+}
+
 async function recalcJobTotals(db: DB, jobId: string) {
   const items = await db.serviceJobItem.findMany({ where: { serviceJobId: jobId } });
   const laborTotal = items
@@ -1561,6 +1816,25 @@ async function refreshPlatformStatus(tx: Prisma.TransactionClient, platformId: s
   }
 }
 
+async function findPlatformOccupyingJob(
+  tx: Prisma.TransactionClient,
+  platformId: string,
+  excludeJobId?: string
+) {
+  return tx.serviceJob.findFirst({
+    where: {
+      platformId,
+      status: { in: [ServiceJobStatus.OPEN, ServiceJobStatus.IN_PROGRESS] },
+      ...(excludeJobId ? { id: { not: excludeJobId } } : {})
+    },
+    select: {
+      id: true,
+      jobNo: true,
+      customer: { select: { fullName: true } }
+    }
+  });
+}
+
 interface CreateJobInput {
   shopId: string;
   bookingId?: string;
@@ -1591,6 +1865,11 @@ async function createServiceJobInTx(
   const normalizedVehicleRegistrationNo = normalizeVehicleIdentity(payload.vehicleRegistrationNo);
   const normalizedVehicleChassisNo = normalizeVehicleIdentity(payload.vehicleChassisNo);
   const normalizedVehicleEngineNo = normalizeVehicleIdentity(payload.vehicleEngineNo);
+  const normalizedVehicleType = normalizeOptionalText(payload.vehicleType)?.toUpperCase();
+  const normalizedVehicleMake = normalizeOptionalText(payload.vehicleMake)?.toUpperCase();
+  const normalizedFuelLevel = normalizeOptionalText(payload.fuelLevel)?.toUpperCase();
+  const normalizedCustomerNotes = normalizeOptionalText(payload.customerNotes)?.toUpperCase();
+  const normalizedInternalNotes = normalizeOptionalText(payload.internalNotes)?.toUpperCase();
 
   await assertVehicleIdentityConsistency(tx, {
     vehicleChassisNo: normalizedVehicleChassisNo,
@@ -1622,6 +1901,12 @@ async function createServiceJobInTx(
     excludeBookingId: payload.bookingId
   });
 
+  await assertServiceCardCustomerCnic(tx, {
+    shopId: payload.shopId,
+    customerId: payload.customerId,
+    serviceTypeId: payload.serviceTypeId
+  });
+
   let assignedToId = payload.assignedToId;
   if (forceMechanicId) {
     assignedToId = forceMechanicId;
@@ -1642,11 +1927,15 @@ async function createServiceJobInTx(
       throw new HttpError(400, 'Selected platform is under maintenance');
     }
 
-    if (platform.status === ServicePlatformStatus.IN_USE) {
-      throw new HttpError(400, 'Selected platform is already in use');
+    const occupyingJob = await findPlatformOccupyingJob(tx, platform.id);
+    if (occupyingJob) {
+      throw new HttpError(
+        400,
+        `Selected platform is already occupied by ${occupyingJob.jobNo} (${occupyingJob.customer.fullName})`
+      );
     }
 
-    if (!platform.assignedMechanicId) {
+    if (!platform.assignedEmployeeId) {
       throw new HttpError(400, 'Selected platform is not assigned to any mechanic');
     }
 
@@ -1654,7 +1943,7 @@ async function createServiceJobInTx(
       assignedToId = platform.assignedMechanicId;
     }
 
-    if (assignedToId !== platform.assignedMechanicId) {
+    if (platform.assignedMechanicId && assignedToId !== platform.assignedMechanicId) {
       throw new HttpError(400, 'Job mechanic must match platform assigned mechanic');
     }
   }
@@ -1663,10 +1952,13 @@ async function createServiceJobInTx(
     await ensureMechanic(tx, assignedToId, payload.shopId);
   }
 
-  const latestJob = await tx.serviceJob.findFirst({
-    where: { jobNo: { startsWith: 'JOB-' } },
-    select: { jobNo: true },
-    orderBy: { jobNo: 'desc' }
+  // Daily-reset job number: YYYYMMDD{seq3}-{section}
+  // Each section holds up to 30 jobs. Resets to 001-1 every day.
+  const todayStr = dayjs().format('YYYYMMDD');
+  const todayStart = dayjs().startOf('day').toDate();
+  const todayEnd = dayjs().endOf('day').toDate();
+  const todayJobCount = await tx.serviceJob.count({
+    where: { createdAt: { gte: todayStart, lte: todayEnd } }
   });
 
   let created:
@@ -1676,13 +1968,16 @@ async function createServiceJobInTx(
           serviceType: true;
           assignedTo: true;
           booking: true;
-          platform: { include: { assignedMechanic: true } };
+          platform: { include: { assignedMechanic: true, assignedEmployee: true } };
         };
       }>)
     | null = null;
 
   for (let attempt = 0; attempt < MAX_CODE_RETRIES; attempt += 1) {
-    const jobNo = nextCodeFromLatest('JOB', latestJob?.jobNo, attempt);
+    const n = todayJobCount + attempt;
+    const posInSection = (n % 30) + 1;
+    const section = Math.floor(n / 30) + 1;
+    const jobNo = `${todayStr}${String(posInSection).padStart(3, '0')}-${section}`;
 
     try {
       created = await tx.serviceJob.create({
@@ -1692,9 +1987,10 @@ async function createServiceJobInTx(
           customerId: payload.customerId,
           serviceTypeId: payload.serviceTypeId,
           assignedToId,
+          assignedEmployeeId: platform?.assignedEmployeeId ?? null,
           platformId: payload.platformId,
-          vehicleType: payload.vehicleType,
-          vehicleMake: payload.vehicleMake,
+          vehicleType: normalizedVehicleType,
+          vehicleMake: normalizedVehicleMake,
           vehicleModel: payload.vehicleModel,
           vehicleYear: payload.vehicleYear,
           vehicleRegistrationNo: normalizedVehicleRegistrationNo,
@@ -1702,9 +1998,9 @@ async function createServiceJobInTx(
           vehicleEngineNo: normalizedVehicleEngineNo,
           vehiclePurchaseDate: payload.vehiclePurchaseDate,
           odometerKm: payload.odometerKm,
-          fuelLevel: payload.fuelLevel,
-          customerNotes: payload.customerNotes,
-          internalNotes: payload.internalNotes,
+          fuelLevel: normalizedFuelLevel,
+          customerNotes: normalizedCustomerNotes,
+          internalNotes: normalizedInternalNotes,
           jobNo,
           status: payload.platformId ? ServiceJobStatus.IN_PROGRESS : ServiceJobStatus.OPEN,
           platformAssignedAt: payload.platformId ? new Date() : null,
@@ -1717,8 +2013,9 @@ async function createServiceJobInTx(
           customer: true,
           serviceType: true,
           assignedTo: true,
+          assignedEmployee: true,
           booking: true,
-          platform: { include: { assignedMechanic: true } }
+          platform: { include: { assignedMechanic: true, assignedEmployee: true } }
         }
       });
       break;
@@ -1762,12 +2059,25 @@ servicesRouter.use(authRequired);
 
 servicesRouter.get(
   '/types',
+  validateQuery(serviceLookupQuerySchema),
   asyncHandler(async (req, res) => {
-    const shopId = req.query.shopId as string;
+    const { shopId, lookup } = req.query as z.infer<typeof serviceLookupQuerySchema>;
     assertShopAccess(req, shopId);
     await getServiceShopOrThrow(shopId);
 
-    const types = await prisma.serviceType.findMany({ where: { shopId }, orderBy: { name: 'asc' } });
+    const types = await prisma.serviceType.findMany({
+      where: { shopId },
+      ...(lookup
+        ? {
+            select: {
+              id: true,
+              name: true,
+              basePrice: true
+            }
+          }
+        : {}),
+      orderBy: { name: 'asc' }
+    });
     res.json(types);
   })
 );
@@ -1777,9 +2087,19 @@ servicesRouter.post(
   requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(serviceTypeSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk access is limited to queues and live platform board');
+    }
+
     assertShopAccess(req, req.body.shopId);
     await getServiceShopOrThrow(req.body.shopId);
-    const type = await prisma.serviceType.create({ data: req.body });
+    const type = await prisma.serviceType.create({
+      data: {
+        ...req.body,
+        name: normalizeUppercaseText(req.body.name),
+        description: normalizeOptionalText(req.body.description)?.toUpperCase()
+      }
+    });
     res.status(201).json(type);
   })
 );
@@ -1787,7 +2107,7 @@ servicesRouter.post(
 // ── Model Prices per Service Type ────────────────────────────────────────────
 
 const modelPriceSchema = z.object({
-  vehicleModel: z.string().trim().min(1).max(120),
+  vehicleModel: requiredVehicleModelSchema,
   price: z.coerce.number().nonnegative()
 });
 
@@ -1920,31 +2240,42 @@ servicesRouter.get(
     await getServiceShopOrThrow(shopId);
 
     if (isServiceStaffOnly(req)) {
-      const self = await prisma.user.findUnique({
-        where: { id: req.user?.id },
-        select: { id: true, fullName: true, username: true }
+      const self = await prisma.employee.findFirst({
+        where: { shopId, userId: req.user?.id, isActive: true },
+        select: {
+          id: true,
+          userId: true,
+          employeeNo: true,
+          fullName: true,
+          designation: true,
+          user: {
+            select: {
+              username: true
+            }
+          }
+        }
       });
       res.json(self ? [self] : []);
       return;
     }
 
-    const mechanics = await prisma.user.findMany({
+    const mechanics = await prisma.employee.findMany({
       where: {
-        userShops: {
-          some: { shopId }
-        },
-        userRoles: {
-          some: {
-            role: {
-              name: 'Service Staff'
-            }
-          }
-        }
+        shopId,
+        isActive: true,
+        OR: [{ designation: 'Head Mechanic' }, { designation: 'Mechanic' }]
       },
       select: {
         id: true,
+        userId: true,
+        employeeNo: true,
         fullName: true,
-        username: true
+        designation: true,
+        user: {
+          select: {
+            username: true
+          }
+        }
       },
       orderBy: { fullName: 'asc' }
     });
@@ -2242,33 +2573,61 @@ servicesRouter.get(
 
 servicesRouter.get(
   '/platforms',
+  validateQuery(servicePlatformListQuerySchema),
   asyncHandler(async (req, res) => {
-    const shopId = req.query.shopId as string;
-    const showAll = req.query.showAll === 'true';
+    const { shopId, showAll, lookup } = req.query as z.infer<typeof servicePlatformListQuerySchema>;
     assertShopAccess(req, shopId);
     await getServiceShopOrThrow(shopId);
 
     const staffOnly = isServiceStaffOnly(req);
+    const isCroDesk = isCroDeskUser(req);
+    const isManager =
+      req.user?.roles.includes('System Admin') === true ||
+      req.user?.roles.includes('Shop Manager') === true ||
+      req.user?.permissions.includes('service.manage') === true;
 
-    const platforms = await prisma.servicePlatform.findMany({
-      where: {
-        shopId,
-        isActive: true,
-        ...(staffOnly
-          ? { assignedMechanicId: req.user?.id }
+    const platformWhere: Prisma.ServicePlatformWhereInput = {
+      shopId,
+      isActive: true,
+      // Service staff (mechanic-linked) only see their assigned platform
+      // CRO desk, managers and admins always see all platforms
+      // Others (e.g. inventory staff browsing) see only assigned-employee platforms unless showAll
+      ...(staffOnly
+        ? { assignedMechanicId: req.user?.id }
+        : isManager || isCroDesk
+          ? {}
           : showAll
             ? {}
-            : { assignedMechanicId: { not: null } })
-      },
+            : { assignedEmployeeId: { not: null } })
+    };
+
+    if (lookup) {
+      const platformOptions = await prisma.servicePlatform.findMany({
+        where: platformWhere,
+        select: {
+          id: true,
+          name: true,
+          platformNo: true
+        },
+        orderBy: { platformNo: 'asc' }
+      });
+      res.json(platformOptions);
+      return;
+    }
+
+    const platforms = await prisma.servicePlatform.findMany({
+      where: platformWhere,
       include: {
         assignedMechanic: true,
+        assignedEmployee: true,
         jobs: {
           where: {
             status: { in: [ServiceJobStatus.OPEN, ServiceJobStatus.IN_PROGRESS] }
           },
           include: {
             customer: true,
-            assignedTo: true
+            assignedTo: true,
+            assignedEmployee: true
           },
           orderBy: { openedAt: 'desc' }
         }
@@ -2328,12 +2687,18 @@ servicesRouter.get(
     const shopId = req.query.shopId as string;
     assertShopAccess(req, shopId);
     const shop = await getServiceShopOrThrow(shopId);
+    const attendanceGate = await buildTodayAttendanceDayGate(prisma, {
+      id: shop.id,
+      code: shop.code,
+      name: shop.name
+    }, req.user?.id);
 
     res.json({
       shopId: shop.id,
       shopCode: shop.code,
       maxPlatforms: shop.maxPlatforms,
-      overtimeLimitMinutes: shop.overtimeLimitMinutes
+      overtimeLimitMinutes: shop.overtimeLimitMinutes,
+      attendanceGate
     });
   })
 );
@@ -2425,7 +2790,7 @@ servicesRouter.post(
 
       return tx.servicePlatform.findMany({
         where: { shopId },
-        include: { assignedMechanic: true },
+        include: { assignedMechanic: true, assignedEmployee: true },
         orderBy: { platformNo: 'asc' }
       });
     });
@@ -2439,22 +2804,53 @@ servicesRouter.patch(
   requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(assignPlatformSchema),
   asyncHandler(async (req, res) => {
-    const platform = await prisma.servicePlatform.findUniqueOrThrow({ where: { id: req.params.id } });
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk cannot change fixed mechanic assignments');
+    }
+
+    const platform = await prisma.servicePlatform.findUniqueOrThrow({
+      where: { id: req.params.id },
+      include: {
+        assignedEmployee: {
+          select: {
+            id: true,
+            fullName: true,
+            isActive: true
+          }
+        }
+      }
+    });
     assertShopAccess(req, platform.shopId);
     await getServiceShopOrThrow(platform.shopId);
 
     const updated = await prisma.$transaction(async (tx) => {
-      if (req.body.mechanicUserId) {
-        await ensureMechanic(tx, req.body.mechanicUserId, platform.shopId);
+      let linkedMechanicUserId: string | null = null;
+
+      if (
+        platform.assignedEmployeeId &&
+        req.body.employeeId &&
+        platform.assignedEmployeeId !== req.body.employeeId &&
+        platform.assignedEmployee?.isActive !== false
+      ) {
+        throw new HttpError(
+          409,
+          `This platform is already fixed to ${platform.assignedEmployee?.fullName ?? 'a mechanic'}. Mark that employee inactive or archived in HR before replacing the mechanic.`
+        );
+      }
+
+      if (req.body.employeeId) {
+        const employee = await ensureMechanicEmployee(tx, req.body.employeeId, platform.shopId);
+        linkedMechanicUserId = employee.userId ?? null;
       }
 
       const row = await tx.servicePlatform.update({
         where: { id: platform.id },
         data: {
-          assignedMechanicId: req.body.mechanicUserId,
+          assignedEmployeeId: req.body.employeeId ?? null,
+          assignedMechanicId: linkedMechanicUserId,
           notes: req.body.notes ?? platform.notes
         },
-        include: { assignedMechanic: true }
+        include: { assignedMechanic: true, assignedEmployee: true }
       });
 
       await audit(tx, {
@@ -2463,7 +2859,7 @@ servicesRouter.patch(
         action: 'ASSIGN',
         entity: 'ServicePlatform',
         entityId: platform.id,
-        details: { mechanicUserId: req.body.mechanicUserId }
+        details: { employeeId: req.body.employeeId, linkedMechanicUserId }
       });
 
       return row;
@@ -2478,6 +2874,10 @@ servicesRouter.patch(
   requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(platformStatusSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk cannot change platform status settings');
+    }
+
     const platform = await prisma.servicePlatform.findUniqueOrThrow({ where: { id: req.params.id } });
     assertShopAccess(req, platform.shopId);
     await getServiceShopOrThrow(platform.shopId);
@@ -2489,7 +2889,7 @@ servicesRouter.patch(
           status: req.body.status,
           notes: req.body.notes ?? platform.notes
         },
-        include: { assignedMechanic: true }
+        include: { assignedMechanic: true, assignedEmployee: true }
       });
 
       await audit(tx, {
@@ -2539,6 +2939,7 @@ servicesRouter.get(
         job: {
           include: {
             assignedTo: true,
+          assignedEmployee: true,
             platform: true
           }
         }
@@ -2555,12 +2956,17 @@ servicesRouter.post(
   requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(bookingSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk access is limited to queues and live platform board');
+    }
+
     assertShopAccess(req, req.body.shopId);
     await getServiceShopOrThrow(req.body.shopId);
 
     const booking = await prisma.$transaction(async (tx) => {
       const normalizedVehicleChassisNo = normalizeVehicleIdentity(req.body.vehicleChassisNo);
       const normalizedVehicleEngineNo = normalizeVehicleIdentity(req.body.vehicleEngineNo);
+      const normalizedVehicleRegistrationNo = normalizeVehicleIdentity(req.body.vehicleRegistrationNo);
 
       await assertVehicleIdentityConsistency(tx, {
         vehicleChassisNo: normalizedVehicleChassisNo,
@@ -2570,6 +2976,12 @@ servicesRouter.post(
       await assertCustomerNotAlreadyInServiceProcess(tx, {
         shopId: req.body.shopId,
         customerId: req.body.customerId
+      });
+
+      await assertServiceCardCustomerCnic(tx, {
+        shopId: req.body.shopId,
+        customerId: req.body.customerId,
+        serviceTypeId: req.body.serviceTypeId
       });
 
       const latestBooking = await tx.serviceBooking.findFirst({
@@ -2593,9 +3005,22 @@ servicesRouter.post(
         try {
           created = await tx.serviceBooking.create({
             data: {
-              ...req.body,
+              shopId: req.body.shopId,
+              customerId: req.body.customerId,
+              serviceTypeId: req.body.serviceTypeId,
+              vehicleType: normalizeOptionalText(req.body.vehicleType)?.toUpperCase(),
+              vehicleMake: normalizeOptionalText(req.body.vehicleMake)?.toUpperCase(),
+              vehicleModel: req.body.vehicleModel,
+              vehicleYear: req.body.vehicleYear,
+              vehicleRegistrationNo: normalizedVehicleRegistrationNo,
               vehicleChassisNo: normalizedVehicleChassisNo,
               vehicleEngineNo: normalizedVehicleEngineNo,
+              vehiclePurchaseDate: req.body.vehiclePurchaseDate,
+              odometerKm: req.body.odometerKm,
+              fuelLevel: normalizeOptionalText(req.body.fuelLevel)?.toUpperCase(),
+              preferredDate: req.body.preferredDate,
+              notes: normalizeOptionalText(req.body.notes)?.toUpperCase(),
+              source: normalizeOptionalText(req.body.source)?.toUpperCase() ?? 'MANUAL',
               bookingNo,
               createdById: req.user?.id,
               status: 'CONFIRMED'
@@ -2649,6 +3074,10 @@ servicesRouter.post(
   requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(bookingToJobSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk access is limited to queues and live platform board');
+    }
+
     const booking = await prisma.serviceBooking.findUnique({ where: { id: req.params.id }, include: { job: true } });
     if (!booking) {
       throw new HttpError(404, 'Booking not found');
@@ -2664,8 +3093,9 @@ servicesRouter.post(
           customer: true,
           serviceType: true,
           assignedTo: true,
+          assignedEmployee: true,
           booking: true,
-          platform: { include: { assignedMechanic: true } }
+          platform: { include: { assignedMechanic: true, assignedEmployee: true } }
         }
       });
       res.json(existing);
@@ -2802,9 +3232,10 @@ servicesRouter.get(
         customer: true,
         serviceType: true,
         assignedTo: true,
+          assignedEmployee: true,
         booking: true,
-        platform: { include: { assignedMechanic: true } },
-        previousPlatform: { include: { assignedMechanic: true } },
+        platform: { include: { assignedMechanic: true, assignedEmployee: true } },
+        previousPlatform: { include: { assignedMechanic: true, assignedEmployee: true } },
         items: { include: { part: true } },
         sale: true
       },
@@ -2817,11 +3248,11 @@ servicesRouter.get(
 
 servicesRouter.post(
   '/jobs',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(jobSchema),
   asyncHandler(async (req, res) => {
     assertShopAccess(req, req.body.shopId);
-    await getServiceShopOrThrow(req.body.shopId);
+    const shop = await getServiceShopOrThrow(req.body.shopId);
+    assertServiceJobCardCreateAccess(req, shop);
 
     const forceMechanicId = isServiceStaffOnly(req) ? req.user?.id : undefined;
 
@@ -2857,7 +3288,6 @@ servicesRouter.post(
 
 servicesRouter.patch(
   '/jobs/:id/assign-platform',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(assignJobPlatformSchema),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUnique({
@@ -2871,7 +3301,9 @@ servicesRouter.patch(
     }
 
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     const forceMechanicId = isServiceStaffOnly(req) ? req.user?.id : undefined;
 
@@ -2900,11 +3332,15 @@ servicesRouter.patch(
         throw new HttpError(400, 'Selected platform is under maintenance');
       }
 
-      if (platform.status === ServicePlatformStatus.IN_USE && platform.id !== job.platformId) {
-        throw new HttpError(400, 'Selected platform is already in use');
+      const occupyingJob = await findPlatformOccupyingJob(tx, platform.id, job.id);
+      if (occupyingJob) {
+        throw new HttpError(
+          400,
+          `Selected platform is already occupied by ${occupyingJob.jobNo} (${occupyingJob.customer.fullName})`
+        );
       }
 
-      if (!platform.assignedMechanicId) {
+      if (!platform.assignedEmployeeId) {
         throw new HttpError(400, 'Selected platform is not assigned to a mechanic');
       }
 
@@ -2912,7 +3348,9 @@ servicesRouter.patch(
         throw new HttpError(403, 'You can start only jobs on your assigned platforms');
       }
 
-      await ensureMechanic(tx, platform.assignedMechanicId, job.shopId);
+      if (platform.assignedMechanicId) {
+        await ensureMechanic(tx, platform.assignedMechanicId, job.shopId);
+      }
 
       const row = await tx.serviceJob.update({
         where: { id: job.id },
@@ -2920,6 +3358,7 @@ servicesRouter.patch(
           platformId: platform.id,
           previousPlatformId: platform.id,
           assignedToId: platform.assignedMechanicId,
+          assignedEmployeeId: platform.assignedEmployeeId,
           status: ServiceJobStatus.IN_PROGRESS,
           platformAssignedAt: new Date()
         },
@@ -2927,9 +3366,10 @@ servicesRouter.patch(
           customer: true,
           serviceType: true,
           assignedTo: true,
+          assignedEmployee: true,
           booking: true,
-          platform: { include: { assignedMechanic: true } },
-          previousPlatform: { include: { assignedMechanic: true } }
+          platform: { include: { assignedMechanic: true, assignedEmployee: true } },
+          previousPlatform: { include: { assignedMechanic: true, assignedEmployee: true } }
         }
       });
 
@@ -2952,7 +3392,8 @@ servicesRouter.patch(
           jobNo: job.jobNo,
           fromPlatformId: job.platformId,
           toPlatformId: platform.id,
-          assignedToId: platform.assignedMechanicId
+          assignedToId: platform.assignedMechanicId,
+          assignedEmployeeId: platform.assignedEmployeeId
         }
       });
 
@@ -2975,16 +3416,18 @@ servicesRouter.patch(
 
 servicesRouter.post(
   '/jobs/:id/transfer-inspection',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUnique({
-      where: { id: req.params.id }
+      where: { id: req.params.id },
+      include: { customer: { select: { id: true, phone: true } } }
     });
     if (!job) {
       throw new HttpError(404, 'Service job not found');
     }
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3054,7 +3497,6 @@ servicesRouter.post(
 
 servicesRouter.post(
   '/jobs/:id/return-previous-platform',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUnique({
       where: { id: req.params.id },
@@ -3102,7 +3544,7 @@ servicesRouter.post(
         throw new HttpError(400, 'Previous platform is under maintenance');
       }
 
-      if (!previousPlatform.assignedMechanicId) {
+      if (!previousPlatform.assignedEmployeeId) {
         throw new HttpError(400, 'Previous platform is no longer assigned to a mechanic');
       }
 
@@ -3125,7 +3567,9 @@ servicesRouter.post(
         );
       }
 
-      await ensureMechanic(tx, previousPlatform.assignedMechanicId, job.shopId);
+      if (previousPlatform.assignedMechanicId) {
+        await ensureMechanic(tx, previousPlatform.assignedMechanicId, job.shopId);
+      }
 
       const row = await tx.serviceJob.update({
         where: { id: job.id },
@@ -3133,6 +3577,7 @@ servicesRouter.post(
           status: ServiceJobStatus.IN_PROGRESS,
           platformId: previousPlatform.id,
           assignedToId: previousPlatform.assignedMechanicId,
+          assignedEmployeeId: previousPlatform.assignedEmployeeId,
           platformAssignedAt: new Date(),
           inspectionAt: null,
           inspectionDoneAt: null
@@ -3141,9 +3586,10 @@ servicesRouter.post(
           customer: true,
           serviceType: true,
           assignedTo: true,
+          assignedEmployee: true,
           booking: true,
-          platform: { include: { assignedMechanic: true } },
-          previousPlatform: { include: { assignedMechanic: true } },
+          platform: { include: { assignedMechanic: true, assignedEmployee: true } },
+          previousPlatform: { include: { assignedMechanic: true, assignedEmployee: true } },
           items: { include: { part: true } },
           sale: true
         }
@@ -3186,16 +3632,18 @@ servicesRouter.post(
 
 servicesRouter.post(
   '/jobs/:id/complete-inspection',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUnique({
-      where: { id: req.params.id }
+      where: { id: req.params.id },
+      include: { customer: { select: { id: true, phone: true } } }
     });
     if (!job) {
       throw new HttpError(404, 'Service job not found');
     }
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3254,12 +3702,17 @@ servicesRouter.post(
 
 servicesRouter.post(
   '/jobs/:id/labor',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(laborSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk cannot add labor or service entries');
+    }
+
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.id } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3316,7 +3769,7 @@ servicesRouter.post(
           data: {
             serviceJobId: job.id,
             itemType: 'LABOR',
-            description: req.body.description.trim(),
+            description: normalizeUppercaseText(req.body.description),
             quantity: req.body.quantity,
             unitPrice: chargeableUnitPrice,
             lineTotal: req.body.quantity * chargeableUnitPrice,
@@ -3336,12 +3789,17 @@ servicesRouter.post(
 
 servicesRouter.post(
   '/jobs/:id/parts',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(partUsageSchema),
   asyncHandler(async (req, res) => {
+    if (isCroDeskUser(req)) {
+      throw new HttpError(403, 'CRO desk cannot request or add parts');
+    }
+
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.id } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3350,9 +3808,13 @@ servicesRouter.post(
     assertJobItemMutationAllowed(job);
 
     const updated = await prisma.$transaction(async (tx) => {
+      const directPartsFlow = shop.servicePlatformManagedByParts && hasPartsSectionApprovalPermission(req);
       const part = await tx.part.findUnique({ where: { id: req.body.partId } });
       if (!part) {
         throw new HttpError(404, 'Part not found');
+      }
+      if (is99999PackageCode(part.code)) {
+        throw new HttpError(400, '99999 package parts cannot be issued on service bikes.');
       }
 
       assertPartModelCompatibility(part, {
@@ -3385,7 +3847,7 @@ servicesRouter.post(
         throw new HttpError(400, `Only ${availableQuantity} qty is available right now for this part`);
       }
 
-      const existingPartEntry = await tx.serviceJobItem.findFirst({
+      const existingRequestedPartEntry = await tx.serviceJobItem.findFirst({
         where: {
           serviceJobId: job.id,
           partId: part.id,
@@ -3393,12 +3855,28 @@ servicesRouter.post(
           fulfillmentStatus: ServiceJobItemFulfillmentStatus.REQUESTED
         }
       });
+      const existingGivenPartEntry = directPartsFlow
+        ? await tx.serviceJobItem.findFirst({
+            where: {
+              serviceJobId: job.id,
+              partId: part.id,
+              itemType: 'PART',
+              fulfillmentStatus: ServiceJobItemFulfillmentStatus.GIVEN
+            }
+          })
+        : null;
+
+      const existingPartEntry = directPartsFlow ? existingGivenPartEntry ?? existingRequestedPartEntry : existingRequestedPartEntry;
 
       if (existingPartEntry) {
         if (!req.body.allowMerge) {
           throw new HttpError(409, 'Part Already Added, Add More?');
         }
 
+        const requestedQtyToConvert =
+          directPartsFlow && existingPartEntry.fulfillmentStatus === ServiceJobItemFulfillmentStatus.REQUESTED
+            ? Number(existingPartEntry.quantity)
+            : 0;
         const nextQty = Number(existingPartEntry.quantity) + req.body.quantity;
         const mergedWarrantySelected = Boolean(existingPartEntry.warrantySelected) || selectedWarranty;
         const baseUnitPrice =
@@ -3419,19 +3897,70 @@ servicesRouter.post(
             quantity: nextQty,
             unitPrice: chargeableUnitPrice,
             lineTotal: nextQty * chargeableUnitPrice,
-            requestedAt: existingPartEntry.requestedAt ?? new Date(),
-            requestedById: existingPartEntry.requestedById ?? req.user?.id,
+            requestedAt:
+              directPartsFlow && existingPartEntry.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN
+                ? existingPartEntry.requestedAt
+                : existingPartEntry.requestedAt ?? new Date(),
+            requestedById:
+              directPartsFlow && existingPartEntry.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN
+                ? existingPartEntry.requestedById
+                : existingPartEntry.requestedById ?? req.user?.id,
+            fulfillmentStatus: directPartsFlow
+              ? ServiceJobItemFulfillmentStatus.GIVEN
+              : ServiceJobItemFulfillmentStatus.REQUESTED,
+            givenAt: directPartsFlow ? existingPartEntry.givenAt ?? new Date() : existingPartEntry.givenAt,
+            givenById: directPartsFlow ? existingPartEntry.givenById ?? req.user?.id : existingPartEntry.givenById,
             warrantySelected: mergedWarrantySelected,
             warrantyMonths: mergedWarrantyMonths,
             warrantyProvider: mergedWarrantyProvider,
             warrantyReason: mergedWarrantyReason
           }
         });
+
+        if (directPartsFlow) {
+          const quantityToIssue = req.body.quantity + requestedQtyToConvert;
+          await tx.inventoryStock.update({
+            where: {
+              shopId_partId: {
+                shopId: job.shopId,
+                partId: part.id
+              }
+            },
+            data: {
+              quantity: { decrement: quantityToIssue }
+            }
+          });
+
+          await tx.inventoryTransaction.create({
+            data: {
+              shopId: job.shopId,
+              partId: part.id,
+              txnType: InventoryTxnType.SERVICE_OUT,
+              quantity: quantityToIssue,
+              referenceType: 'SERVICE_JOB',
+              referenceId: job.id,
+              notes: `Part issued directly on platform for ${job.jobNo}`,
+              createdById: req.user?.id
+            }
+          });
+
+          await allocateFifoCostBatches(tx, {
+            shopId: job.shopId,
+            partId: part.id,
+            quantity: quantityToIssue,
+            fallbackUnitCost: part.purchasePrice ?? 0,
+            referenceType: 'SERVICE_JOB',
+            referenceId: job.id,
+            referenceLineId: existingPartEntry.id,
+            notes: `Part issued directly on platform for ${job.jobNo}`,
+            expectedStockQty: Number(stock.quantity)
+          });
+        }
       } else {
         const lineWarrantySelected = selectedWarranty;
         const baseUnitPrice = customUnitPrice !== undefined ? customUnitPrice : Number(part.salePrice);
         const chargeableUnitPrice = getChargeableServicePartUnitPrice(baseUnitPrice, lineWarrantySelected);
-        await tx.serviceJobItem.create({
+        const createdItem = await tx.serviceJobItem.create({
           data: {
             serviceJobId: job.id,
             partId: part.id,
@@ -3440,15 +3969,58 @@ servicesRouter.post(
             quantity: req.body.quantity,
             unitPrice: chargeableUnitPrice,
             lineTotal: req.body.quantity * chargeableUnitPrice,
-            fulfillmentStatus: ServiceJobItemFulfillmentStatus.REQUESTED,
-            requestedAt: new Date(),
-            requestedById: req.user?.id,
+            fulfillmentStatus: directPartsFlow
+              ? ServiceJobItemFulfillmentStatus.GIVEN
+              : ServiceJobItemFulfillmentStatus.REQUESTED,
+            requestedAt: directPartsFlow ? null : new Date(),
+            requestedById: directPartsFlow ? null : req.user?.id,
+            givenAt: directPartsFlow ? new Date() : null,
+            givenById: directPartsFlow ? req.user?.id : null,
             warrantySelected: lineWarrantySelected,
             warrantyMonths: lineWarrantySelected ? defaultWarrantyMonths : 0,
             warrantyProvider: lineWarrantySelected ? selectedWarrantyProvider : null,
             warrantyReason: lineWarrantySelected ? selectedWarrantyReason : null
           }
         });
+
+        if (directPartsFlow) {
+          await tx.inventoryStock.update({
+            where: {
+              shopId_partId: {
+                shopId: job.shopId,
+                partId: part.id
+              }
+            },
+            data: {
+              quantity: { decrement: req.body.quantity }
+            }
+          });
+
+          await tx.inventoryTransaction.create({
+            data: {
+              shopId: job.shopId,
+              partId: part.id,
+              txnType: InventoryTxnType.SERVICE_OUT,
+              quantity: req.body.quantity,
+              referenceType: 'SERVICE_JOB',
+              referenceId: job.id,
+              notes: `Part issued directly on platform for ${job.jobNo}`,
+              createdById: req.user?.id
+            }
+          });
+
+          await allocateFifoCostBatches(tx, {
+            shopId: job.shopId,
+            partId: part.id,
+            quantity: req.body.quantity,
+            fallbackUnitCost: part.purchasePrice ?? 0,
+            referenceType: 'SERVICE_JOB',
+            referenceId: job.id,
+            referenceLineId: createdItem.id,
+            notes: `Part issued directly on platform for ${job.jobNo}`,
+            expectedStockQty: Number(stock.quantity)
+          });
+        }
       }
 
       return recalcJobTotals(tx, job.id);
@@ -3460,12 +4032,13 @@ servicesRouter.post(
 
 servicesRouter.patch(
   '/jobs/:jobId/items/:itemId',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(serviceJobItemUpdateSchema),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.jobId } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3474,6 +4047,7 @@ servicesRouter.patch(
     assertJobItemMutationAllowed(job);
 
     const result = await prisma.$transaction(async (tx) => {
+      const directPartsFlow = shop.servicePlatformManagedByParts && hasPartsSectionApprovalPermission(req);
       const item = await tx.serviceJobItem.findUnique({
         where: { id: req.params.itemId }
       });
@@ -3497,6 +4071,18 @@ servicesRouter.patch(
         nextUnitPrice = 0;
       }
 
+      // ── 5% price floor rule (service only — FIFO does NOT apply here) ──────
+      if (!isWarrantyLine && req.body.unitPrice !== undefined) {
+        const originalUnitPrice = Number(item.unitPrice);
+        const minAllowedPrice = originalUnitPrice * 0.95;
+        if (nextUnitPrice < minAllowedPrice - 0.005) {
+          throw new HttpError(
+            400,
+            `Unit price cannot be reduced by more than 5%. Minimum allowed: ${minAllowedPrice.toFixed(2)} (original: ${originalUnitPrice.toFixed(2)})`
+          );
+        }
+      }
+
       if (item.itemType === 'PART') {
         if (item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.RETURN_PENDING) {
           throw new HttpError(400, 'This part line is waiting for Parts section return verification');
@@ -3511,19 +4097,14 @@ servicesRouter.patch(
         }
 
         if (item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN) {
+          // Only Parts section users (Inventory Staff / Shop Manager / Admin) can edit given parts
           if (!hasPartsSectionApprovalPermission(req)) {
-            throw new HttpError(403, 'Part edits require confirmation from a Parts section user');
+            throw new HttpError(403, 'Only Parts section staff (Inventory Staff or higher) can edit a part that has already been given to a technician');
           }
-
-          if (req.body.partsApprovalConfirmed !== true) {
-            throw new HttpError(400, 'Confirm Parts section approval before editing issued part');
-          }
-
           if (!actionReason) {
-            throw new HttpError(400, 'Reason is required for editing issued part');
+            throw new HttpError(400, 'Reason is required for editing an issued part');
           }
         }
-
       }
 
       if (item.itemType === 'LABOR' && req.body.description !== undefined) {
@@ -3584,6 +4165,23 @@ servicesRouter.patch(
                 createdById: req.user?.id
               }
             });
+
+            const partForCost = await tx.part.findUnique({
+              where: { id: item.partId },
+              select: { purchasePrice: true }
+            });
+
+            await allocateFifoCostBatches(tx, {
+              shopId: job.shopId,
+              partId: item.partId,
+              quantity: deltaQty,
+              fallbackUnitCost: partForCost?.purchasePrice ?? 0,
+              referenceType: 'SERVICE_JOB',
+              referenceId: job.id,
+              referenceLineId: item.id,
+              notes: `Part qty increased for ${job.jobNo}`,
+              expectedStockQty: Number(stock.quantity)
+            });
           } else {
             await tx.inventoryStock.update({
               where: {
@@ -3608,6 +4206,23 @@ servicesRouter.patch(
                 notes: `Part qty reduced for ${job.jobNo}`,
                 createdById: req.user?.id
               }
+            });
+
+            const partForCost = await tx.part.findUnique({
+              where: { id: item.partId },
+              select: { purchasePrice: true }
+            });
+
+            await materializeReferenceAllocationsAsIncomingBatches(tx, {
+              sourceShopId: job.shopId,
+              sourcePartId: item.partId,
+              targetShopId: job.shopId,
+              targetPartId: item.partId,
+              quantity: Math.abs(deltaQty),
+              referenceType: 'SERVICE_JOB',
+              referenceId: job.id,
+              referenceLineId: item.id,
+              fallbackUnitCost: partForCost?.purchasePrice ?? 0
             });
           }
         }
@@ -3650,8 +4265,7 @@ servicesRouter.patch(
             description: updatedItem.description,
             quantity: Number(updatedItem.quantity),
             unitPrice: Number(updatedItem.unitPrice),
-            reason: actionReason,
-            partsApprovalConfirmed: req.body.partsApprovalConfirmed === true
+            reason: actionReason
           }
         }
       });
@@ -3665,11 +4279,12 @@ servicesRouter.patch(
 
 servicesRouter.delete(
   '/jobs/:jobId/items/:itemId',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.jobId } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -3681,6 +4296,7 @@ servicesRouter.delete(
       (req.body as { partsApprovalConfirmed?: boolean } | undefined)?.partsApprovalConfirmed === true;
 
     const result = await prisma.$transaction(async (tx) => {
+      const directPartsFlow = shop.servicePlatformManagedByParts && hasPartsSectionApprovalPermission(req);
       const item = await tx.serviceJobItem.findUnique({
         where: { id: req.params.itemId }
       });
@@ -3700,17 +4316,74 @@ servicesRouter.delete(
           });
         } else {
           if (!deleteReason) {
-            throw new HttpError(400, 'Reason is required for sending part return to Parts section');
+            throw new HttpError(
+              400,
+              directPartsFlow
+                ? 'Reason is required before restoring a given part back to stock'
+                : 'Reason is required for sending part return to Parts section'
+            );
           }
 
-          await tx.serviceJobItem.update({
-            where: { id: item.id },
-            data: {
-              fulfillmentStatus: ServiceJobItemFulfillmentStatus.RETURN_PENDING,
-              returnPendingAt: new Date(),
-              partsDeskNotes: deleteReason
+          if (directPartsFlow) {
+            if (!item.partId) {
+              throw new HttpError(400, 'Cannot restore stock for part entry without a linked part');
             }
-          });
+
+            const partForCost = await tx.part.findUnique({
+              where: { id: item.partId },
+              select: { purchasePrice: true }
+            });
+
+            await tx.inventoryStock.update({
+              where: {
+                shopId_partId: {
+                  shopId: job.shopId,
+                  partId: item.partId
+                }
+              },
+              data: {
+                quantity: { increment: Number(item.quantity) }
+              }
+            });
+
+            await tx.inventoryTransaction.create({
+              data: {
+                shopId: job.shopId,
+                partId: item.partId,
+                txnType: InventoryTxnType.RETURN_IN,
+                quantity: Number(item.quantity),
+                referenceType: 'SERVICE_JOB',
+                referenceId: job.id,
+                notes: `Part restored directly from platform for ${job.jobNo}`,
+                createdById: req.user?.id
+              }
+            });
+
+            await materializeReferenceAllocationsAsIncomingBatches(tx, {
+              sourceShopId: job.shopId,
+              sourcePartId: item.partId,
+              targetShopId: job.shopId,
+              targetPartId: item.partId,
+              quantity: Number(item.quantity),
+              referenceType: 'SERVICE_JOB',
+              referenceId: job.id,
+              referenceLineId: item.id,
+              fallbackUnitCost: partForCost?.purchasePrice ?? 0
+            });
+
+            await tx.serviceJobItem.delete({
+              where: { id: item.id }
+            });
+          } else {
+            await tx.serviceJobItem.update({
+              where: { id: item.id },
+              data: {
+                fulfillmentStatus: ServiceJobItemFulfillmentStatus.RETURN_PENDING,
+                returnPendingAt: new Date(),
+                partsDeskNotes: deleteReason
+              }
+            });
+          }
         }
       } else {
         await tx.serviceJobItem.delete({
@@ -3739,8 +4412,14 @@ servicesRouter.delete(
       });
 
       return {
-        deletedItemId: item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.REQUESTED || item.itemType === 'LABOR' ? item.id : null,
-        movedToReturnPending: item.itemType === 'PART' && item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN,
+        deletedItemId:
+          item.itemType === 'LABOR' ||
+          item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.REQUESTED ||
+          (directPartsFlow && item.itemType === 'PART' && item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN)
+            ? item.id
+            : null,
+        movedToReturnPending:
+          !directPartsFlow && item.itemType === 'PART' && item.fulfillmentStatus === ServiceJobItemFulfillmentStatus.GIVEN,
         job: updatedJob
       };
     });
@@ -3756,7 +4435,8 @@ servicesRouter.post(
 
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.jobId } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    await assertAttendanceReadyForPartsDesk(shop);
     assertPartsDeskFulfillmentAllowed(job);
 
     const result = await prisma.$transaction(async (tx) => {
@@ -3825,6 +4505,18 @@ servicesRouter.post(
         }
       });
 
+      await allocateFifoCostBatches(tx, {
+        shopId: job.shopId,
+        partId: item.partId,
+        quantity: quantityToGive,
+        fallbackUnitCost: item.part?.purchasePrice ?? 0,
+        referenceType: 'SERVICE_JOB',
+        referenceId: job.id,
+        referenceLineId: item.id,
+        notes: `Part given from Parts Desk for ${job.jobNo}`,
+        expectedStockQty: Number(stock.quantity)
+      });
+
       await tx.serviceJobItem.update({
         where: { id: item.id },
         data: {
@@ -3863,7 +4555,8 @@ servicesRouter.post(
 
     const job = await prisma.serviceJob.findUniqueOrThrow({ where: { id: req.params.jobId } });
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    await assertAttendanceReadyForPartsDesk(shop);
     assertPartsDeskFulfillmentAllowed(job);
 
     const result = await prisma.$transaction(async (tx) => {
@@ -3886,6 +4579,11 @@ servicesRouter.post(
       if (!item.partId) {
         throw new HttpError(400, 'Cannot restore stock for part entry without a linked part');
       }
+
+      const partForCost = await tx.part.findUnique({
+        where: { id: item.partId },
+        select: { purchasePrice: true }
+      });
 
       const quantityToRestore = Number(item.quantity);
       if (!Number.isInteger(quantityToRestore)) {
@@ -3922,6 +4620,18 @@ servicesRouter.post(
         }
       });
 
+      await materializeReferenceAllocationsAsIncomingBatches(tx, {
+        sourceShopId: job.shopId,
+        sourcePartId: item.partId,
+        targetShopId: job.shopId,
+        targetPartId: item.partId,
+        quantity: quantityToRestore,
+        referenceType: 'SERVICE_JOB',
+        referenceId: job.id,
+        referenceLineId: item.id,
+        fallbackUnitCost: partForCost?.purchasePrice ?? 0
+      });
+
       await audit(tx, {
         shopId: job.shopId,
         userId: req.user?.id,
@@ -3948,17 +4658,19 @@ servicesRouter.post(
 
 servicesRouter.patch(
   '/jobs/:id/status',
-  requirePermission(PERMISSIONS.SERVICE_MANAGE),
   validateBody(statusSchema),
   asyncHandler(async (req, res) => {
     const job = await prisma.serviceJob.findUnique({
-      where: { id: req.params.id }
+      where: { id: req.params.id },
+      include: { customer: { select: { id: true, phone: true } } }
     });
     if (!job) {
       throw new HttpError(404, 'Service job not found');
     }
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertServicePlatformWorkflowAccess(req, shop);
+    await assertAttendanceReadyForServicePlatform(shop);
 
     if (isServiceStaffOnly(req) && job.assignedToId !== req.user?.id) {
       throw new HttpError(403, 'You can update only your assigned jobs');
@@ -4073,7 +4785,6 @@ servicesRouter.post(
   '/jobs/:id/generate-nill-invoice',
   validateBody(nillInvoiceSchema),
   asyncHandler(async (req, res) => {
-    assertCanFinalizeServiceBilling(req);
     const job = await prisma.serviceJob.findUnique({
       where: { id: req.params.id },
       include: {
@@ -4086,7 +4797,9 @@ servicesRouter.post(
     }
 
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertCanFinalizeServiceBilling(req, shop);
+    await assertAttendanceReadyForServiceBilling(shop);
 
     if (job.saleId) {
       const existing = await prisma.sale.findUnique({ where: { id: job.saleId }, include: { items: true } });
@@ -4105,7 +4818,18 @@ servicesRouter.post(
 
     const reason = req.body.reason?.trim() || undefined;
 
-    const sale = await prisma.$transaction(async (tx) => {
+    const createdSale = await prisma.$transaction(async (tx) => {
+      await assertFinancialPeriodOpen(tx, {
+        shopId: job.shopId,
+        actionDate: new Date(),
+        actionLabel: 'service billing'
+      });
+      await assertFinancialPeriodOpen(tx, {
+        shopId: job.shopId,
+        actionDate: job.openedAt,
+        actionLabel: 'changes to recorded service jobs'
+      });
+
       const platformSnapshot = await resolveServiceSalePlatformSnapshot(tx, job);
       const createdSale = await createSaleFlow(
         tx,
@@ -4116,6 +4840,7 @@ servicesRouter.post(
           servicePlatformId: platformSnapshot.servicePlatformId,
           servicePlatformNoSnapshot: platformSnapshot.servicePlatformNoSnapshot,
           servicePlatformNameSnapshot: platformSnapshot.servicePlatformNameSnapshot,
+          invoiceType: 'SERVICE' as const,
           notes: reason ? `Nill billing for ${job.jobNo}. Reason: ${reason}` : `Nill billing for ${job.jobNo}`,
           items: [
             {
@@ -4127,7 +4852,7 @@ servicesRouter.post(
           ]
         },
         req.user?.id,
-        { skipInventoryImpact: true }
+        { skipInventoryImpact: true, userRoles: req.user?.roles }
       );
 
       const updatedJob = await tx.serviceJob.update({
@@ -4161,6 +4886,11 @@ servicesRouter.post(
       return createdSale;
     });
 
+    const sale = {
+      ...createdSale,
+      ...(await syncSaleToFbrPos(prisma, createdSale.id))
+    };
+
     await sendSMS(prisma, {
       shopId: job.shopId,
       customerId: job.customerId,
@@ -4179,7 +4909,6 @@ servicesRouter.post(
   '/jobs/:id/generate-invoice',
   validateBody(serviceGenerateInvoiceSchema),
   asyncHandler(async (req, res) => {
-    assertCanFinalizeServiceBilling(req);
     const { paymentMethod, campaignId } = req.body as z.infer<typeof serviceGenerateInvoiceSchema>;
     const job = await prisma.serviceJob.findUnique({
       where: { id: req.params.id },
@@ -4190,7 +4919,9 @@ servicesRouter.post(
     }
 
     assertShopAccess(req, job.shopId);
-    await getServiceShopOrThrow(job.shopId);
+    const shop = await getServiceShopOrThrow(job.shopId);
+    assertCanFinalizeServiceBilling(req, shop);
+    await assertAttendanceReadyForServiceBilling(shop);
 
     if (job.saleId) {
       const existing = await prisma.sale.findUnique({ where: { id: job.saleId }, include: { items: true } });
@@ -4237,7 +4968,18 @@ servicesRouter.post(
       };
     }
 
-    const sale = await prisma.$transaction(async (tx) => {
+    const createdSale = await prisma.$transaction(async (tx) => {
+      await assertFinancialPeriodOpen(tx, {
+        shopId: job.shopId,
+        actionDate: new Date(),
+        actionLabel: 'service billing'
+      });
+      await assertFinancialPeriodOpen(tx, {
+        shopId: job.shopId,
+        actionDate: job.openedAt,
+        actionLabel: 'changes to recorded service jobs'
+      });
+
       await tx.serviceJobItem.updateMany({
         where: {
           serviceJobId: job.id,
@@ -4322,13 +5064,23 @@ servicesRouter.post(
         );
       }
 
-      // Apply maxCapAmount: if total campaign discount exceeds cap, scale down proportionally
-      if (resolvedCampaign?.maxCapAmount !== null && resolvedCampaign?.maxCapAmount !== undefined) {
+      // Apply maxCapAmount: total campaign discount must never exceed the cap
+      if (resolvedCampaign?.maxCapAmount != null && resolvedCampaign.maxCapAmount > 0) {
+        const cap = resolvedCampaign.maxCapAmount;
         const totalDiscount = invoiceItems.reduce((sum, item) => sum + item.discount, 0);
-        if (totalDiscount > resolvedCampaign.maxCapAmount && totalDiscount > 0) {
-          const scale = resolvedCampaign.maxCapAmount / totalDiscount;
+        if (totalDiscount > cap) {
+          // Scale each line discount down proportionally
+          const scale = cap / totalDiscount;
           for (const item of invoiceItems) {
-            item.discount = Math.round(item.discount * scale * 100) / 100;
+            item.discount = Math.floor(item.discount * scale * 100) / 100;
+          }
+          // After floor-rounding, total may be slightly below cap — that's correct (never over)
+          // But verify and absorb any remaining headroom into the largest-discount item (up to cap, never over)
+          const scaledTotal = invoiceItems.reduce((sum, item) => sum + item.discount, 0);
+          const remaining = Math.round((cap - scaledTotal) * 100) / 100;
+          if (remaining > 0) {
+            const largest = invoiceItems.reduce((max, item) => (item.discount > max.discount ? item : max), invoiceItems[0]);
+            largest.discount = Math.round((largest.discount + remaining) * 100) / 100;
           }
         }
       }
@@ -4351,6 +5103,7 @@ servicesRouter.post(
           servicePlatformId: platformSnapshot.servicePlatformId,
           servicePlatformNoSnapshot: platformSnapshot.servicePlatformNoSnapshot,
           servicePlatformNameSnapshot: platformSnapshot.servicePlatformNameSnapshot,
+          invoiceType: 'SERVICE' as const,
           paymentMethod,
           campaignId: resolvedCampaign?.id,
           campaignNameSnapshot: resolvedCampaign?.name,
@@ -4358,7 +5111,7 @@ servicesRouter.post(
           items: invoiceItems
         },
         req.user?.id,
-        { skipInventoryImpact: true }
+        { skipInventoryImpact: true, userRoles: req.user?.roles }
       );
 
       const updatedJob = await tx.serviceJob.update({
@@ -4390,6 +5143,11 @@ servicesRouter.post(
       return createdSale;
     });
 
+    const sale = {
+      ...createdSale,
+      ...(await syncSaleToFbrPos(prisma, createdSale.id))
+    };
+
     res.status(201).json(sale);
   })
 );
@@ -4404,6 +5162,7 @@ servicesRouter.get(
         shop: true,
         items: true,
         assignedTo: true,
+          assignedEmployee: true,
         platform: true
       }
     });
@@ -4443,7 +5202,7 @@ servicesRouter.get(
         `Date: ${dayjs().format('DD-MMM-YYYY hh:mm A')}`,
         `Customer: ${job.customer.fullName}`,
         `Platform: ${job.platform ? `${job.platform.platformNo} - ${job.platform.name}` : 'Not Assigned'}`,
-        `Mechanic: ${job.assignedTo?.fullName ?? 'Unassigned'}`,
+        `Mechanic: ${job.assignedEmployee?.fullName ?? job.assignedTo?.fullName ?? 'Unassigned'}`,
         `Vehicle: ${[job.vehicleType, job.vehicleMake, job.vehicleModel].filter(Boolean).join(' ') || 'N/A'}`,
         `Reg #: ${job.vehicleRegistrationNo ?? 'N/A'}`,
         `Chassis #: ${job.vehicleChassisNo ?? 'N/A'}`,

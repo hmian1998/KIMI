@@ -5,35 +5,42 @@ import {
   Checkbox,
   Col,
   Descriptions,
-  Dropdown,
   Form,
   Input,
-  InputNumber,
   Modal,
   Row,
-  Select,
   Space,
-  Table,
   Tabs,
   Tag,
   Typography,
   message
 } from 'antd';
+import './ServicesPage.css';
 import type { MenuProps } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { Suspense, lazy, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useLocation } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../api/client';
-import { ServiceDailySheetDrawer } from '../components/ServiceDailySheetDrawer';
-import { VEHICLE_MODEL_OPTIONS, VEHICLE_MODEL_SET, normalizeVehicleModelKey } from '../constants/vehicleModels';
+import { isCroDesignation } from '../constants/hr';
+import {
+  formatVehicleModelValue,
+  toCanonicalVehicleModelValue,
+  VEHICLE_MODEL_OPTIONS,
+  normalizeVehicleModelKey
+} from '../constants/vehicleModels';
 import { useAuth } from '../context/AuthContext';
-import { CUSTOMER_PHONE_MESSAGE, CUSTOMER_PHONE_REGEX, formatCustomerPhoneInput, normalizeCustomerPhone } from '../utils/customer';
+import { normalizeCustomerPhone } from '../utils/customer';
+import { CNIC_REGEX, formatCnicInput } from '../utils/cnic';
 import { createPrintWindow, openPrintDocument } from '../utils/print';
+import { sortByText } from '../utils/sort';
+import { toUppercaseValue } from '../utils/text';
 
 interface Customer {
   id: string;
   fullName: string;
   businessName?: string;
   phone?: string;
+  cnic?: string;
 }
 
 interface ServiceType {
@@ -45,7 +52,12 @@ interface ServiceType {
 interface Mechanic {
   id: string;
   fullName: string;
-  username: string;
+  employeeNo?: string | null;
+  designation?: string | null;
+  userId?: string | null;
+  user?: {
+    username?: string | null;
+  } | null;
 }
 
 interface Part {
@@ -53,6 +65,7 @@ interface Part {
   code: string;
   name: string;
   salePrice?: number | string;
+  shelf?: string | null;
   stockQuantity?: number;
   reservedQuantity?: number;
   availableQuantity?: number;
@@ -61,12 +74,15 @@ interface Part {
   warrantyMonths?: number;
 }
 
+const is99999PackageCode = (code?: string | null) => (code ?? '').trim().toUpperCase().startsWith('99999');
+
 interface JobSummary {
   id: string;
   jobNo: string;
   status: string;
   customer: Customer;
   assignedTo?: Mechanic;
+  assignedEmployee?: Mechanic | null;
   openedAt?: string;
   platformAssignedAt?: string | null;
   inspectionAt?: string | null;
@@ -83,7 +99,9 @@ interface Platform {
   name: string;
   status: 'AVAILABLE' | 'IN_USE' | 'MAINTENANCE';
   assignedMechanicId?: string | null;
+  assignedEmployeeId?: string | null;
   assignedMechanic?: Mechanic | null;
+  assignedEmployee?: Mechanic | null;
   activeJob?: JobSummary | null;
   isFree: boolean;
   notes?: string | null;
@@ -133,6 +151,7 @@ interface Job {
   odometerKm?: number | null;
   fuelLevel?: string | null;
   assignedTo?: Mechanic | null;
+  assignedEmployee?: Mechanic | null;
   platform?: { id: string; platformNo: number; name: string } | null;
   previousPlatform?: { id: string; platformNo: number; name: string } | null;
   laborTotal?: number;
@@ -179,7 +198,66 @@ interface ServiceBoardSettings {
   shopCode: string;
   maxPlatforms: number;
   overtimeLimitMinutes: number;
+  attendanceGate?: AttendanceOperationsGate;
 }
+
+interface AttendanceOperationsGate {
+  shopId: string;
+  shopCode: string;
+  shopName: string;
+  attendanceDate: string;
+  opened: boolean;
+  submitted: boolean;
+  readyForOperations: boolean;
+  openedByName?: string | null;
+  openedAt?: string | null;
+  submittedByName?: string | null;
+  submittedAt?: string | null;
+  cutoffLabel: string;
+  openedAfterCutoff?: boolean;
+  submissionWindowExpired?: boolean;
+  submissionDeadlineAt?: string | null;
+  submissionDeadlineLabel?: string | null;
+  openingTimeLabel: string;
+  closingTimeLabel: string;
+  blockingTitle: string;
+  blockingMessage: string;
+}
+
+interface ServiceCatalogCacheEntry {
+  customers: Customer[];
+  types: ServiceType[];
+  parts: Part[];
+  loadedAt: number;
+}
+
+const SERVICE_CATALOG_CACHE_TTL_MS = 2 * 60 * 1000;
+const SERVICE_BOARD_REFRESH_INTERVAL_MS = 30 * 1000;
+
+const LazyServiceDailySheetDrawer = lazy(async () => ({
+  default: (await import('../components/ServiceDailySheetDrawer')).ServiceDailySheetDrawer
+}));
+const LazyServiceInvoiceFinderModal = lazy(() => import('./services/ServiceInvoiceFinderModal'));
+const LazyServiceInvoiceViewModal = lazy(() => import('./services/ServiceInvoiceViewModal'));
+const LazyServicePartsDeskQuickSaleModal = lazy(() => import('./services/ServicePartsDeskQuickSaleModal'));
+const LazyServiceQueueJobDetailsModal = lazy(() => import('./services/ServiceQueueJobDetailsModal'));
+const LazyServicePlatformDetailsModal = lazy(() => import('./services/ServicePlatformDetailsModal'));
+const LazyServiceBillingReviewModal = lazy(() => import('./services/ServiceBillingReviewModal'));
+const LazyServiceQuickJobCardModal = lazy(() => import('./services/ServiceQuickJobCardModal'));
+const LazyServicePlatformJobAssignModal = lazy(() => import('./services/ServicePlatformJobAssignModal'));
+const LazyServiceQueueAssignModal = lazy(() => import('./services/ServiceQueueAssignModal'));
+const LazyServicePartsDeskGivenSummaryModal = lazy(() => import('./services/ServicePartsDeskGivenSummaryModal'));
+const LazyServiceNillInvoiceModal = lazy(() => import('./services/ServiceNillInvoiceModal'));
+const LazyServiceCampaignEditorModal = lazy(() => import('./services/ServiceCampaignEditorModal'));
+const LazyServiceCampaignReviewModal = lazy(() => import('./services/ServiceCampaignReviewModal'));
+const LazyServiceCampaignCopyModal = lazy(() => import('./services/ServiceCampaignCopyModal'));
+const LazyServiceCampaignsTab = lazy(() => import('./services/ServiceCampaignsTab'));
+const LazyServiceJobOperationsTab = lazy(() => import('./services/ServiceJobOperationsTab'));
+const LazyServicePartsDeskTab = lazy(() => import('./services/ServicePartsDeskTab'));
+const LazyServiceIssuedItemDeleteModal = lazy(() => import('./services/ServiceIssuedItemDeleteModal'));
+const LazyServiceIssuedItemEditModal = lazy(() => import('./services/ServiceIssuedItemEditModal'));
+const LazyServiceTypeSetupModal = lazy(() => import('./services/ServiceTypeSetupModal'));
+const LazyServiceDuplicatePartPromptModal = lazy(() => import('./services/ServiceDuplicatePartPromptModal'));
 
 interface QuickCustomerLookup {
   jobId: string;
@@ -204,6 +282,35 @@ function getCustomerDisplayName(
     | null
 ) {
   return customer?.businessName?.trim() || customer?.fullName || 'This customer';
+}
+
+function isFreeServiceTypeName(value?: string | null) {
+  return String(value ?? '').trim().toUpperCase().includes('FREE SERVICE');
+}
+
+function getMechanicDisplayName(target?: {
+  assignedEmployee?: Mechanic | null;
+  assignedMechanic?: Mechanic | null;
+  assignedTo?: Mechanic | null;
+  user?: { username?: string | null } | null;
+} | null) {
+  const assignedMechanicName = target?.assignedMechanic?.fullName;
+  const assignedMechanicUsername = target?.assignedMechanic?.user?.username;
+  const isServiceDeskFallback =
+    String(assignedMechanicName ?? '')
+      .trim()
+      .toUpperCase()
+      .includes('SERVICE DESK') ||
+    ['service1', 'service2'].includes(String(assignedMechanicUsername ?? '').trim().toLowerCase());
+
+  return (
+    target?.assignedEmployee?.fullName ||
+    (!isServiceDeskFallback ? assignedMechanicName : undefined) ||
+    target?.assignedTo?.fullName ||
+    target?.assignedTo?.user?.username ||
+    (!isServiceDeskFallback ? assignedMechanicUsername : undefined) ||
+    'Unassigned'
+  );
 }
 
 function getServiceVehiclePrimaryIdentity(
@@ -239,22 +346,37 @@ function getServiceVehicleSecondaryIdentity(
   return values.length > 0 ? values.join(' | ') : null;
 }
 
-function getServiceInvoicePrimaryIdentity(
-  invoice?:
-    | Pick<InvoiceSearchRow, 'customer' | 'serviceJob'>
-    | Pick<InvoiceViewDetail, 'customer' | 'serviceJob'>
+function formatServiceVehicleLabel(
+  target?:
+    | {
+        vehicleRegistrationNo?: string | null;
+        vehicleMake?: string | null;
+        vehicleModel?: string | null;
+      }
     | null
 ) {
-  return getServiceVehiclePrimaryIdentity(invoice?.serviceJob);
+  const values = [
+    target?.vehicleRegistrationNo?.trim() || 'N/A',
+    target?.vehicleMake?.trim(),
+    formatVehicleModelValue(target?.vehicleModel)
+  ].filter(Boolean);
+  return values.join(' ').trim();
 }
 
-function getServiceInvoiceSecondaryIdentity(
-  invoice?:
-    | Pick<InvoiceSearchRow, 'customer' | 'serviceJob'>
-    | Pick<InvoiceViewDetail, 'customer' | 'serviceJob'>
-    | null
-) {
-  return getServiceVehicleSecondaryIdentity(invoice?.serviceJob);
+function getPartsDeskLocationLabel(job: Pick<Job, 'status' | 'platform' | 'previousPlatform'>) {
+  if (job.platform) {
+    return `P-${String(job.platform.platformNo).padStart(2, '0')} ${job.platform.name}`;
+  }
+  if (job.previousPlatform) {
+    return `LAST: P-${String(job.previousPlatform.platformNo).padStart(2, '0')} ${job.previousPlatform.name}`;
+  }
+  if (job.status === 'WAITING_BILL') {
+    return 'WAITING BILL';
+  }
+  if (job.status === 'INSPECTION') {
+    return 'INSPECTION';
+  }
+  return 'OFF PLATFORM';
 }
 
 type DragPayload =
@@ -319,18 +441,42 @@ interface PartsDeskQueueRow {
   itemId: string;
   jobId: string;
   jobNo: string;
+  jobStatus: Job['status'];
   customerName: string;
   customerBusinessName?: string;
   customerNotes?: string | null;
   platformLabel: string;
   vehicleLabel: string;
+  vehiclePrimaryLabel: string;
+  vehicleSecondaryLabel?: string | null;
+  vehicleRegistrationNo?: string | null;
+  vehicleChassisNo?: string | null;
+  vehicleEngineNo?: string | null;
+  vehicleType?: string | null;
+  vehicleMake?: string | null;
+  vehicleModel?: string | null;
+  serviceTypeName?: string | null;
   partCode: string;
   partName: string;
   quantity: number;
+  unitPrice: number;
+  lineTotal: number;
   requestedAt?: string | null;
   givenAt?: string | null;
   returnPendingAt?: string | null;
   partsDeskNotes?: string | null;
+}
+
+interface PartsDeskGivenSummaryRow {
+  key: string;
+  partId?: string | null;
+  partCode: string;
+  partName: string;
+  totalQty: number;
+  totalLineValue: number;
+  bikeCount: number;
+  lineCount: number;
+  rows: PartsDeskQueueRow[];
 }
 
 interface IssueCatalogOption {
@@ -452,24 +598,6 @@ function getBookingSearchHaystack(booking: Booking): string {
     .toLowerCase();
 }
 
-function getLatestInvoiceReturnRequest(row?: { returnRequests?: InvoiceReturnRequest[] | null } | null) {
-  return row?.returnRequests?.[0] ?? null;
-}
-
-function getRemainingInvoiceReturnQty(item: Pick<InvoiceSearchItem, 'quantity' | 'quantityReturned'>) {
-  return Math.max(0, Number(item.quantity) - Number(item.quantityReturned ?? 0));
-}
-
-function returnRequestTagColor(status: ReturnRequestStatusValue): string {
-  if (status === 'APPROVED') {
-    return 'green';
-  }
-  if (status === 'REJECTED') {
-    return 'red';
-  }
-  return 'orange';
-}
-
 function getJobSearchHaystack(job: Job): string {
   return [
     job.jobNo,
@@ -489,7 +617,8 @@ function getJobSearchHaystack(job: Job): string {
 }
 
 export function ServicesPage() {
-  const { selectedShopId, shops, user } = useAuth();
+  const location = useLocation();
+  const { selectedShopId, shops, user, setSelectedShopId } = useAuth();
 
   const [typeForm] = Form.useForm();
   const [bookingForm] = Form.useForm();
@@ -501,10 +630,11 @@ export function ServicesPage() {
   const [jobIssueForm] = Form.useForm();
   const [platformIssueForm] = Form.useForm();
   const [statusForm] = Form.useForm();
-  const [platformAssignForm] = Form.useForm();
-  const [platformStatusForm] = Form.useForm();
   const [platformJobForm] = Form.useForm();
   const [itemEditForm] = Form.useForm();
+  const [pdQuickSalePartForm] = Form.useForm();
+  const [pdQuickSaleLabourForm] = Form.useForm();
+  const [pdQuickSaleForm] = Form.useForm();
 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [types, setTypes] = useState<ServiceType[]>([]);
@@ -514,25 +644,37 @@ export function ServicesPage() {
   const [mechanics, setMechanics] = useState<Mechanic[]>([]);
   const [platforms, setPlatforms] = useState<Platform[]>([]);
   const [loading, setLoading] = useState(false);
+  const serviceCatalogCacheRef = useRef<Record<string, ServiceCatalogCacheEntry>>({});
+  const activeServiceLoadShopIdRef = useRef<string | null>(null);
+  const wasDocumentVisibleRef = useRef(typeof document === 'undefined' ? true : !document.hidden);
   const [overtimeLimitMinutes, setOvertimeLimitMinutes] = useState(120);
   const [savedOvertimeLimitMinutes, setSavedOvertimeLimitMinutes] = useState(120);
   const [overtimeLastSyncedAt, setOvertimeLastSyncedAt] = useState<string | null>(null);
   const [overtimeSaving, setOvertimeSaving] = useState(false);
+  const [attendanceGate, setAttendanceGate] = useState<AttendanceOperationsGate | null>(null);
   const [platformJobModalOpen, setPlatformJobModalOpen] = useState(false);
   const [platformJobSubmitting, setPlatformJobSubmitting] = useState(false);
   const [selectedPlatformForJob, setSelectedPlatformForJob] = useState<Platform | null>(null);
   const [platformDetailsOpen, setPlatformDetailsOpen] = useState(false);
   const [selectedPlatformForDetails, setSelectedPlatformForDetails] = useState<Platform | null>(null);
-  const [showPlatformExtendedDetails, setShowPlatformExtendedDetails] = useState(false);
   const [bookingsSearch, setBookingsSearch] = useState('');
   const [jobsSearch, setJobsSearch] = useState('');
+  const [routeSearchJobId, setRouteSearchJobId] = useState<string | null>(null);
   const [platformQueueSearch, setPlatformQueueSearch] = useState('');
   const [platformAssignSearch, setPlatformAssignSearch] = useState('');
   const [inspectionQueueSearch, setInspectionQueueSearch] = useState('');
+  const [isDocumentVisible, setIsDocumentVisible] = useState(
+    typeof document === 'undefined' ? true : !document.hidden
+  );
   const deferredBookingsSearch = useDeferredValue(bookingsSearch);
   const deferredJobsSearch = useDeferredValue(jobsSearch);
   const deferredPlatformQueueSearch = useDeferredValue(platformQueueSearch);
   const deferredInspectionQueueSearch = useDeferredValue(inspectionQueueSearch);
+  const deferredCustomers = useDeferredValue(customers);
+  const deferredTypes = useDeferredValue(types);
+  const deferredParts = useDeferredValue(parts);
+  const deferredMechanics = useDeferredValue(mechanics);
+  const deferredPlatforms = useDeferredValue(platforms);
   const [queueAssignModalOpen, setQueueAssignModalOpen] = useState(false);
   const [queueAssignSubmitting, setQueueAssignSubmitting] = useState(false);
   const [queueAssignJob, setQueueAssignJob] = useState<Job | null>(null);
@@ -589,6 +731,13 @@ export function ServicesPage() {
   const [billingReviewConfirmed, setBillingReviewConfirmed] = useState(false);
   const [billingReviewPaymentMethod, setBillingReviewPaymentMethod] = useState<ServiceBillPaymentMethod | null>(null);
   const [partsDeskActionItemId, setPartsDeskActionItemId] = useState<string | null>(null);
+  const [partsDeskGivenSummaryTarget, setPartsDeskGivenSummaryTarget] = useState<PartsDeskGivenSummaryRow | null>(null);
+  const [partsDeskGivenSearch, setPartsDeskGivenSearch] = useState('');
+  const [pdQuickSaleOpen, setPdQuickSaleOpen] = useState(false);
+  const [pdQuickSaleSubmitting, setPdQuickSaleSubmitting] = useState(false);
+  interface PdSaleItem { itemType: 'PART' | 'LABOUR'; partId?: string; description: string; quantity: number; unitPrice: number; discount: number; }
+  const [pdQuickSaleItems, setPdQuickSaleItems] = useState<PdSaleItem[]>([]);
+  const [pdQuickSelectedPartId, setPdQuickSelectedPartId] = useState<string | null>(null);
   const [activeServiceTab, setActiveServiceTab] = useState<string>('platforms');
   const [serviceTypeSetupOpen, setServiceTypeSetupOpen] = useState(false);
   const [dailySheetOpen, setDailySheetOpen] = useState(false);
@@ -617,22 +766,34 @@ export function ServicesPage() {
   const isServiceStaffOnly = useMemo(
     () =>
       user?.roles.includes('Service Staff') === true &&
+      user?.permissions.includes('service.manage') !== true &&
+      !isCroDesignation(user?.employeeProfile?.designation) &&
+      !user.roles.includes('System Admin') &&
+      !user.roles.includes('Shop Manager'),
+    [user]
+  );
+  const isCroDeskOnly = useMemo(
+    () =>
+      user?.roles.includes('Service Staff') === true &&
+      isCroDesignation(user?.employeeProfile?.designation) &&
       !user.roles.includes('System Admin') &&
       !user.roles.includes('Shop Manager'),
     [user]
   );
   const isSystemAdmin = user?.roles.includes('System Admin') === true;
-  const canManageServiceWorkflow =
-    isSystemAdmin ||
-    user?.roles.includes('Shop Manager') === true ||
-    user?.permissions.includes('service.manage') === true;
+  const canManageServiceWorkflow = Boolean(
+    !isCroDeskOnly &&
+      (isSystemAdmin ||
+        user?.roles.includes('Shop Manager') === true ||
+        user?.permissions.includes('service.manage') === true)
+  );
   const canManagePartsDesk =
     isSystemAdmin ||
     user?.roles.includes('Shop Manager') === true ||
     user?.roles.includes('Inventory Staff') === true ||
     user?.permissions.includes('inventory.manage') === true;
-  const canManageDailyServiceSheet = isSystemAdmin || user?.roles.includes('Shop Manager') === true;
-  const isPartsDeskOnly = canManagePartsDesk && !canManageServiceWorkflow;
+  const canManageDailyServiceSheet =
+    !isCroDeskOnly && (isSystemAdmin || user?.roles.includes('Shop Manager') === true);
   const canRequestInvoiceReturn =
     isSystemAdmin ||
     user?.permissions.includes('sales.manage') === true ||
@@ -670,7 +831,34 @@ export function ServicesPage() {
 
   const selectedShop = useMemo(() => shops.find((shop) => shop.id === selectedShopId) ?? null, [shops, selectedShopId]);
   const serviceEnabledForShop = Boolean(selectedShop?.supportsServices);
+  const servicePlatformManagedByParts = Boolean(selectedShop?.servicePlatformManagedByParts);
+  const canManagePlatformWorkflow = Boolean(
+    !isCroDeskOnly && (canManageServiceWorkflow || (servicePlatformManagedByParts && canManagePartsDesk))
+  );
+  const canCreateServiceJobCard = Boolean(isCroDeskOnly || canManagePlatformWorkflow);
+  const isPartsDeskOnly = !isCroDeskOnly && canManagePartsDesk && !canManagePlatformWorkflow;
   const maxPlatformsForShop = selectedShop?.maxPlatforms ?? 0;
+  const attendanceGateBlocksOperations = Boolean(
+    serviceEnabledForShop &&
+      !isCroDeskOnly &&
+      (canManagePlatformWorkflow || canManagePartsDesk) &&
+      attendanceGate &&
+      !attendanceGate.readyForOperations
+  );
+  const attendanceGateMessage = attendanceGate?.blockingMessage
+    ?? (attendanceGate
+      ? `Open and submit today's attendance for ${attendanceGate.shopCode} by ${attendanceGate.submissionDeadlineLabel ?? attendanceGate.cutoffLabel} to unlock Service Platform and Parts Desk.`
+      : '');
+
+  // Auto-switch to first service-enabled shop when current shop has no services
+  useEffect(() => {
+    if (!serviceEnabledForShop && shops.length > 0) {
+      const firstServiceShop = shops.find((s) => s.supportsServices);
+      if (firstServiceShop && firstServiceShop.id !== selectedShopId) {
+        setSelectedShopId(firstServiceShop.id);
+      }
+    }
+  }, [serviceEnabledForShop, shops, selectedShopId, setSelectedShopId]);
   const jobsById = useMemo(() => new Map(jobs.map((job) => [job.id, job])), [jobs]);
   const partsById = useMemo(() => new Map(parts.map((part) => [part.id, part])), [parts]);
   const findActiveJobForCustomer = useCallback(
@@ -730,10 +918,17 @@ export function ServicesPage() {
   const jobIssueWarrantySelected = Boolean(Form.useWatch('warrantySelected', jobIssueForm));
   const platformIssueItemKey = Form.useWatch('itemKey', platformIssueForm);
   const platformIssueWarrantySelected = Boolean(Form.useWatch('warrantySelected', platformIssueForm));
+  const quickJobServiceTypeId = Form.useWatch('serviceTypeId', quickJobCardForm);
+  const quickJobCustomerId = Form.useWatch('customerId', quickJobCardForm);
+  const quickSelectedServiceType = useMemo(
+    () => types.find((type) => type.id === quickJobServiceTypeId) ?? null,
+    [quickJobServiceTypeId, types]
+  );
+  const quickJobRequiresCnic = Boolean(!quickJobCustomerId && isFreeServiceTypeName(quickSelectedServiceType?.name));
 
   useEffect(() => {
     setActiveServiceTab(isPartsDeskOnly ? 'parts-desk' : 'platforms');
-  }, [isPartsDeskOnly, selectedShopId]);
+  }, [isCroDeskOnly, isPartsDeskOnly, selectedShopId]);
 
   useEffect(() => {
     if (activeServiceTab === 'campaigns') {
@@ -759,45 +954,54 @@ export function ServicesPage() {
 
   const load = useCallback(async () => {
     if (!selectedShopId) {
+      activeServiceLoadShopIdRef.current = null;
       return;
     }
 
+    const requestedShopId = selectedShopId;
+    activeServiceLoadShopIdRef.current = requestedShopId;
+
     if (!serviceEnabledForShop) {
+      setCustomers([]);
       setTypes([]);
       setBookings([]);
       setJobs([]);
       setParts([]);
       setMechanics([]);
       setPlatforms([]);
+      setAttendanceGate(null);
       return;
+    }
+
+    const cachedCatalog = serviceCatalogCacheRef.current[requestedShopId];
+    const canReuseCachedCatalog = Boolean(cachedCatalog && Date.now() - cachedCatalog.loadedAt < SERVICE_CATALOG_CACHE_TTL_MS);
+
+    if (canReuseCachedCatalog && cachedCatalog) {
+      setCustomers(cachedCatalog.customers);
+      setTypes(cachedCatalog.types);
+      setParts(cachedCatalog.parts);
+    } else {
+      setCustomers([]);
+      setTypes([]);
+      setParts([]);
     }
 
     setLoading(true);
     try {
-      const [cusRes, typeRes, bookingRes, jobsRes, partsRes, mechanicsRes, platformsRes, settingsRes] =
-        await Promise.allSettled([
-        api.get('/customers', { params: { shopId: selectedShopId } }),
-        api.get('/services/types', { params: { shopId: selectedShopId } }),
-        api.get('/services/bookings', { params: { shopId: selectedShopId } }),
-        api.get('/services/jobs', { params: { shopId: selectedShopId } }),
-        api.get('/inventory/parts', { params: { shopId: selectedShopId } }),
-        api.get('/services/mechanics', { params: { shopId: selectedShopId } }),
-        api.get('/services/platforms', { params: { shopId: selectedShopId } }),
-        api.get<ServiceBoardSettings>('/services/settings', { params: { shopId: selectedShopId } })
+      const [bookingRes, jobsRes, mechanicsRes, platformsRes, settingsRes] = await Promise.allSettled([
+        api.get('/services/bookings', { params: { shopId: requestedShopId } }),
+        api.get('/services/jobs', { params: { shopId: requestedShopId } }),
+        api.get('/services/mechanics', { params: { shopId: requestedShopId } }),
+        api.get('/services/platforms', { params: { shopId: requestedShopId, showAll: 'true' } }),
+        api.get<ServiceBoardSettings>('/services/settings', { params: { shopId: requestedShopId } })
       ]);
+
+      if (activeServiceLoadShopIdRef.current !== requestedShopId) {
+        return;
+      }
 
       const failedLoads: string[] = [];
 
-      if (cusRes.status === 'fulfilled') {
-        setCustomers(cusRes.value.data);
-      } else {
-        failedLoads.push('customers');
-      }
-      if (typeRes.status === 'fulfilled') {
-        setTypes(typeRes.value.data);
-      } else {
-        failedLoads.push('service types');
-      }
       if (bookingRes.status === 'fulfilled') {
         setBookings(bookingRes.value.data);
       } else {
@@ -807,11 +1011,6 @@ export function ServicesPage() {
         setJobs(jobsRes.value.data);
       } else {
         failedLoads.push('jobs');
-      }
-      if (partsRes.status === 'fulfilled') {
-        setParts(partsRes.value.data);
-      } else {
-        failedLoads.push('parts');
       }
       if (mechanicsRes.status === 'fulfilled') {
         setMechanics(mechanicsRes.value.data);
@@ -829,8 +1028,10 @@ export function ServicesPage() {
         setOvertimeLimitMinutes(syncedOvertime);
         setSavedOvertimeLimitMinutes(syncedOvertime);
         setOvertimeLastSyncedAt(dayjs().toISOString());
+        setAttendanceGate(settingsRes.value.data?.attendanceGate ?? null);
       } else {
         failedLoads.push('board settings');
+        setAttendanceGate(null);
       }
 
       if (failedLoads.length > 0) {
@@ -838,12 +1039,76 @@ export function ServicesPage() {
       } else {
         setPageFeedback(null);
       }
+
+      void Promise.allSettled([
+        api.get<Customer[]>('/customers', { params: { shopId: requestedShopId, lookup: 'true' } }),
+        api.get<ServiceType[]>('/services/types', { params: { shopId: requestedShopId } }),
+        api.get<Part[]>('/inventory/parts', { params: { shopId: requestedShopId, lookup: 'true' } })
+      ]).then((catalogSettled) => {
+        if (activeServiceLoadShopIdRef.current !== requestedShopId) {
+          return;
+        }
+
+        const [customersRes, typesRes, partsRes] = catalogSettled;
+        const failedCatalogLoads: string[] = [];
+
+        const nextCustomers =
+          customersRes.status === 'fulfilled'
+            ? customersRes.value.data
+            : canReuseCachedCatalog && cachedCatalog
+              ? cachedCatalog.customers
+              : [];
+        const nextTypes =
+          typesRes.status === 'fulfilled'
+            ? typesRes.value.data
+            : canReuseCachedCatalog && cachedCatalog
+              ? cachedCatalog.types
+              : [];
+        const nextParts =
+          partsRes.status === 'fulfilled'
+            ? partsRes.value.data
+            : canReuseCachedCatalog && cachedCatalog
+              ? cachedCatalog.parts
+              : [];
+
+        if (customersRes.status === 'fulfilled') {
+          setCustomers(nextCustomers);
+        } else if (!canReuseCachedCatalog) {
+          failedCatalogLoads.push('customers');
+        }
+
+        if (typesRes.status === 'fulfilled') {
+          setTypes(nextTypes);
+        } else if (!canReuseCachedCatalog) {
+          failedCatalogLoads.push('service types');
+        }
+
+        if (partsRes.status === 'fulfilled') {
+          setParts(nextParts);
+        } else if (!canReuseCachedCatalog) {
+          failedCatalogLoads.push('parts');
+        }
+
+        serviceCatalogCacheRef.current[requestedShopId] = {
+          customers: nextCustomers,
+          types: nextTypes,
+          parts: nextParts,
+          loadedAt: Date.now()
+        };
+
+        if (failedCatalogLoads.length > 0) {
+          showServicePageFeedback(
+            'warning',
+            `Service board is ready. Background catalog sync failed: ${failedCatalogLoads.join(', ')}`
+          );
+        }
+      });
     } catch (error: unknown) {
       showServicePageError(error, 'Failed to load service module data');
     } finally {
       setLoading(false);
     }
-  }, [selectedShopId, serviceEnabledForShop, showServicePageError, showServicePageWarning]);
+  }, [selectedShopId, serviceEnabledForShop, showServicePageError, showServicePageFeedback, showServicePageWarning]);
 
   useEffect(() => {
     if (!selectedShopId || !serviceEnabledForShop) {
@@ -899,8 +1164,6 @@ export function ServicesPage() {
     });
     platformIssueForm.resetFields();
     statusForm.resetFields();
-    platformAssignForm.resetFields();
-    platformStatusForm.resetFields();
     itemEditForm.resetFields();
     setQueueAssignModalOpen(false);
     setQueueAssignJob(null);
@@ -951,16 +1214,38 @@ export function ServicesPage() {
   }, [selectedShopId, serviceEnabledForShop, load]);
 
   useEffect(() => {
-    if (!selectedShopId || !serviceEnabledForShop) {
+    const syncVisibility = () => {
+      setIsDocumentVisible(typeof document === 'undefined' ? true : !document.hidden);
+    };
+
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('focus', syncVisibility);
+
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('focus', syncVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedShopId && serviceEnabledForShop && isDocumentVisible && !wasDocumentVisibleRef.current) {
+      void load();
+    }
+    wasDocumentVisibleRef.current = isDocumentVisible;
+  }, [isDocumentVisible, load, selectedShopId, serviceEnabledForShop]);
+
+  useEffect(() => {
+    if (!selectedShopId || !serviceEnabledForShop || !isDocumentVisible) {
       return;
     }
 
     const interval = window.setInterval(() => {
       void load();
-    }, 15000);
+    }, SERVICE_BOARD_REFRESH_INTERVAL_MS);
 
     return () => window.clearInterval(interval);
-  }, [selectedShopId, serviceEnabledForShop, load]);
+  }, [selectedShopId, serviceEnabledForShop, isDocumentVisible, load]);
 
   useEffect(() => {
     return () => {
@@ -998,11 +1283,22 @@ export function ServicesPage() {
   }, [deferredJobsSearch, jobs]);
 
   const startableJobs = useMemo(
-    () => jobs.filter((job) => (job.status === 'OPEN' || job.status === 'IN_PROGRESS') && !job.platform),
+    () =>
+      sortByText(
+        jobs.filter((job) => (job.status === 'OPEN' || job.status === 'IN_PROGRESS') && !job.platform),
+        (job) => `${job.jobNo} - ${getServiceVehiclePrimaryIdentity(job)}`
+      ),
     [jobs]
   );
 
-  const editableJobs = useMemo(() => jobs.filter((job) => job.status === 'OPEN' || job.status === 'IN_PROGRESS'), [jobs]);
+  const editableJobs = useMemo(
+    () =>
+      sortByText(
+        jobs.filter((job) => job.status === 'OPEN' || job.status === 'IN_PROGRESS'),
+        (job) => `${job.jobNo} - ${job.customer.fullName}${job.vehicleRegistrationNo ? ` (${job.vehicleRegistrationNo})` : ''}`
+      ),
+    [jobs]
+  );
   const selectedJobForPartForm = useMemo(
     () => (partFormJobId ? jobsById.get(partFormJobId) ?? null : null),
     [jobsById, partFormJobId]
@@ -1175,13 +1471,14 @@ export function ServicesPage() {
   }, []);
 
   const getApplicablePartsForVehicleModel = useCallback(
-    (vehicleModel?: string | null) => parts.filter((part) => isPartApplicableForVehicleModel(part, vehicleModel)),
-    [isPartApplicableForVehicleModel, parts]
+    (vehicleModel?: string | null) =>
+      deferredParts.filter((part) => !is99999PackageCode(part.code) && isPartApplicableForVehicleModel(part, vehicleModel)),
+    [deferredParts, isPartApplicableForVehicleModel]
   );
 
   const formatPartModelApplicability = useCallback((part: Part) => {
     const applicableModels = part.applicableModels ?? [];
-    return applicableModels.length > 0 ? applicableModels.join(', ') : 'All Models';
+    return applicableModels.length > 0 ? applicableModels.map((model) => formatVehicleModelValue(model)).join(', ') : 'All Models';
   }, []);
 
   const formatPartSelectLabel = useCallback(
@@ -1193,7 +1490,7 @@ export function ServicesPage() {
   );
 
   const partFormFilteredParts = useMemo(
-    () => getApplicablePartsForVehicleModel(selectedJobForPartForm?.vehicleModel),
+    () => sortByText(getApplicablePartsForVehicleModel(selectedJobForPartForm?.vehicleModel), (part) => part.name),
     [getApplicablePartsForVehicleModel, selectedJobForPartForm?.vehicleModel]
   );
 
@@ -1205,31 +1502,37 @@ export function ServicesPage() {
   const partFormWarrantyUnsupported = Boolean(partFormPartId) && !partSupportsWarranty(partFormPartId);
 
   const serviceIssueCatalogOptions = useMemo<IssueCatalogOption[]>(
-    () => [
-      ...types.map((type) => ({
-        value: `SERVICE:${type.id}`,
-        kind: 'SERVICE' as const,
-        refId: type.id,
-        label: `${type.name} (Service ${Number(type.basePrice ?? 0).toFixed(2)})`,
-        name: type.name,
-        unitPrice: Number(type.basePrice ?? 0)
-      }))
-    ],
-    [types]
+    () =>
+      sortByText(
+        deferredTypes.map((type) => ({
+          value: `SERVICE:${type.id}`,
+          kind: 'SERVICE' as const,
+          refId: type.id,
+          label: `${type.name} (Service ${Number(type.basePrice ?? 0).toFixed(2)})`,
+          name: type.name,
+          unitPrice: Number(type.basePrice ?? 0)
+        })),
+        (option) => option.name
+      ),
+    [deferredTypes]
   );
 
   const jobIssueCatalogOptions = useMemo<IssueCatalogOption[]>(
-    () => [
-      ...serviceIssueCatalogOptions,
-      ...getApplicablePartsForVehicleModel(selectedJobForCombinedIssue?.vehicleModel).map((part) => ({
-        value: `PART:${part.id}`,
-        kind: 'PART' as const,
-        refId: part.id,
-        label: formatPartSelectLabel(part),
-        name: part.name,
-        unitPrice: Number(part.salePrice ?? 0)
-      }))
-    ],
+    () =>
+      sortByText(
+        [
+          ...serviceIssueCatalogOptions,
+          ...getApplicablePartsForVehicleModel(selectedJobForCombinedIssue?.vehicleModel).map((part) => ({
+            value: `PART:${part.id}`,
+            kind: 'PART' as const,
+            refId: part.id,
+            label: formatPartSelectLabel(part),
+            name: part.name,
+            unitPrice: Number(part.salePrice ?? 0)
+          }))
+        ],
+        (option) => option.name
+      ),
     [
       serviceIssueCatalogOptions,
       getApplicablePartsForVehicleModel,
@@ -1239,17 +1542,21 @@ export function ServicesPage() {
   );
 
   const platformIssueCatalogOptions = useMemo<IssueCatalogOption[]>(
-    () => [
-      ...serviceIssueCatalogOptions,
-      ...getApplicablePartsForVehicleModel(selectedPlatformJobForIssue?.vehicleModel).map((part) => ({
-        value: `PART:${part.id}`,
-        kind: 'PART' as const,
-        refId: part.id,
-        label: formatPartSelectLabel(part),
-        name: part.name,
-        unitPrice: Number(part.salePrice ?? 0)
-      }))
-    ],
+    () =>
+      sortByText(
+        [
+          ...serviceIssueCatalogOptions,
+          ...getApplicablePartsForVehicleModel(selectedPlatformJobForIssue?.vehicleModel).map((part) => ({
+            value: `PART:${part.id}`,
+            kind: 'PART' as const,
+            refId: part.id,
+            label: formatPartSelectLabel(part),
+            name: part.name,
+            unitPrice: Number(part.salePrice ?? 0)
+          }))
+        ],
+        (option) => option.name
+      ),
     [
       serviceIssueCatalogOptions,
       getApplicablePartsForVehicleModel,
@@ -1289,10 +1596,22 @@ export function ServicesPage() {
     jobIssueWarrantySelected && selectedJobIssueOption && selectedJobForCombinedIssue
   );
 
+  const getKnownCustomerCnic = useCallback(
+    (job?: Job | null) => {
+      if (!job?.customer?.id) {
+        return formatCnicInput(job?.customer?.cnic ?? '');
+      }
+      const knownCustomer = customers.find((customer) => customer.id === job.customer.id);
+      return formatCnicInput(job.customer.cnic ?? knownCustomer?.cnic ?? '');
+    },
+    [customers]
+  );
+
   const buildWarrantyVerificationPayload = (
     job: Job | null | undefined,
     values: {
       warrantySelected?: boolean;
+      customerCnic?: string;
       vehicleChassisNo?: string;
       vehicleEngineNo?: string;
       vehiclePurchaseDate?: string;
@@ -1302,15 +1621,21 @@ export function ServicesPage() {
       return {};
     }
 
+    const customerCnic = formatCnicInput(values.customerCnic || getKnownCustomerCnic(job) || '');
     const vehicleChassisNo = (values.vehicleChassisNo || job?.vehicleChassisNo || '').trim();
     const vehicleEngineNo = (values.vehicleEngineNo || job?.vehicleEngineNo || '').trim();
     const vehiclePurchaseDate = values.vehiclePurchaseDate || (job?.vehiclePurchaseDate ? dayjs(job.vehiclePurchaseDate).format('YYYY-MM-DD') : '');
+
+    if (!CNIC_REGEX.test(customerCnic)) {
+      throw new Error('Warranty selected. Please enter Customer CNIC in 00000-0000000-0 format.');
+    }
 
     if (!vehicleChassisNo || !vehicleEngineNo || !vehiclePurchaseDate) {
       throw new Error('Warranty selected. Please enter Chassis Number, Engine Number, and Date of Purchase.');
     }
 
     return {
+      customerCnic,
       vehicleChassisNo,
       vehicleEngineNo,
       vehiclePurchaseDate
@@ -1319,8 +1644,11 @@ export function ServicesPage() {
 
   const availablePlatforms = useMemo(
     () =>
-      platforms.filter(
-        (platform) => platform.status === 'AVAILABLE' && platform.isFree && Boolean(platform.assignedMechanicId)
+      sortByText(
+        platforms.filter(
+          (platform) => platform.status === 'AVAILABLE' && platform.isFree && Boolean(platform.assignedEmployeeId)
+        ),
+        (platform) => platform.name
       ),
     [platforms]
   );
@@ -1332,23 +1660,48 @@ export function ServicesPage() {
     }
 
     return availablePlatforms.filter((platform) => {
-      const haystack = `${platform.platformNo} ${platform.name} ${platform.assignedMechanic?.fullName ?? ''}`.toLowerCase();
+      const haystack = `${platform.platformNo} ${platform.name} ${getMechanicDisplayName(platform)}`.toLowerCase();
       return haystack.includes(query);
     });
   }, [availablePlatforms, platformAssignSearch]);
 
   const customerOptions = useMemo(
-    () => customers.map((customer) => ({ value: customer.id, label: customer.fullName })),
-    [customers]
+    () =>
+      sortByText(deferredCustomers, (customer) => customer.fullName).map((customer) => ({
+        value: customer.id,
+        label: customer.fullName
+      })),
+    [deferredCustomers]
   );
   const serviceTypeOptions = useMemo(
-    () => types.map((type) => ({ value: type.id, label: type.name })),
-    [types]
+    () =>
+      sortByText(deferredTypes, (type) => type.name).map((type) => ({
+        value: type.id,
+        label: type.name
+      })),
+    [deferredTypes]
+  );
+  const quickLookupSelectOptions = useMemo(
+    () =>
+      !quickJobModalOpen
+        ? []
+        :
+      sortByText(
+        quickLookupOptions,
+        (option) =>
+          `Reg: ${option.vehicleRegistrationNo ?? '-'} | Chassis: ${option.vehicleChassisNo ?? '-'} | Engine: ${option.vehicleEngineNo ?? '-'} | ${option.customerName}`
+      ).map((option) => ({
+        value: option.jobId,
+        label: `Reg: ${option.vehicleRegistrationNo ?? '-'} | Chassis: ${option.vehicleChassisNo ?? '-'} | Engine: ${option.vehicleEngineNo ?? '-'} | ${option.customerName}`
+      })),
+    [quickJobModalOpen, quickLookupOptions]
   );
   const bookingWithoutJobOptions = useMemo(
     () =>
-      bookings
-        .filter((booking) => !booking.job)
+      sortByText(
+        bookings.filter((booking) => !booking.job),
+        (booking) => `${booking.bookingNo} - ${booking.customer.fullName}`
+      )
         .map((booking) => ({
           value: booking.id,
           label: `${booking.bookingNo} - ${booking.customer.fullName}`
@@ -1356,28 +1709,115 @@ export function ServicesPage() {
     [bookings]
   );
   const startableJobOptions = useMemo(
-    () =>
-      startableJobs.map((job) => ({
+    () => startableJobs.map((job) => ({
         value: job.id,
         label: `${job.jobNo} - ${job.customer.fullName}`
       })),
     [startableJobs]
   );
+  const platformJobSelectOptions = useMemo(
+    () =>
+      startableJobOptions.map((job) => ({
+        ...job,
+        label: `${job.label}${jobsById.get(job.value)?.vehicleRegistrationNo ? ` (${jobsById.get(job.value)?.vehicleRegistrationNo})` : ''}`
+      })),
+    [jobsById, startableJobOptions]
+  );
+  const startServiceJobOptions = useMemo(
+    () =>
+      startableJobs.map((job) => ({
+        value: job.id,
+        label: `${job.jobNo} - ${getServiceVehiclePrimaryIdentity(job)}`
+      })),
+    [startableJobs]
+  );
   const platformOptions = useMemo(
     () =>
-      platforms.map((platform) => ({
+      sortByText(deferredPlatforms, (platform) => platform.name).map((platform) => ({
         value: platform.id,
         label: `${platform.name} (${platform.status})`
       })),
-    [platforms]
+    [deferredPlatforms]
+  );
+  const queueAssignPlatformCards = useMemo(
+    () =>
+      queueAssignPlatformOptions.map((platform) => ({
+        id: platform.id,
+        platformCode: `P-${String(platform.platformNo).padStart(2, '0')}`,
+        name: platform.name,
+        mechanicLabel: getMechanicDisplayName(platform)
+      })),
+    [queueAssignPlatformOptions]
   );
   const mechanicOptions = useMemo(
     () =>
-      mechanics.map((mechanic) => ({
+      sortByText(deferredMechanics, (mechanic) => mechanic.fullName).map((mechanic) => ({
         value: mechanic.id,
-        label: `${mechanic.fullName} (${mechanic.username})`
+        label: `${mechanic.fullName}${mechanic.employeeNo ? ` (${mechanic.employeeNo})` : ''}${mechanic.designation ? ` - ${mechanic.designation}` : ''}`
       })),
-    [mechanics]
+    [deferredMechanics]
+  );
+  const editableJobOptions = useMemo(
+    () =>
+      editableJobs.map((job) => ({
+        value: job.id,
+        label: `${job.jobNo} - ${job.customer.fullName}${job.vehicleRegistrationNo ? ` (${job.vehicleRegistrationNo})` : ''}`
+      })),
+    [editableJobs]
+  );
+  const availablePlatformOptions = useMemo(
+    () =>
+      availablePlatforms.map((platform) => ({
+        value: platform.id,
+        label: `${platform.name} (${getMechanicDisplayName(platform)})`
+      })),
+    [availablePlatforms]
+  );
+  const partFormPartOptions = useMemo(
+    () =>
+      partFormFilteredParts.map((part) => ({
+        value: part.id,
+        label: formatPartSelectLabel(part)
+      })),
+    [formatPartSelectLabel, partFormFilteredParts]
+  );
+  const campaignTargetShopOptions = useMemo(
+    () =>
+      !campaignCopyModalOpen
+        ? []
+        :
+      sortByText(
+        shops.filter((shop) => shop.id !== selectedShopId),
+        (shop) => `${shop.code} — ${shop.name}`
+      ).map((shop) => ({
+        value: shop.id,
+        label: `${shop.code} — ${shop.name}`
+      })),
+    [campaignCopyModalOpen, selectedShopId, shops]
+  );
+  const quickSaleCustomerOptions = useMemo(
+    () =>
+      !pdQuickSaleOpen
+        ? []
+        :
+      sortByText(deferredCustomers, (customer) => `${customer.fullName}${customer.phone ? ` — ${customer.phone}` : ''}`).map((customer) => ({
+        value: customer.id,
+        label: `${customer.fullName}${customer.phone ? ` — ${customer.phone}` : ''}`
+      })),
+    [deferredCustomers, pdQuickSaleOpen]
+  );
+  const quickSalePartOptions = useMemo(
+    () =>
+      !pdQuickSaleOpen
+        ? []
+        :
+      sortByText(deferredParts, (part) => part.name).map((part) => ({
+        value: part.id,
+        label: `${part.code} — ${part.name}`,
+        searchText: [part.code, part.name, ...(part.applicableModels ?? [])].join(' '),
+        part
+      })),
+    [deferredParts, pdQuickSaleOpen]
   );
 
   const findVehicleIdentityConflict = useCallback(
@@ -1701,10 +2141,14 @@ export function ServicesPage() {
   );
   const billingReviewGrandTotal = Math.max(0, billingReviewServiceTotal + billingReviewPartsTotal - billingCampaignDiscount);
 
-  const canEditDetailedPlatformItems = canManageServiceWorkflow && canModifyIssuedItems(detailedPlatformJob);
-  const canEditDetailedQueueItems = canManageServiceWorkflow && canModifyIssuedItems(detailedQueueJob);
+  const canEditDetailedPlatformItems = canManagePlatformWorkflow && canModifyIssuedItems(detailedPlatformJob);
+  const canEditDetailedQueueItems = canManagePlatformWorkflow && canModifyIssuedItems(detailedQueueJob);
+  const isPartsDeskWorkspaceActive = canManagePartsDesk && activeServiceTab === 'parts-desk';
   const partsDeskRequestedRows = useMemo<PartsDeskQueueRow[]>(
     () =>
+      !isPartsDeskWorkspaceActive
+        ? []
+        :
       jobs
         .flatMap((job) =>
           (job.items ?? [])
@@ -1713,17 +2157,26 @@ export function ServicesPage() {
               itemId: item.id,
               jobId: job.id,
               jobNo: job.jobNo,
+              jobStatus: job.status,
               customerName: job.customer.fullName,
               customerBusinessName: job.customer.businessName,
               customerNotes: job.customerNotes,
-              platformLabel: job.platform
-                ? `P-${String(job.platform.platformNo).padStart(2, '0')} ${job.platform.name}`
-                : 'Not on platform yet',
-              vehicleLabel:
-                `${job.vehicleRegistrationNo || 'N/A'} ${job.vehicleMake ?? ''} ${job.vehicleModel ?? ''}`.trim(),
+              platformLabel: getPartsDeskLocationLabel(job),
+              vehicleLabel: formatServiceVehicleLabel(job),
+              vehiclePrimaryLabel: getServiceVehiclePrimaryIdentity(job),
+              vehicleSecondaryLabel: getServiceVehicleSecondaryIdentity(job),
+              vehicleRegistrationNo: job.vehicleRegistrationNo,
+              vehicleChassisNo: job.vehicleChassisNo,
+              vehicleEngineNo: job.vehicleEngineNo,
+              vehicleType: job.vehicleType,
+              vehicleMake: job.vehicleMake,
+              vehicleModel: formatVehicleModelValue(job.vehicleModel),
+              serviceTypeName: job.serviceType?.name ?? null,
               partCode: item.part?.code ?? '-',
               partName: item.part?.name ?? item.description,
               quantity: Number(item.quantity),
+              unitPrice: Number(item.unitPrice ?? 0),
+              lineTotal: Number(item.unitPrice ?? 0) * Number(item.quantity),
               requestedAt: item.requestedAt,
               givenAt: item.givenAt,
               returnPendingAt: item.returnPendingAt,
@@ -1731,10 +2184,13 @@ export function ServicesPage() {
             }))
         )
         .sort((a, b) => dayjs(b.requestedAt ?? b.givenAt ?? 0).valueOf() - dayjs(a.requestedAt ?? a.givenAt ?? 0).valueOf()),
-    [jobs]
+    [isPartsDeskWorkspaceActive, jobs]
   );
   const partsDeskReturnRows = useMemo<PartsDeskQueueRow[]>(
     () =>
+      !isPartsDeskWorkspaceActive
+        ? []
+        :
       jobs
         .flatMap((job) =>
           (job.items ?? [])
@@ -1743,17 +2199,26 @@ export function ServicesPage() {
               itemId: item.id,
               jobId: job.id,
               jobNo: job.jobNo,
+              jobStatus: job.status,
               customerName: job.customer.fullName,
               customerBusinessName: job.customer.businessName,
               customerNotes: job.customerNotes,
-              platformLabel: job.platform
-                ? `P-${String(job.platform.platformNo).padStart(2, '0')} ${job.platform.name}`
-                : 'Waiting away from platform',
-              vehicleLabel:
-                `${job.vehicleRegistrationNo || 'N/A'} ${job.vehicleMake ?? ''} ${job.vehicleModel ?? ''}`.trim(),
+              platformLabel: getPartsDeskLocationLabel(job),
+              vehicleLabel: formatServiceVehicleLabel(job),
+              vehiclePrimaryLabel: getServiceVehiclePrimaryIdentity(job),
+              vehicleSecondaryLabel: getServiceVehicleSecondaryIdentity(job),
+              vehicleRegistrationNo: job.vehicleRegistrationNo,
+              vehicleChassisNo: job.vehicleChassisNo,
+              vehicleEngineNo: job.vehicleEngineNo,
+              vehicleType: job.vehicleType,
+              vehicleMake: job.vehicleMake,
+              vehicleModel: formatVehicleModelValue(job.vehicleModel),
+              serviceTypeName: job.serviceType?.name ?? null,
               partCode: item.part?.code ?? '-',
               partName: item.part?.name ?? item.description,
               quantity: Number(item.quantity),
+              unitPrice: Number(item.unitPrice ?? 0),
+              lineTotal: Number(item.unitPrice ?? 0) * Number(item.quantity),
               requestedAt: item.requestedAt,
               givenAt: item.givenAt,
               returnPendingAt: item.returnPendingAt,
@@ -1761,7 +2226,95 @@ export function ServicesPage() {
             }))
         )
         .sort((a, b) => dayjs(b.returnPendingAt ?? b.givenAt ?? 0).valueOf() - dayjs(a.returnPendingAt ?? a.givenAt ?? 0).valueOf()),
-    [jobs]
+    [isPartsDeskWorkspaceActive, jobs]
+  );
+  const partsDeskGivenRows = useMemo<PartsDeskQueueRow[]>(
+    () =>
+      !isPartsDeskWorkspaceActive
+        ? []
+        :
+      jobs
+        .filter((job) => !job.sale)
+        .flatMap((job) =>
+          (job.items ?? [])
+            .filter((item) => isGivenPartLine(item))
+            .map((item) => ({
+              itemId: item.id,
+              jobId: job.id,
+              jobNo: job.jobNo,
+              jobStatus: job.status,
+              customerName: job.customer.fullName,
+              customerBusinessName: job.customer.businessName,
+              customerNotes: job.customerNotes,
+              platformLabel: getPartsDeskLocationLabel(job),
+              vehicleLabel: formatServiceVehicleLabel(job),
+              vehiclePrimaryLabel: getServiceVehiclePrimaryIdentity(job),
+              vehicleSecondaryLabel: getServiceVehicleSecondaryIdentity(job),
+              vehicleRegistrationNo: job.vehicleRegistrationNo,
+              vehicleChassisNo: job.vehicleChassisNo,
+              vehicleEngineNo: job.vehicleEngineNo,
+              vehicleType: job.vehicleType,
+              vehicleMake: job.vehicleMake,
+              vehicleModel: formatVehicleModelValue(job.vehicleModel),
+              serviceTypeName: job.serviceType?.name ?? null,
+              partCode: item.part?.code ?? '-',
+              partName: item.part?.name ?? item.description,
+              quantity: Number(item.quantity),
+              unitPrice: item.warrantySelected ? 0 : Number(item.unitPrice ?? 0),
+              lineTotal: item.warrantySelected ? 0 : Number(item.lineTotal ?? 0),
+              requestedAt: item.requestedAt,
+              givenAt: item.givenAt,
+              returnPendingAt: item.returnPendingAt,
+              partsDeskNotes: item.partsDeskNotes
+            }))
+        )
+        .sort((a, b) => dayjs(b.givenAt ?? b.requestedAt ?? 0).valueOf() - dayjs(a.givenAt ?? a.requestedAt ?? 0).valueOf()),
+    [isPartsDeskWorkspaceActive, jobs]
+  );
+  const partsDeskGivenSummaryRows = useMemo<PartsDeskGivenSummaryRow[]>(
+    () => {
+      if (!isPartsDeskWorkspaceActive) {
+        return [];
+      }
+      const grouped = new Map<string, PartsDeskGivenSummaryRow>();
+      for (const row of partsDeskGivenRows) {
+        const key = `${row.partCode}::${row.partName}`;
+        const existing = grouped.get(key);
+        if (existing) {
+          existing.totalQty += row.quantity;
+          existing.totalLineValue += row.lineTotal;
+          existing.lineCount += 1;
+          existing.rows.push(row);
+        } else {
+          grouped.set(key, {
+            key,
+            partCode: row.partCode,
+            partName: row.partName,
+            totalQty: row.quantity,
+            totalLineValue: row.lineTotal,
+            bikeCount: 0,
+            lineCount: 1,
+            rows: [row]
+          });
+        }
+      }
+
+      return Array.from(grouped.values())
+        .map((group) => ({
+          ...group,
+          bikeCount: new Set(group.rows.map((row) => row.jobId)).size,
+          rows: group.rows.sort(
+            (a, b) => dayjs(b.givenAt ?? b.requestedAt ?? 0).valueOf() - dayjs(a.givenAt ?? a.requestedAt ?? 0).valueOf()
+          )
+        }))
+        .sort((a, b) => {
+          if (b.totalQty !== a.totalQty) {
+            return b.totalQty - a.totalQty;
+          }
+          return a.partName.localeCompare(b.partName);
+        });
+    },
+    [isPartsDeskWorkspaceActive, partsDeskGivenRows]
   );
 
   const addLaborToJob = async (values: {
@@ -1772,6 +2325,7 @@ export function ServicesPage() {
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: string;
@@ -1783,6 +2337,7 @@ export function ServicesPage() {
       warrantySelected: values.warrantySelected ?? false,
       warrantyProvider: values.warrantyProvider || undefined,
       warrantyReason: values.warrantyReason || undefined,
+      customerCnic: values.customerCnic || undefined,
       vehicleChassisNo: values.vehicleChassisNo || undefined,
       vehicleEngineNo: values.vehicleEngineNo || undefined,
       vehiclePurchaseDate: values.vehiclePurchaseDate ? dayjs(values.vehiclePurchaseDate).toISOString() : undefined
@@ -1798,6 +2353,7 @@ export function ServicesPage() {
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: string;
@@ -1810,6 +2366,7 @@ export function ServicesPage() {
       warrantySelected: values.warrantySelected ?? false,
       warrantyProvider: values.warrantyProvider || undefined,
       warrantyReason: values.warrantyReason || undefined,
+      customerCnic: values.customerCnic || undefined,
       vehicleChassisNo: values.vehicleChassisNo || undefined,
       vehicleEngineNo: values.vehicleEngineNo || undefined,
       vehiclePurchaseDate: values.vehiclePurchaseDate ? dayjs(values.vehiclePurchaseDate).toISOString() : undefined
@@ -1890,6 +2447,7 @@ export function ServicesPage() {
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: string;
@@ -1915,6 +2473,7 @@ export function ServicesPage() {
       warrantySelected?: boolean;
       warrantyProvider?: string;
       warrantyReason?: string;
+      customerCnic?: string;
       vehicleChassisNo?: string;
       vehicleEngineNo?: string;
       vehiclePurchaseDate?: string;
@@ -1944,6 +2503,7 @@ export function ServicesPage() {
         warrantySelected: values.warrantySelected,
         warrantyProvider: values.warrantyProvider,
         warrantyReason: values.warrantyReason,
+        customerCnic: values.customerCnic,
         vehicleChassisNo: values.vehicleChassisNo,
         vehicleEngineNo: values.vehicleEngineNo,
         vehiclePurchaseDate: values.vehiclePurchaseDate
@@ -1974,6 +2534,7 @@ export function ServicesPage() {
         warrantySelected: values.warrantySelected,
         warrantyProvider: values.warrantyProvider,
         warrantyReason: values.warrantyReason,
+        customerCnic: values.customerCnic,
         vehicleChassisNo: values.vehicleChassisNo,
         vehicleEngineNo: values.vehicleEngineNo,
         vehiclePurchaseDate: values.vehiclePurchaseDate
@@ -2033,6 +2594,52 @@ export function ServicesPage() {
     }
   };
 
+  const submitBooking = async (values: any) => {
+    if (!selectedShopId) {
+      return;
+    }
+
+    setBookingCreateError(null);
+    bookingForm.setFields([{ name: 'customerId', errors: [] }]);
+
+    const activeCustomerConflict = getActiveServiceProcessConflictMessage(values.customerId);
+    if (activeCustomerConflict) {
+      setBookingCreateError(activeCustomerConflict);
+      bookingForm.setFields([{ name: 'customerId', errors: [activeCustomerConflict] }]);
+      message.error(activeCustomerConflict);
+      return;
+    }
+
+    try {
+      await api.post('/services/bookings', {
+        ...values,
+        shopId: selectedShopId,
+        vehiclePurchaseDate: values.vehiclePurchaseDate ? dayjs(values.vehiclePurchaseDate).toISOString() : undefined,
+        preferredDate: dayjs(values.preferredDate).toISOString()
+      });
+      showServicePageSuccess('Booking created');
+      setBookingCreateError(null);
+      bookingForm.resetFields();
+      bookingForm.setFieldsValue({
+        preferredDate: getCurrentDateTimeLocalValue(),
+        source: 'ONLINE'
+      });
+      await load();
+    } catch (error: unknown) {
+      const detail = showServicePageError(error, 'Failed to create booking');
+      setBookingCreateError(detail);
+    }
+  };
+
+  const handleJobCardValuesChange = (changedValues: Record<string, unknown>) => {
+    if ('vehicleChassisNo' in changedValues || 'vehicleEngineNo' in changedValues) {
+      jobCardForm.setFields([
+        { name: 'vehicleChassisNo', errors: [] },
+        { name: 'vehicleEngineNo', errors: [] }
+      ]);
+    }
+  };
+
   const normalizePhone = (value?: string | null) => normalizeCustomerPhone(value);
 
   const handleQuickCustomerLookupSearch = async (keyword: string) => {
@@ -2064,23 +2671,30 @@ export function ServicesPage() {
     if (!selected) {
       return;
     }
+    const customer = customers.find((entry) => entry.id === selected.customerId);
 
     quickJobCardForm.setFieldsValue({
       customerId: selected.customerId,
       customerName: selected.customerName,
       customerPhone: selected.customerPhone ?? undefined,
+      customerCnic: customer?.cnic ?? undefined,
       vehicleRegistrationNo: selected.vehicleRegistrationNo ?? undefined,
       vehicleChassisNo: selected.vehicleChassisNo ?? undefined,
       vehicleEngineNo: selected.vehicleEngineNo ?? undefined,
-      vehicleModel:
-        selected.vehicleModel && VEHICLE_MODEL_SET.has(selected.vehicleModel)
-          ? selected.vehicleModel
-          : undefined,
+      vehicleModel: toCanonicalVehicleModelValue(selected.vehicleModel) ?? undefined,
       vehicleMake: selected.vehicleMake ?? undefined,
-      odometerKm: selected.odometerKm ?? undefined,
+      // The current visit must capture a fresh odometer reading.
+      odometerKm: undefined,
       serviceTypeId: selected.serviceTypeId ?? undefined
     });
   };
+
+  const openQuickJobCardDesk = useCallback(() => {
+    quickJobCardForm.resetFields();
+    setQuickJobError(null);
+    setQuickLookupOptions([]);
+    setQuickJobModalOpen(true);
+  }, [quickJobCardForm]);
 
   const createQuickJobCard = async (values: any) => {
     if (!selectedShopId) {
@@ -2091,12 +2705,15 @@ export function ServicesPage() {
     quickJobCardForm.setFields([{ name: 'customerName', errors: [] }]);
     setQuickJobSubmitting(true);
     try {
-      const customerName = String(values.customerName ?? '').trim();
+      const customerName = toUppercaseValue(values.customerName).trim();
       const customerPhone = normalizeCustomerPhone(values.customerPhone);
-      const vehicleRegistrationNo = String(values.vehicleRegistrationNo ?? '').trim();
-      const vehicleChassisNo = String(values.vehicleChassisNo ?? '').trim();
-      const vehicleEngineNo = String(values.vehicleEngineNo ?? '').trim();
-      const vehicleModel = String(values.vehicleModel ?? '').trim();
+      const customerCnic = formatCnicInput(values.customerCnic);
+      const vehicleRegistrationNo = toUppercaseValue(values.vehicleRegistrationNo).trim();
+      const vehicleChassisNo = toUppercaseValue(values.vehicleChassisNo).trim();
+      const vehicleEngineNo = toUppercaseValue(values.vehicleEngineNo).trim();
+      const vehicleModel = toCanonicalVehicleModelValue(values.vehicleModel) ?? '';
+      const vehicleMake = toUppercaseValue(values.vehicleMake).trim();
+      const customerNotes = toUppercaseValue(values.customerNotes).trim();
 
       const localConflict = findVehicleIdentityConflict(vehicleChassisNo, vehicleEngineNo);
       if (localConflict) {
@@ -2130,11 +2747,19 @@ export function ServicesPage() {
           businessName: customerName,
           fullName: customerName,
           phone: customerPhone,
+          cnic: customerCnic || undefined,
           address: 'Walk-in service customer',
           region: selectedShop?.code ?? 'General',
           salesManagerName: 'Service Desk'
         });
         customerId = createdCustomer.data.id;
+      }
+
+      if (customerId && CNIC_REGEX.test(customerCnic)) {
+        const matchedCustomer = customers.find((customer) => customer.id === customerId);
+        if (!matchedCustomer?.cnic || matchedCustomer.cnic !== customerCnic) {
+          await api.put(`/customers/${customerId}`, { cnic: customerCnic });
+        }
       }
 
       const activeCustomerConflict = getActiveServiceProcessConflictMessage(customerId);
@@ -2149,13 +2774,13 @@ export function ServicesPage() {
         shopId: selectedShopId,
         customerId,
         serviceTypeId: values.serviceTypeId,
-        vehicleMake: values.vehicleMake,
+        vehicleMake: vehicleMake || undefined,
         vehicleModel,
         vehicleRegistrationNo,
         vehicleChassisNo,
         vehicleEngineNo,
         odometerKm: values.odometerKm,
-        customerNotes: values.customerNotes
+        customerNotes: customerNotes || undefined
       });
 
       showServicePageSuccess('Job card created and added to unassigned queue');
@@ -2269,15 +2894,6 @@ export function ServicesPage() {
   }, [platforms, selectedPlatformForDetails?.id]);
 
   useEffect(() => {
-    if (!platformDetailsOpen) {
-      setShowPlatformExtendedDetails(false);
-      return;
-    }
-
-    setShowPlatformExtendedDetails(false);
-  }, [platformDetailsOpen, selectedPlatformForDetails?.id]);
-
-  useEffect(() => {
     if (detailedPlatformJob) {
       platformIssueForm.setFieldsValue({
         quantity: 1,
@@ -2374,13 +2990,14 @@ export function ServicesPage() {
     }
 
     partForm.setFieldsValue({
+      customerCnic: getKnownCustomerCnic(selectedJobForPartForm) || undefined,
       vehicleChassisNo: selectedJobForPartForm.vehicleChassisNo ?? undefined,
       vehicleEngineNo: selectedJobForPartForm.vehicleEngineNo ?? undefined,
       vehiclePurchaseDate: selectedJobForPartForm.vehiclePurchaseDate
         ? dayjs(selectedJobForPartForm.vehiclePurchaseDate).format('YYYY-MM-DD')
         : getTodayInputValue()
     });
-  }, [partFormWarrantySelected, selectedJobForPartForm, partForm]);
+  }, [partFormWarrantySelected, selectedJobForPartForm, partForm, getKnownCustomerCnic]);
 
   useEffect(() => {
     if (!selectedJobIssueOption) {
@@ -2420,13 +3037,14 @@ export function ServicesPage() {
     }
 
     jobIssueForm.setFieldsValue({
+      customerCnic: getKnownCustomerCnic(selectedJobForCombinedIssue) || undefined,
       vehicleChassisNo: selectedJobForCombinedIssue.vehicleChassisNo ?? undefined,
       vehicleEngineNo: selectedJobForCombinedIssue.vehicleEngineNo ?? undefined,
       vehiclePurchaseDate: selectedJobForCombinedIssue.vehiclePurchaseDate
         ? dayjs(selectedJobForCombinedIssue.vehiclePurchaseDate).format('YYYY-MM-DD')
         : getTodayInputValue()
     });
-  }, [jobIssueWarrantySelected, selectedJobForCombinedIssue, selectedJobIssueOption, jobIssueForm]);
+  }, [jobIssueWarrantySelected, selectedJobForCombinedIssue, selectedJobIssueOption, jobIssueForm, getKnownCustomerCnic]);
 
   useEffect(() => {
     if (!platformIssueWarrantySelected || !detailedPlatformJob || !selectedPlatformIssueOption) {
@@ -2434,13 +3052,14 @@ export function ServicesPage() {
     }
 
     platformIssueForm.setFieldsValue({
+      customerCnic: getKnownCustomerCnic(detailedPlatformJob) || undefined,
       vehicleChassisNo: detailedPlatformJob.vehicleChassisNo ?? undefined,
       vehicleEngineNo: detailedPlatformJob.vehicleEngineNo ?? undefined,
       vehiclePurchaseDate: detailedPlatformJob.vehiclePurchaseDate
         ? dayjs(detailedPlatformJob.vehiclePurchaseDate).format('YYYY-MM-DD')
         : getTodayInputValue()
     });
-  }, [platformIssueWarrantySelected, detailedPlatformJob, selectedPlatformIssueOption, platformIssueForm]);
+  }, [platformIssueWarrantySelected, detailedPlatformJob, selectedPlatformIssueOption, platformIssueForm, getKnownCustomerCnic]);
 
   const submitCombinedJobIssue = async (values: {
     jobId: string;
@@ -2451,6 +3070,7 @@ export function ServicesPage() {
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: string;
@@ -2500,7 +3120,9 @@ export function ServicesPage() {
         if (!submitted) {
           return;
         }
-        showServicePageSuccess('Part request sent to Parts Desk');
+        showServicePageSuccess(
+          servicePlatformManagedByParts ? 'Part issued directly on platform' : 'Part request sent to Parts Desk'
+        );
       }
 
       jobIssueForm.resetFields();
@@ -2526,6 +3148,7 @@ export function ServicesPage() {
     warrantySelected?: boolean;
     warrantyProvider?: string;
     warrantyReason?: string;
+    customerCnic?: string;
     vehicleChassisNo?: string;
     vehicleEngineNo?: string;
     vehiclePurchaseDate?: string;
@@ -2624,13 +3247,6 @@ export function ServicesPage() {
     };
 
     setEditingIssuedItem(payload);
-    itemEditForm.setFieldsValue({
-      description: payload.description,
-      quantity: payload.quantity,
-      unitPrice: payload.unitPrice,
-      reason: '',
-      partsApprovalConfirmed: false
-    });
     setItemEditModalOpen(true);
   };
 
@@ -2644,10 +3260,12 @@ export function ServicesPage() {
     if (!itemEditModalOpen || !editingIssuedItem) {
       return;
     }
-
-    if (editingIssuedItem.warrantySelected) {
-      itemEditForm.setFieldsValue({ unitPrice: 0 });
-    }
+    // Set form values AFTER modal opens so the form is mounted and fields exist
+    itemEditForm.setFieldsValue({
+      quantity: editingIssuedItem.quantity,
+      unitPrice: editingIssuedItem.warrantySelected ? 0 : editingIssuedItem.unitPrice,
+      reason: ''
+    });
   }, [itemEditModalOpen, editingIssuedItem, itemEditForm]);
 
   const submitIssuedItemEdit = async () => {
@@ -2656,6 +3274,19 @@ export function ServicesPage() {
     }
 
     const values = await itemEditForm.validateFields();
+
+    // ── 5% price floor check (client-side guard) ──────────────────────────
+    if (!editingIssuedItem.warrantySelected && values.unitPrice !== undefined) {
+      const originalPrice = editingIssuedItem.unitPrice;
+      const minAllowed = originalPrice * 0.95;
+      if (Number(values.unitPrice) < minAllowed - 0.005) {
+        message.error(
+          `Unit price cannot be reduced by more than 5%. Minimum allowed: ${minAllowed.toFixed(2)}`
+        );
+        return;
+      }
+    }
+
     if (editingIssuedItem.itemType === 'PART' && editingIssuedItem.partId) {
       const nextQuantity = Number(values.quantity);
       const deltaQty = nextQuantity - Number(editingIssuedItem.quantity);
@@ -2678,10 +3309,10 @@ export function ServicesPage() {
         unitPrice: isWarrantyLine ? 0 : values.unitPrice
       };
       if (editingIssuedItem.itemType === 'LABOR') {
-        payload.description = values.description;
+        // Description is read-only; send original value unchanged
+        payload.description = editingIssuedItem.description;
       } else if (editingIssuedItem.fulfillmentStatus === 'GIVEN') {
         payload.reason = values.reason;
-        payload.partsApprovalConfirmed = values.partsApprovalConfirmed === true;
       }
 
       await api.patch(
@@ -2763,7 +3394,9 @@ export function ServicesPage() {
       });
       showServicePageSuccess(
         deleteIssuedPrompt.itemType === 'PART' && deleteIssuedPrompt.fulfillmentStatus === 'GIVEN'
-          ? 'Part return sent to Parts Desk for verification'
+          ? servicePlatformManagedByParts
+            ? 'Given part removed and restored to stock'
+            : 'Part return sent to Parts Desk for verification'
           : 'Entry removed successfully'
       );
       setDeleteIssuedPrompt(null);
@@ -2810,7 +3443,7 @@ export function ServicesPage() {
     void (async () => {
       const fresh = await loadCampaigns(false);
       if (fresh) {
-        const active = fresh.filter((c) => c.status === 'ACTIVE');
+        const active = fresh.filter((campaign) => isCampaignCurrentlyApplicable(campaign));
         if (active.length === 1) {
           setBillingCampaignId(active[0].id);
         }
@@ -2826,6 +3459,34 @@ export function ServicesPage() {
       case 'PARTS_PERCENT': return `${val}% off parts`;
       case 'FREE_SERVICE': return '100% free labour';
     }
+  }
+
+  function isCampaignCurrentlyApplicable(campaign: ServiceCampaign): boolean {
+    if (campaign.status !== 'ACTIVE') {
+      return false;
+    }
+    const now = dayjs();
+    if (campaign.startsAt && dayjs(campaign.startsAt).isAfter(now)) {
+      return false;
+    }
+    if (campaign.endsAt && dayjs(campaign.endsAt).isBefore(now)) {
+      return false;
+    }
+    return true;
+  }
+
+  function getCampaignTimingState(campaign: ServiceCampaign): 'ACTIVE_NOW' | 'UPCOMING' | 'EXPIRED' | 'INACTIVE' {
+    if (campaign.status !== 'ACTIVE') {
+      return 'INACTIVE';
+    }
+    const now = dayjs();
+    if (campaign.startsAt && dayjs(campaign.startsAt).isAfter(now)) {
+      return 'UPCOMING';
+    }
+    if (campaign.endsAt && dayjs(campaign.endsAt).isBefore(now)) {
+      return 'EXPIRED';
+    }
+    return 'ACTIVE_NOW';
   }
 
   function computeBillingCampaignDiscount(rows: BillingReviewRow[], campaign: ServiceCampaign | null): number {
@@ -2844,6 +3505,20 @@ export function ServicesPage() {
     const cap = campaign.maxCapAmount != null ? Number(campaign.maxCapAmount) : Infinity;
     return Math.min(rawDiscount, cap);
   }
+
+  const billingSelectableCampaigns = useMemo(
+    () => campaigns.filter((campaign) => isCampaignCurrentlyApplicable(campaign)),
+    [campaigns]
+  );
+
+  useEffect(() => {
+    if (!billingCampaignId) {
+      return;
+    }
+    if (!billingSelectableCampaigns.some((campaign) => campaign.id === billingCampaignId)) {
+      setBillingCampaignId(null);
+    }
+  }, [billingCampaignId, billingSelectableCampaigns]);
 
   const openCampaignModal = (campaign?: ServiceCampaign) => {
     setEditingCampaign(campaign ?? null);
@@ -2886,6 +3561,7 @@ export function ServicesPage() {
         description: values.description || undefined,
         discountType: values.discountType,
         discountValue: values.discountValue,
+        maxCapAmount: values.maxCapAmount != null ? values.maxCapAmount : (editingCampaign ? null : undefined),
         serviceTypeId: values.serviceTypeId || undefined,
         startsAt: values.startsAt ? dayjs(values.startsAt as string).toISOString() : undefined,
         endsAt: values.endsAt ? dayjs(values.endsAt as string).toISOString() : undefined
@@ -3061,7 +3737,27 @@ export function ServicesPage() {
       setNillInvoiceReason('');
       setNillInvoiceConfirmed(false);
       await load();
-      await openPrintDocument(`/sales/${saleId}/print`, printWindow);
+      if (response.data?.fbrPosStatus === 'FAILED') {
+        message.warning(
+          response.data?.fbrPosError?.trim()
+            ? `Nill bill saved, but FBR POS sync failed. ${response.data.fbrPosError}`
+            : 'Nill bill saved, but FBR POS sync failed. Retry before using the final FBR bill.'
+        );
+        try {
+          printWindow.close();
+        } catch {
+          // ignore
+        }
+      } else if (response.data?.fbrPosStatus === 'PENDING') {
+        message.warning('Nill bill saved, but FBR POS sync is still pending. Retry before using the final FBR bill.');
+        try {
+          printWindow.close();
+        } catch {
+          // ignore
+        }
+      } else {
+        await openPrintDocument(`/sales/${saleId}/print`, printWindow);
+      }
     } catch (error: unknown) {
       showServicePageError(error, 'Failed to save/print Nill bill');
       try {
@@ -3111,7 +3807,27 @@ export function ServicesPage() {
       }
       showServicePageSuccess('Bill saved successfully');
       await load();
-      await openPrintDocument(`/sales/${saleId}/print`, printWindow);
+      if (response.data?.fbrPosStatus === 'FAILED') {
+        message.warning(
+          response.data?.fbrPosError?.trim()
+            ? `Bill saved, but FBR POS sync failed. ${response.data.fbrPosError}`
+            : 'Bill saved, but FBR POS sync failed. Retry before using the final FBR bill.'
+        );
+        try {
+          printWindow.close();
+        } catch {
+          // ignore
+        }
+      } else if (response.data?.fbrPosStatus === 'PENDING') {
+        message.warning('Bill saved, but FBR POS sync is still pending. Retry before using the final FBR bill.');
+        try {
+          printWindow.close();
+        } catch {
+          // ignore
+        }
+      } else {
+        await openPrintDocument(`/sales/${saleId}/print`, printWindow);
+      }
       return true;
     } catch (error: unknown) {
       const errorMessage = getApiErrorMessage(error, 'Failed to save/print bill');
@@ -3403,6 +4119,106 @@ export function ServicesPage() {
     setQueueJobDetailsOpen(true);
   };
 
+  useEffect(() => {
+    const nextJobId = new URLSearchParams(location.search).get('jobId');
+    setRouteSearchJobId((current) => (current === nextJobId ? current : nextJobId));
+  }, [location.search]);
+
+  useEffect(() => {
+    if (!routeSearchJobId) {
+      return;
+    }
+    if (!jobsById.has(routeSearchJobId)) {
+      return;
+    }
+    if (selectedQueueJobId === routeSearchJobId && queueJobDetailsOpen) {
+      return;
+    }
+    openQueueJobDetails(routeSearchJobId);
+  }, [jobsById, queueJobDetailsOpen, routeSearchJobId, selectedQueueJobId]);
+
+  // ── Parts Desk Quick Sale ────────────────────────────────────────────────
+  const pdAddPart = () => {
+    pdQuickSalePartForm.validateFields().then((vals) => {
+      const part = parts.find((p) => p.id === vals.partId);
+      setPdQuickSaleItems((prev) => [
+        ...prev,
+        {
+          itemType: 'PART' as const,
+          partId: vals.partId,
+          description: part?.name ?? vals.partId,
+          quantity: Number(vals.quantity ?? 1),
+          unitPrice: Number(vals.unitPrice ?? part?.salePrice ?? 0),
+          discount: Number(vals.discount ?? 0)
+        }
+      ]);
+      pdQuickSalePartForm.resetFields();
+      setPdQuickSelectedPartId(null);
+    }).catch(() => {/* validation error */});
+  };
+
+  const pdAddLabour = () => {
+    pdQuickSaleLabourForm.validateFields().then((vals) => {
+      setPdQuickSaleItems((prev) => [
+        ...prev,
+        {
+          itemType: 'LABOUR' as const,
+          description: String(vals.labourDescription ?? ''),
+          quantity: Number(vals.labourQty ?? 1),
+          unitPrice: Number(vals.labourUnitPrice ?? 0),
+          discount: Number(vals.labourDiscount ?? 0)
+        }
+      ]);
+      pdQuickSaleLabourForm.resetFields();
+    }).catch(() => {/* validation error */});
+  };
+
+  const pdSubmitQuickSale = async (values: { customerId?: string; paidTotal?: number; discountTotal?: number; taxTotal?: number }) => {
+    if (!selectedShopId || pdQuickSaleItems.length === 0) {
+      message.error('Add at least one item');
+      return;
+    }
+    setPdQuickSaleSubmitting(true);
+    try {
+      const res = await api.post<{
+        id: string;
+        invoiceNo: string;
+        fbrPosStatus?: 'NOT_CONFIGURED' | 'NOT_REQUIRED' | 'PENDING' | 'SYNCED' | 'FAILED';
+        fbrPosError?: string | null;
+      }>('/sales', {
+        shopId: selectedShopId,
+        customerId: values.customerId,
+        invoiceType: 'QUICK',
+        pricingMode: 'RETAIL',
+        discountTotal: values.discountTotal || 0,
+        taxTotal: values.taxTotal || 0,
+        paidTotal: values.paidTotal,
+        items: pdQuickSaleItems.map(({ itemType: _t, ...rest }) => rest)
+      });
+      message.success(`Invoice ${res.data.invoiceNo} created`);
+      setPdQuickSaleItems([]);
+      pdQuickSaleForm.resetFields();
+      pdQuickSalePartForm.resetFields();
+      pdQuickSaleLabourForm.resetFields();
+      setPdQuickSaleOpen(false);
+      if (res.data?.fbrPosStatus === 'FAILED') {
+        message.warning(
+          res.data?.fbrPosError?.trim()
+            ? `Invoice ${res.data.invoiceNo} saved, but FBR POS sync failed. ${res.data.fbrPosError}`
+            : `Invoice ${res.data.invoiceNo} saved, but FBR POS sync failed. Retry before using the final FBR bill.`
+        );
+      } else if (res.data?.fbrPosStatus === 'PENDING') {
+        message.warning(`Invoice ${res.data.invoiceNo} saved, but FBR POS sync is still pending.`);
+      } else {
+        void openPrintDocument(`/sales/${res.data.id}/print`);
+      }
+    } catch (error) {
+      message.error(getApiErrorMessage(error, 'Failed to create sale'));
+    } finally {
+      setPdQuickSaleSubmitting(false);
+    }
+  };
+
   const openPartsDeskBillingQueue = useCallback(
     (options?: { closeQueueDetails?: boolean; closePlatformDetails?: boolean }) => {
       if (options?.closeQueueDetails) {
@@ -3412,7 +4228,6 @@ export function ServicesPage() {
       if (options?.closePlatformDetails) {
         setPlatformDetailsOpen(false);
         setSelectedPlatformForDetails(null);
-        setShowPlatformExtendedDetails(false);
       }
       setActiveServiceTab('parts-desk');
     },
@@ -3514,7 +4329,7 @@ export function ServicesPage() {
     dragPayload?.kind === 'UNASSIGNED_JOB' &&
     platform.status === 'AVAILABLE' &&
     platform.isFree &&
-    Boolean(platform.assignedMechanicId);
+    Boolean(platform.assignedEmployeeId);
 
   const onPlatformDragOver = (event: DragEvent, platform: Platform) => {
     if (!canDropOnPlatform(platform)) {
@@ -3582,311 +4397,216 @@ export function ServicesPage() {
   };
 
   const partsDeskTabContent = canManagePartsDesk ? (
+    <Suspense
+      fallback={
+        <Card title="Parts Desk">
+          <Typography.Text type="secondary">Loading parts desk workspace...</Typography.Text>
+        </Card>
+      }
+    >
+      <LazyServicePartsDeskTab
+        attendanceGateBlocksOperations={attendanceGateBlocksOperations}
+        attendanceGate={attendanceGate}
+        attendanceGateMessage={attendanceGateMessage}
+        servicePlatformManagedByParts={servicePlatformManagedByParts}
+        partsDeskRequestedRows={partsDeskRequestedRows}
+        partsDeskReturnRows={partsDeskReturnRows}
+        partsDeskGivenRows={partsDeskGivenRows}
+        partsDeskGivenSummaryRows={partsDeskGivenSummaryRows}
+        partsDeskBillingJobs={partsDeskBillingJobs}
+        partsDeskBillingOverdueCount={partsDeskBillingOverdueCount}
+        setPdQuickSaleItems={setPdQuickSaleItems}
+        pdQuickSaleForm={pdQuickSaleForm}
+        pdQuickSalePartForm={pdQuickSalePartForm}
+        pdQuickSaleLabourForm={pdQuickSaleLabourForm}
+        setPdQuickSelectedPartId={setPdQuickSelectedPartId}
+        setPdQuickSaleOpen={setPdQuickSaleOpen}
+        openQueueJobDetails={openQueueJobDetails}
+        partsDeskActionItemId={partsDeskActionItemId}
+        giveRequestedPartFromDesk={giveRequestedPartFromDesk}
+        confirmReturnedPartFromDesk={confirmReturnedPartFromDesk}
+        partsDeskGivenSearch={partsDeskGivenSearch}
+        setPartsDeskGivenSearch={setPartsDeskGivenSearch}
+        setPartsDeskGivenSummaryTarget={setPartsDeskGivenSummaryTarget}
+        getServiceVehiclePrimaryIdentity={getServiceVehiclePrimaryIdentity}
+        getServiceVehicleSecondaryIdentity={getServiceVehicleSecondaryIdentity}
+        formatElapsedFrom={formatElapsedFrom}
+        overtimeLimitMinutes={overtimeLimitMinutes}
+        hasOutstandingPartsDeskLines={hasOutstandingPartsDeskLines}
+        billingJobId={billingJobId}
+        saveAndPrintBillForJob={saveAndPrintBillForJob}
+        canGenerateNillBill={canGenerateNillBill}
+        openNillInvoiceModal={openNillInvoiceModal}
+        showServicePageError={showServicePageError}
+      />
+    </Suspense>
+  ) : null;
+
+  const croDeskContent = isCroDeskOnly ? (
     <Row gutter={16}>
-      <Col span={7}>
-        <Card title="Parts Desk Summary" style={{ marginBottom: 16 }}>
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
-            <Descriptions bordered size="small" column={1}>
-              <Descriptions.Item label="Pending Give Lines">{partsDeskRequestedRows.length}</Descriptions.Item>
-              <Descriptions.Item label="Pending Return Lines">{partsDeskReturnRows.length}</Descriptions.Item>
-              <Descriptions.Item label="Ready for Billing">{partsDeskBillingJobs.length}</Descriptions.Item>
-              <Descriptions.Item label="Billing Overdue">{partsDeskBillingOverdueCount}</Descriptions.Item>
-              <Descriptions.Item label="Requested Qty">
-                {partsDeskRequestedRows.reduce((sum, row) => sum + row.quantity, 0)}
-              </Descriptions.Item>
-              <Descriptions.Item label="Return Qty">
-                {partsDeskReturnRows.reduce((sum, row) => sum + row.quantity, 0)}
-              </Descriptions.Item>
-            </Descriptions>
+      <Col xs={24} lg={10}>
+        <Card title="CRO Job Card Desk">
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
             <Alert
               type="info"
               showIcon
-              message="Parts Desk control"
-              description="Service staff request parts here. Parts Desk gives the item, verifies returned items, and controls final billing/collection."
+              message="CRO access"
+              description="CRO only creates job cards here. Platform movement, inspection, parts issue, and billing stay with the operating desk."
             />
+            <Descriptions bordered size="small" column={1}>
+              <Descriptions.Item label="Open Job Cards">{jobs.length}</Descriptions.Item>
+              <Descriptions.Item label="Inspection Queue">{inspectionJobs.length}</Descriptions.Item>
+              <Descriptions.Item label="Waiting Bill">{partsDeskBillingJobs.length}</Descriptions.Item>
+            </Descriptions>
+            <Button type="primary" size="large" block onClick={openQuickJobCardDesk}>
+              + New Job Card
+            </Button>
           </Space>
         </Card>
       </Col>
-      <Col span={17}>
-        <Card
-          title="Pending Give Requests"
-          extra={<Tag color={partsDeskRequestedRows.length > 0 ? 'gold' : 'green'}>{partsDeskRequestedRows.length} waiting</Tag>}
-          style={{ marginBottom: 16 }}
-        >
-          <Table<PartsDeskQueueRow>
-            rowKey="itemId"
-            size="small"
-            virtual
-            scroll={{ x: 'max-content', y: 320 }}
-            pagination={{ pageSize: 6 }}
-            locale={{ emptyText: 'No part requests are waiting right now.' }}
-            dataSource={partsDeskRequestedRows}
-            columns={[
-              {
-                title: 'Job',
-                width: 140,
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.jobNo}</Typography.Text>
-                    <Typography.Text type="secondary">{row.platformLabel}</Typography.Text>
-                  </Space>
-                )
-              },
-              {
-                title: 'Reg / Vehicle',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.vehicleLabel}</Typography.Text>
-                    {row.customerNotes ? <Typography.Text type="secondary">Notes: {row.customerNotes}</Typography.Text> : null}
-                  </Space>
-                )
-              },
-              {
-                title: 'Part',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.partCode}</Typography.Text>
-                    <Typography.Text type="secondary">{row.partName}</Typography.Text>
-                  </Space>
-                )
-              },
-              { title: 'Qty', dataIndex: 'quantity', width: 90, align: 'right' },
-              {
-                title: 'Requested',
-                width: 140,
-                render: (_, row) => (row.requestedAt ? `${formatElapsedFrom(row.requestedAt)} ago` : 'Just now')
-              },
-              {
-                title: 'Actions',
-                width: 170,
-                render: (_, row) => (
-                  <Space>
-                    <Button size="small" onClick={() => openQueueJobDetails(row.jobId)}>
-                      Details
-                    </Button>
-                    <Button
-                      type="primary"
-                      size="small"
-                      loading={partsDeskActionItemId === row.itemId}
-                      onClick={() => void giveRequestedPartFromDesk(row)}
-                    >
-                      GIVE
-                    </Button>
-                  </Space>
-                )
-              }
-            ]}
-          />
-        </Card>
-
-        <Card
-          title="Return Verification Queue"
-          extra={<Tag color={partsDeskReturnRows.length > 0 ? 'volcano' : 'green'}>{partsDeskReturnRows.length} waiting</Tag>}
-        >
-          <Table<PartsDeskQueueRow>
-            rowKey="itemId"
-            size="small"
-            virtual
-            scroll={{ x: 'max-content', y: 320 }}
-            pagination={{ pageSize: 6 }}
-            locale={{ emptyText: 'No part returns need verification right now.' }}
-            dataSource={partsDeskReturnRows}
-            columns={[
-              {
-                title: 'Job',
-                width: 140,
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.jobNo}</Typography.Text>
-                    <Typography.Text type="secondary">{row.platformLabel}</Typography.Text>
-                  </Space>
-                )
-              },
-              {
-                title: 'Reg / Vehicle',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.vehicleLabel}</Typography.Text>
-                    {row.customerNotes ? <Typography.Text type="secondary">Notes: {row.customerNotes}</Typography.Text> : null}
-                  </Space>
-                )
-              },
-              {
-                title: 'Part',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.partCode}</Typography.Text>
-                    <Typography.Text type="secondary">{row.partName}</Typography.Text>
-                    {row.partsDeskNotes ? <Typography.Text type="secondary">Return note: {row.partsDeskNotes}</Typography.Text> : null}
-                  </Space>
-                )
-              },
-              { title: 'Qty', dataIndex: 'quantity', width: 90, align: 'right' },
-              {
-                title: 'Waiting',
-                width: 140,
-                render: (_, row) => (row.returnPendingAt ? `${formatElapsedFrom(row.returnPendingAt)} ago` : 'Waiting')
-              },
-              {
-                title: 'Actions',
-                width: 190,
-                render: (_, row) => (
-                  <Space>
-                    <Button size="small" onClick={() => openQueueJobDetails(row.jobId)}>
-                      Details
-                    </Button>
-                    <Button
-                      type="primary"
-                      size="small"
-                      danger
-                      loading={partsDeskActionItemId === row.itemId}
-                      onClick={() => void confirmReturnedPartFromDesk(row)}
-                    >
-                      Confirm Return
-                    </Button>
-                  </Space>
-                )
-              }
-            ]}
-          />
-        </Card>
-
-        <Card
-          title="Ready for Billing"
-          extra={
-            <Space size={8}>
-              {partsDeskBillingOverdueCount > 0 ? <Tag color="red">{partsDeskBillingOverdueCount} overdue</Tag> : null}
-              <Tag color={partsDeskBillingJobs.length > 0 ? 'blue' : 'green'}>{partsDeskBillingJobs.length} waiting</Tag>
-            </Space>
-          }
-          style={{ marginTop: 16 }}
-        >
-          <Table<Job>
-            rowKey="id"
-            size="small"
-            virtual
-            scroll={{ x: 'max-content', y: 320 }}
-            pagination={{ pageSize: 6 }}
-            locale={{ emptyText: 'No bikes are waiting for Parts Desk billing right now.' }}
-            dataSource={partsDeskBillingJobs}
-            columns={[
-              {
-                title: 'Job',
-                width: 140,
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.jobNo}</Typography.Text>
-                    <Typography.Text type="secondary">{row.platform ? `${row.platform.platformNo} - ${row.platform.name}` : 'No platform'}</Typography.Text>
-                  </Space>
-                )
-              },
-              {
-                title: 'Reg / Vehicle',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{getServiceVehiclePrimaryIdentity(row)}</Typography.Text>
-                    {getServiceVehicleSecondaryIdentity(row) ? (
-                      <Typography.Text type="secondary">{getServiceVehicleSecondaryIdentity(row)}</Typography.Text>
-                    ) : null}
-                    {row.customerNotes ? <Typography.Text type="secondary">Notes: {row.customerNotes}</Typography.Text> : null}
-                  </Space>
-                )
-              },
-              {
-                title: 'Vehicle',
-                render: (_, row) => (
-                  <Space direction="vertical" size={0}>
-                    <Typography.Text strong>{row.vehicleRegistrationNo || 'No reg no'}</Typography.Text>
-                    <Typography.Text type="secondary">{row.vehicleChassisNo || 'No chassis no'}</Typography.Text>
-                  </Space>
-                )
-              },
-              {
-                title: 'Waiting',
-                width: 150,
-                render: (_, row) => {
-                  const overdue =
-                    dayjs().diff(dayjs(row.inspectionDoneAt ?? row.inspectionAt ?? row.openedAt), 'minute') >
-                    overtimeLimitMinutes;
-                  return (
-                    <Space direction="vertical" size={0}>
-                      <Typography.Text type={overdue ? 'danger' : undefined}>
-                        {formatElapsedFrom(row.inspectionDoneAt ?? row.inspectionAt ?? row.openedAt)}
-                      </Typography.Text>
-                      {overdue ? <Tag color="red">Billing Overdue</Tag> : null}
-                    </Space>
-                  );
-                }
-              },
-              {
-                title: 'Desk Status',
-                width: 170,
-                render: (_, row) =>
-                  hasOutstandingPartsDeskLines(row) ? (
-                    <Tag color="gold">Parts Desk Pending</Tag>
-                  ) : (
-                    <Tag color="green">Ready to Bill</Tag>
-                  )
-              },
-              {
-                title: 'Actions',
-                width: 310,
-                render: (_, row) => (
-                  <Space wrap>
-                    <Button size="small" onClick={() => openQueueJobDetails(row.id)}>
-                      Details
-                    </Button>
-                    <Button
-                      type="primary"
-                      size="small"
-                      onClick={async () => {
-                        try {
-                          await saveAndPrintBillForJob(row);
-                        } catch (error: unknown) {
-                          showServicePageError(error, 'Failed to save/print bill');
-                        }
-                      }}
-                      disabled={hasOutstandingPartsDeskLines(row)}
-                      loading={billingJobId === row.id}
-                    >
-                      Save Bill & Print
-                    </Button>
-                    {canGenerateNillBill(row) ? (
-                      <Button size="small" onClick={() => openNillInvoiceModal(row)}>
-                        Nill Bill
-                      </Button>
-                    ) : null}
-                  </Space>
-                )
-              }
-            ]}
-          />
+      <Col xs={24} lg={14}>
+        <Card title="Current Service Desk Status">
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+              Create the job card here, then let the service operating desk take over platform assignment and the rest of the workflow.
+            </Typography.Paragraph>
+            <Descriptions bordered size="small" column={1}>
+              <Descriptions.Item label="Shop">{selectedShop?.name ?? 'N/A'}</Descriptions.Item>
+              <Descriptions.Item label="Available Platforms">{availablePlatforms.length}</Descriptions.Item>
+              <Descriptions.Item label="In Use Platforms">{inUsePlatforms.length}</Descriptions.Item>
+            </Descriptions>
+          </Space>
         </Card>
       </Col>
     </Row>
   ) : null;
 
+  // These booking/job-operation helpers remain dormant while the main floor uses
+  // the recovered Platform Screens workspace instead of the older tab lanes.
+  void bookingCreateError;
+  void jobIssueSubmitting;
+  void isServiceStaffOnly;
+  void filteredBookings;
+  void filteredJobs;
+  void needsPartFormWarrantyVerificationInputs;
+  void partFormWarrantyUnsupported;
+  void selectedJobIssuePart;
+  void selectedJobIssueSupportsWarranty;
+  void needsJobIssueWarrantyVerificationInputs;
+  void customerOptions;
+  void bookingWithoutJobOptions;
+  void startServiceJobOptions;
+  void platformOptions;
+  void mechanicOptions;
+  void editableJobOptions;
+  void availablePlatformOptions;
+  void partFormPartOptions;
+  void createJobCard;
+  void submitBooking;
+  void handleJobCardValuesChange;
+  void generateJobCardFromBooking;
+  void startService;
+  void submitCombinedJobIssue;
+
   return (
     <>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+      {activeServiceTab !== 'bookings' ? (
+        <>
+          <Form form={bookingForm} layout="vertical" />
+          <Form form={jobCardForm} layout="vertical" />
+        </>
+      ) : null}
+
+      {activeServiceTab !== 'platforms' ? (
+        <>
+          <Form form={startForm} layout="vertical" />
+          <Form form={jobIssueForm} layout="vertical">
+            <Form.Item name="jobId" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name="itemKey" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name="warrantySelected" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
+          </Form>
+          <Form form={partForm} layout="vertical">
+            <Form.Item name="jobId" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name="partId" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name="warrantySelected" hidden valuePropName="checked">
+              <Checkbox />
+            </Form.Item>
+          </Form>
+          <Form form={laborForm} layout="vertical" />
+          <Form form={statusForm} layout="inline" />
+        </>
+      ) : null}
+
+      {!platformDetailsOpen ? (
+        <Form form={platformIssueForm} layout="vertical">
+          <Form.Item name="itemKey" hidden>
+            <Input />
+          </Form.Item>
+          <Form.Item name="warrantySelected" hidden valuePropName="checked">
+            <Checkbox />
+          </Form.Item>
+        </Form>
+      ) : null}
+
+      {!platformJobModalOpen ? <Form form={platformJobForm} layout="vertical" /> : null}
+      {!quickJobModalOpen ? <Form form={quickJobCardForm} layout="vertical" /> : null}
+      {!itemEditModalOpen ? <Form form={itemEditForm} layout="vertical" preserve={false} /> : null}
+      {!campaignModalOpen ? <Form form={campaignForm} layout="vertical" preserve={false} /> : null}
+      {!pdQuickSaleOpen ? (
+        <>
+          <Form form={pdQuickSaleForm} layout="vertical" />
+          <Form form={pdQuickSalePartForm} layout="vertical" />
+          <Form form={pdQuickSaleLabourForm} layout="vertical" />
+        </>
+      ) : null}
+
+      <div
+        className="services-page-workbench-header"
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}
+      >
         <div>
           <Typography.Title level={3}>
-            {isPartsDeskOnly ? 'Service Parts Desk' : 'Service, Job Cards & Platform Management'}
+            {isPartsDeskOnly
+              ? 'Service Parts Desk'
+              : isCroDeskOnly
+                ? 'Service CRO Desk'
+                : servicePlatformManagedByParts
+                  ? 'Service Platform & Parts Control'
+                : 'Service, Job Cards & Platform Management'}
           </Typography.Title>
           <Typography.Paragraph type="secondary" style={{ marginTop: -8 }}>
             {isPartsDeskOnly
               ? 'Parts Desk receives part requests from platforms, gives stock, verifies returns, and controls final billing.'
-              : 'Workflow: create job card, assign platform, move to inspection, mark inspection done/waiting bill, then hand off to Parts Desk for billing and collection.'}
+              : isCroDeskOnly
+                ? 'CRO is limited to creating job cards. Platform movement, parts issue, and billing stay with the operating desk.'
+                : servicePlatformManagedByParts
+                  ? 'This shop runs in Parts-managed platform mode. Parts staff can issue parts directly on the platform screen, bill there, and skip separate give/return verification.'
+                : 'Workflow: create job card, assign platform, move to inspection, mark inspection done/waiting bill, then hand off to Parts Desk for billing and collection.'}
           </Typography.Paragraph>
         </div>
         <Space wrap>
+          {serviceEnabledForShop && canCreateServiceJobCard ? (
+            <Button type="primary" onClick={openQuickJobCardDesk}>
+              New Job Card
+            </Button>
+          ) : null}
           {serviceEnabledForShop && canManageDailyServiceSheet ? (
             <Button onClick={() => setDailySheetOpen(true)}>Daily Service Sheet</Button>
           ) : null}
           {serviceEnabledForShop && canManageServiceWorkflow ? (
             <Button onClick={() => setServiceTypeSetupOpen(true)}>Open Service Type Setup</Button>
           ) : null}
-          <Button onClick={() => openInvoiceFinder()}>Search & Print Old Invoices</Button>
+          {!isCroDeskOnly ? <Button onClick={() => openInvoiceFinder()}>Search & Print Old Invoices</Button> : null}
         </Space>
       </div>
 
@@ -3896,6 +4616,16 @@ export function ServicesPage() {
           showIcon
           message="Services are disabled for this selected shop"
           description="Switch to a service-enabled shop (GHS or GHC) from the top selector to manage job cards and platforms."
+          style={{ marginBottom: 16 }}
+        />
+      ) : null}
+
+      {attendanceGateBlocksOperations ? (
+        <Alert
+          type="warning"
+          showIcon
+          message={attendanceGate?.blockingTitle || 'Service Platform and Parts Desk are locked'}
+          description={`${attendanceGateMessage} ${attendanceGate?.openedByName ? `Attendance owner: ${attendanceGate.openedByName}. ` : ''}${attendanceGate?.openedAfterCutoff ? `Late attendance window closes at ${attendanceGate.submissionDeadlineLabel ?? attendanceGate.cutoffLabel}. ` : ''}${attendanceGate?.openingTimeLabel && attendanceGate?.closingTimeLabel ? `${attendanceGate.shopCode} working hours are ${attendanceGate.openingTimeLabel} to ${attendanceGate.closingTimeLabel}.` : ''}`}
           style={{ marginBottom: 16 }}
         />
       ) : null}
@@ -3911,1609 +4641,391 @@ export function ServicesPage() {
         />
       ) : null}
 
-      <Modal open={serviceTypeSetupOpen} title="Service Type Setup" footer={null} onCancel={() => setServiceTypeSetupOpen(false)}>
-        <Form
-          form={typeForm}
-          layout="vertical"
-          onFinish={async (values) => {
-            try {
-              await api.post('/services/types', { ...values, shopId: selectedShopId });
-              showServicePageSuccess('Service type created');
-              typeForm.resetFields();
-              setServiceTypeSetupOpen(false);
-              await load();
-            } catch (error: unknown) {
-              showServicePageError(error, 'Failed to create service type');
-            }
-          }}
+      {serviceTypeSetupOpen ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title="Service Type Setup"
+              footer={null}
+              onCancel={() => setServiceTypeSetupOpen(false)}
+              width={920}
+              className="services-type-modal"
+            >
+              <Typography.Text type="secondary">Loading service type setup...</Typography.Text>
+            </Modal>
+          }
         >
-          <Form.Item name="name" label="Type Name" rules={[{ required: true }]}>
-            <Input />
-          </Form.Item>
-          <Form.Item name="basePrice" label="Base Price" rules={[{ required: true }]}>
-            <InputNumber min={0} style={{ width: '100%' }} />
-          </Form.Item>
-          <Form.Item name="description" label="Description">
-            <Input />
-          </Form.Item>
-          <Button htmlType="submit" type="primary" block>
-            Save Type
-          </Button>
-        </Form>
-      </Modal>
+          <LazyServiceTypeSetupModal
+            open={serviceTypeSetupOpen}
+            form={typeForm}
+            onCancel={() => setServiceTypeSetupOpen(false)}
+            onSubmit={async (values) => {
+              try {
+                await api.post('/services/types', { ...values, shopId: selectedShopId });
+                showServicePageSuccess('Service type created');
+                typeForm.resetFields();
+                setServiceTypeSetupOpen(false);
+                await load();
+              } catch (error: unknown) {
+                showServicePageError(error, 'Failed to create service type');
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-      {serviceEnabledForShop && selectedShop ? (
-        <ServiceDailySheetDrawer
-          open={dailySheetOpen}
-          onClose={() => setDailySheetOpen(false)}
-          shopId={selectedShopId}
-          shopName={selectedShop.name}
-        />
+      {!serviceTypeSetupOpen ? <Form form={typeForm} layout="vertical" preserve={false} /> : null}
+
+      {serviceEnabledForShop && selectedShop && dailySheetOpen ? (
+        <Suspense fallback={null}>
+          <LazyServiceDailySheetDrawer
+            open={dailySheetOpen}
+            onClose={() => setDailySheetOpen(false)}
+            shopId={selectedShopId}
+            shopName={selectedShop.name}
+          />
+        </Suspense>
+      ) : null}
+
+      {invoiceFinderOpen || invoiceReturnTarget ? (
+        <Suspense
+          fallback={
+            <Modal open title="Invoice Finder (Old Bills)" footer={null} onCancel={closeInvoiceFinder} destroyOnHidden>
+              <Typography.Text type="secondary">Loading invoice tools...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceInvoiceFinderModal
+            open={invoiceFinderOpen}
+            rows={invoiceFinderRows}
+            loading={invoiceFinderLoading}
+            query={invoiceFinderQuery}
+            invoiceNo={invoiceFinderInvoiceNo}
+            status={invoiceFinderStatus}
+            feedback={invoiceFinderFeedback}
+            canRequestInvoiceReturn={canRequestInvoiceReturn}
+            returnTarget={invoiceReturnTarget}
+            returnReason={invoiceReturnReason}
+            returnQtyByItemId={invoiceReturnQtyByItemId}
+            returnSubmitting={invoiceReturnSubmitting}
+            returnFeedback={invoiceReturnFeedback}
+            onClose={closeInvoiceFinder}
+            onQueryChange={setInvoiceFinderQuery}
+            onInvoiceNoChange={setInvoiceFinderInvoiceNo}
+            onStatusChange={setInvoiceFinderStatus}
+            onSearch={() => {
+              void searchInvoices();
+            }}
+            onClear={() => {
+              setInvoiceFinderQuery('');
+              setInvoiceFinderInvoiceNo('');
+              setInvoiceFinderStatus('ALL');
+              void searchInvoices({
+                q: '',
+                invoiceNo: '',
+                status: 'ALL'
+              });
+            }}
+            onOpenInvoiceView={(saleId) => {
+              void openInvoiceView(saleId);
+            }}
+            onPrintInvoice={(saleId) => {
+              void openPrintDocument(`/sales/${saleId}/print`);
+            }}
+            onOpenReturnRequest={(row) => {
+              setInvoiceReturnTarget(row);
+              setInvoiceReturnReason('');
+              setInvoiceReturnFeedback(null);
+              setInvoiceReturnQtyByItemId(
+                Object.fromEntries((row.items ?? []).map((item) => [item.id, 0]))
+              );
+            }}
+            onCancelReturnRequest={() => {
+              if (invoiceReturnSubmitting) {
+                return;
+              }
+              setInvoiceReturnTarget(null);
+              setInvoiceReturnReason('');
+              setInvoiceReturnFeedback(null);
+              setInvoiceReturnQtyByItemId({});
+            }}
+            onReturnReasonChange={setInvoiceReturnReason}
+            onReturnQtyChange={(itemId, quantity) => {
+              setInvoiceReturnQtyByItemId((current) => ({
+                ...current,
+                [itemId]: quantity
+              }));
+            }}
+            onSubmitReturn={() => {
+              void submitInvoiceReturn();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {invoiceViewOpen || invoiceViewLoading || invoiceViewTarget ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={invoiceViewTarget ? `Invoice View - ${invoiceViewTarget.invoiceNo}` : 'Invoice View'}
+              footer={null}
+              onCancel={() => {
+                setInvoiceViewOpen(false);
+                setInvoiceViewTarget(null);
+                setInvoiceViewFeedback(null);
+              }}
+              destroyOnHidden
+            >
+              <Typography.Text type="secondary">Loading invoice details...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceInvoiceViewModal
+            open={invoiceViewOpen}
+            loading={invoiceViewLoading}
+            feedback={invoiceViewFeedback}
+            invoice={invoiceViewTarget}
+            onClose={() => {
+              setInvoiceViewOpen(false);
+              setInvoiceViewTarget(null);
+              setInvoiceViewFeedback(null);
+            }}
+            onPrint={(invoiceId) => {
+              void openPrintDocument(`/sales/${invoiceId}/print`);
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {queueJobDetailsOpen && detailedQueueJob ? (
+        <Suspense
+          fallback={
+            <Modal open title={`Job Card ${detailedQueueJob.jobNo}`} footer={null} onCancel={() => {
+              setQueueJobDetailsOpen(false);
+              setSelectedQueueJobId(null);
+            }} destroyOnHidden>
+              <Typography.Text type="secondary">Loading job details...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceQueueJobDetailsModal
+            open={queueJobDetailsOpen}
+            job={detailedQueueJob}
+            issuedItems={queueJobIssuedItems}
+            inShopDuration={formatElapsedFrom(detailedQueueJob.openedAt)}
+            previousPlatformLabel={
+              detailedQueueJob.previousPlatform
+                ? `P-${String(detailedQueueJob.previousPlatform.platformNo).padStart(2, '0')} ${detailedQueueJob.previousPlatform.name}`
+                : 'Not Recorded'
+            }
+            waitingBillDuration={
+              detailedQueueJob.inspectionDoneAt
+                ? formatElapsedFrom(detailedQueueJob.inspectionDoneAt)
+                : detailedQueueJob.status === 'WAITING_BILL'
+                  ? formatElapsedFrom(detailedQueueJob.inspectionAt)
+                  : 'Not Waiting'
+            }
+            timeBreakdown={getJobTimeBreakdown(detailedQueueJob)}
+            laborTotal={queueJobLaborTotal}
+            partsTotal={queueJobPartsTotal}
+            grandTotal={queueJobGrandTotal}
+            partsIssuedQty={queueJobPartsIssuedQty}
+            partsRequestedQty={queueJobPartsRequestedQty}
+            partsReturnPendingQty={queueJobPartsReturnPendingQty}
+            laborQty={queueJobLaborQty}
+            canManagePartsDesk={canManagePartsDesk}
+            canEditItems={canEditDetailedQueueItems}
+            servicePlatformManagedByParts={servicePlatformManagedByParts}
+            isSystemAdmin={isSystemAdmin}
+            hasOutstandingPartsDeskLines={hasOutstandingPartsDeskLines(detailedQueueJob)}
+            canGenerateNillBill={canGenerateNillBill(detailedQueueJob)}
+            moveToInspectionLoading={inspectionTransferJobId === detailedQueueJob.id}
+            inspectionDoneLoading={inspectionDoneJobId === detailedQueueJob.id}
+            saveBillLoading={billingJobId === detailedQueueJob.id}
+            printMenuItems={buildServiceJobPrintMenuItems(detailedQueueJob)}
+            onClose={() => {
+              setQueueJobDetailsOpen(false);
+              setSelectedQueueJobId(null);
+            }}
+            onPrintMenuClick={(key) => handleServiceJobPrintMenuClick(detailedQueueJob, key)}
+            onMoveToInspection={() => {
+              void transferJobToInspection(detailedQueueJob);
+            }}
+            onReturnToPreviousPlatform={() => {
+              void returnJobToPreviousPlatform(detailedQueueJob);
+            }}
+            onInspectionDone={() => {
+              void markInspectionDone(detailedQueueJob);
+            }}
+            onSaveBillAndPrint={() => {
+              void saveAndPrintBillForJob(detailedQueueJob);
+            }}
+            onOpenNillBill={() => openNillInvoiceModal(detailedQueueJob)}
+            onOpenPartsDesk={() => openPartsDeskBillingQueue({ closeQueueDetails: true })}
+            renderFulfillmentStatus={(row) =>
+              row.itemType === 'PART' ? getFulfillmentStatusTag(getPartFulfillmentStatus(row)) : <Tag color="blue">READY</Tag>
+            }
+            isReturnPendingPartLine={isReturnPendingPartLine}
+            onEditItem={(row) => openIssuedItemEditor(detailedQueueJob, row)}
+            onDeleteItem={(row) => deleteIssuedItem(detailedQueueJob, row)}
+          />
+        </Suspense>
       ) : null}
 
       {serviceEnabledForShop ? (
         isPartsDeskOnly ? (
           partsDeskTabContent
+        ) : isCroDeskOnly ? (
+          croDeskContent
         ) : (
         <Tabs
+          className="services-platform-tabs"
           activeKey={activeServiceTab}
           onChange={setActiveServiceTab}
+          destroyOnHidden
           items={[
-          {
-            key: 'bookings',
-            label: 'Bookings & Job Cards',
-            children: (
-              <Row gutter={16}>
-                <Col span={8}>
-                  <Card title="Create Service Booking">
-                    {bookingCreateError ? (
-                      <Alert type="error" showIcon message={bookingCreateError} style={{ marginBottom: 12 }} />
-                    ) : null}
-                    <Form
-                      form={bookingForm}
-                      layout="vertical"
-                      initialValues={{
-                        preferredDate: getCurrentDateTimeLocalValue(),
-                        source: 'ONLINE'
-                      }}
-                      onFinish={async (values) => {
-                        setBookingCreateError(null);
-                        bookingForm.setFields([{ name: 'customerId', errors: [] }]);
-
-                        const activeCustomerConflict = getActiveServiceProcessConflictMessage(values.customerId);
-                        if (activeCustomerConflict) {
-                          setBookingCreateError(activeCustomerConflict);
-                          bookingForm.setFields([{ name: 'customerId', errors: [activeCustomerConflict] }]);
-                          message.error(activeCustomerConflict);
-                          return;
-                        }
-
-                        try {
-                          await api.post('/services/bookings', {
-                            ...values,
-                            shopId: selectedShopId,
-                            vehiclePurchaseDate: values.vehiclePurchaseDate
-                              ? dayjs(values.vehiclePurchaseDate).toISOString()
-                              : undefined,
-                            preferredDate: dayjs(values.preferredDate).toISOString()
-                          });
-                          showServicePageSuccess('Booking created');
-                          setBookingCreateError(null);
-                          bookingForm.resetFields();
-                          bookingForm.setFieldsValue({
-                            preferredDate: getCurrentDateTimeLocalValue(),
-                            source: 'ONLINE'
-                          });
-                          await load();
-                        } catch (error: unknown) {
-                          const detail = showServicePageError(error, 'Failed to create booking');
-                          setBookingCreateError(detail);
-                        }
-                      }}
-                    >
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="customerId" label="Customer" rules={[{ required: true }]}>
-                            <Select
-                              showSearch
-                              optionFilterProp="label"
-                              options={customerOptions}
-                            />
-                          </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="serviceTypeId" label="Service Type" rules={[{ required: true }]}>
-                            <Select options={serviceTypeOptions} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="vehicleRegistrationNo" label="Vehicle Reg No">
-                            <Input placeholder="LEA-1234" />
-                          </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="vehicleType" label="Vehicle Type">
-                            <Select
-                              allowClear
-                              options={[
-                                { value: 'Motorcycle', label: 'Motorcycle' },
-                                { value: 'Scooter', label: 'Scooter' },
-                                { value: 'Car', label: 'Car' }
-                              ]}
-                            />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={8}>
-                          <Form.Item name="vehicleMake" label="Make">
-                            <Input placeholder="Honda" />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="vehicleModel" label="Model">
-                            <Select showSearch optionFilterProp="label" options={VEHICLE_MODEL_OPTIONS} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="vehicleYear" label="Year">
-                            <InputNumber min={1900} max={2100} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={6}>
-                          <Form.Item name="vehicleChassisNo" label="Chassis No">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="vehicleEngineNo" label="Engine No">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="odometerKm" label="Odometer Km">
-                            <InputNumber min={0} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="fuelLevel" label="Fuel Level">
-                            <Select
-                              allowClear
-                              options={[
-                                { value: 'Empty', label: 'Empty' },
-                                { value: 'Quarter', label: 'Quarter' },
-                                { value: 'Half', label: 'Half' },
-                                { value: 'Three Quarters', label: 'Three Quarters' },
-                                { value: 'Full', label: 'Full' }
-                              ]}
-                            />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="vehiclePurchaseDate" label="Date of Purchase">
-                            <Input type="date" max={getTodayInputValue()} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Form.Item name="preferredDate" label="Preferred Date" rules={[{ required: true }]}>
-                        <Input type="datetime-local" min={getCurrentDateTimeLocalValue()} />
-                      </Form.Item>
-                      <Form.Item name="source" label="Source">
-                        <Select options={[{ value: 'ONLINE' }, { value: 'MANUAL' }]} />
-                      </Form.Item>
-                      <Button type="primary" htmlType="submit" block>
-                        Create Booking
-                      </Button>
-                    </Form>
-                  </Card>
-                </Col>
-
-                <Col span={16}>
-                  <Card title="Create Job Card (Customer Side)" style={{ marginBottom: 16 }}>
-                    <Form
-                      form={jobCardForm}
-                      layout="vertical"
-                      onFinish={createJobCard}
-                      onValuesChange={(changedValues) => {
-                        if ('vehicleChassisNo' in changedValues || 'vehicleEngineNo' in changedValues) {
-                          jobCardForm.setFields([
-                            { name: 'vehicleChassisNo', errors: [] },
-                            { name: 'vehicleEngineNo', errors: [] }
-                          ]);
-                        }
-                      }}
-                    >
-                      <Row gutter={12}>
-                        <Col span={8}>
-                          <Form.Item name="bookingId" label="Booking (Optional)">
-                            <Select
-                              allowClear
-                              options={bookingWithoutJobOptions}
-                            />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="customerId" label="Customer" rules={[{ required: true }]}>
-                            <Select
-                              showSearch
-                              optionFilterProp="label"
-                              options={customerOptions}
-                            />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="serviceTypeId" label="Service Type">
-                            <Select allowClear options={serviceTypeOptions} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="customerNotes" label="Customer Notes">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="internalNotes" label="Internal Notes">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="vehicleRegistrationNo" label="Vehicle Reg No">
-                            <Input placeholder="LEA-1234" />
-                          </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="vehicleType" label="Vehicle Type">
-                            <Select
-                              allowClear
-                              options={[
-                                { value: 'Motorcycle', label: 'Motorcycle' },
-                                { value: 'Scooter', label: 'Scooter' },
-                                { value: 'Car', label: 'Car' }
-                              ]}
-                            />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={8}>
-                          <Form.Item name="vehicleMake" label="Make">
-                            <Input placeholder="Honda" />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="vehicleModel" label="Model">
-                            <Select showSearch optionFilterProp="label" options={VEHICLE_MODEL_OPTIONS} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={8}>
-                          <Form.Item name="vehicleYear" label="Year">
-                            <InputNumber min={1900} max={2100} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={6}>
-                          <Form.Item name="vehicleChassisNo" label="Chassis No">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="vehicleEngineNo" label="Engine No">
-                            <Input />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="odometerKm" label="Odometer Km">
-                            <InputNumber min={0} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                        <Col span={6}>
-                          <Form.Item name="fuelLevel" label="Fuel Level">
-                            <Select
-                              allowClear
-                              options={[
-                                { value: 'Empty', label: 'Empty' },
-                                { value: 'Quarter', label: 'Quarter' },
-                                { value: 'Half', label: 'Half' },
-                                { value: 'Three Quarters', label: 'Three Quarters' },
-                                { value: 'Full', label: 'Full' }
-                              ]}
-                            />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Row gutter={12}>
-                        <Col span={12}>
-                          <Form.Item name="vehiclePurchaseDate" label="Date of Purchase">
-                            <Input type="date" max={getTodayInputValue()} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Button htmlType="submit" type="primary">
-                        Generate Job Card
-                      </Button>
-                    </Form>
-                  </Card>
-
-                  <Card
-                    title="Service Bookings"
-                    extra={
-                      <Input.Search
-                        allowClear
-                        placeholder="Search booking, reg, chassis, engine..."
-                        value={bookingsSearch}
-                        onChange={(event) => setBookingsSearch(event.target.value)}
-                        style={{ width: 340 }}
-                      />
-                    }
-                  >
-                    <Table
-                      loading={loading}
-                      rowKey="id"
-                      dataSource={filteredBookings}
-                      virtual
-                      scroll={{ x: 'max-content', y: 420 }}
-                      pagination={{ pageSize: 7 }}
-                      columns={[
-                        { title: 'Booking', dataIndex: 'bookingNo' },
-                        {
-                          title: 'Reg Number',
-                          render: (_, row: Booking) => getServiceVehiclePrimaryIdentity(row)
-                        },
-                        { title: 'Service', render: (_, row: Booking) => row.serviceType.name },
-                        {
-                          title: 'Vehicle',
-                          render: (_, row: Booking) =>
-                            row.vehicleRegistrationNo
-                              ? `${row.vehicleRegistrationNo} ${row.vehicleMake ?? ''} ${row.vehicleModel ?? ''}`.trim()
-                              : 'N/A'
-                        },
-                        { title: 'Date', render: (_, row: Booking) => dayjs(row.preferredDate).format('YYYY-MM-DD HH:mm') },
-                        { title: 'Status', dataIndex: 'status' },
-                        {
-                          title: 'Job Card',
-                          render: (_, row: Booking) =>
-                            row.job ? (
-                              <Tag color="green">{row.job.jobNo}</Tag>
-                            ) : (
-                              <Button size="small" onClick={() => generateJobCardFromBooking(row)}>
-                                Generate Job Card
-                              </Button>
-                            )
-                        }
-                      ]}
-                    />
-                  </Card>
-                </Col>
-              </Row>
-            )
-          },
-          {
-            key: 'jobs',
-            label: 'Job Operations',
-            children: (
-              <>
-                <Row gutter={16}>
-                  <Col span={8}>
-                    <Card title="Start Service (Platform = Staff)" style={{ marginBottom: 16 }}>
-                      <Form form={startForm} layout="vertical" onFinish={startService}>
-                        <Form.Item name="jobId" label="Job Card" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={startableJobs.map((job) => ({
-                              value: job.id,
-                              label: `${job.jobNo} - ${getServiceVehiclePrimaryIdentity(job)}`
-                            }))}
-                          />
-                        </Form.Item>
-                        <Form.Item name="platformId" label="Available Platform" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={availablePlatforms.map((platform) => ({
-                              value: platform.id,
-                              label: `${platform.name} (${platform.assignedMechanic?.fullName || 'Unassigned'})`
-                            }))}
-                          />
-                        </Form.Item>
-                        <Button type="primary" htmlType="submit" block>
-                          Start Service
-                        </Button>
-                      </Form>
-                    </Card>
-
-                    <Card title="Add Service / Part Entry" style={{ marginBottom: 16 }}>
-                      <Form form={jobIssueForm} layout="vertical" onFinish={submitCombinedJobIssue}>
-                        <Form.Item name="jobId" label="Job" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={editableJobs.map((job) => ({
-                              value: job.id,
-                              label: `${job.jobNo} - ${job.customer.fullName}${job.vehicleRegistrationNo ? ` (${job.vehicleRegistrationNo})` : ''}`
-                            }))}
-                          />
-                        </Form.Item>
-                        <Form.Item name="itemKey" label="Service or Part (Search)" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={jobIssueCatalogOptions}
-                            onChange={(value) => {
-                              const nextOption = jobIssueCatalogOptions.find((option) => option.value === value);
-                              jobIssueForm.setFieldsValue({
-                                description: nextOption?.kind === 'SERVICE' ? nextOption.name : undefined,
-                                unitPrice: getChargeableIssueUnitPrice(nextOption, false),
-                                quantity: Number(jobIssueForm.getFieldValue('quantity') ?? 1) || 1,
-                                warrantySelected: false,
-                                warrantyProvider: undefined,
-                                warrantyReason: undefined,
-                                vehicleChassisNo: undefined,
-                                vehicleEngineNo: undefined,
-                                vehiclePurchaseDate: undefined
-                              });
-                            }}
-                          />
-                        </Form.Item>
-                        {selectedJobIssuePart ? (
-                          <Space wrap size={8} style={{ marginTop: -4, marginBottom: 12 }}>
-                            <Tag color={getPartAvailableQuantity(selectedJobIssuePart.id) > 0 ? 'green' : 'red'}>
-                              Available {getPartAvailableQuantity(selectedJobIssuePart.id)}
-                            </Tag>
-                            <Tag color="blue">On Hand {Number(selectedJobIssuePart.stockQuantity ?? 0)}</Tag>
-                            <Tag color={Number(selectedJobIssuePart.reservedQuantity ?? 0) > 0 ? 'gold' : 'default'}>
-                              Reserved {Number(selectedJobIssuePart.reservedQuantity ?? 0)}
-                            </Tag>
-                          </Space>
-                        ) : null}
-                        {selectedJobIssueOption?.kind === 'PART' ? (
-                          <Alert
-                            type="info"
-                            showIcon
-                            style={{ marginBottom: 12 }}
-                            message="This part will be requested from Parts Desk"
-                            description="Stock leaves only after Parts Desk clicks GIVE. Billing will include only GIVEN part lines."
-                          />
-                        ) : null}
-
-                        {selectedJobIssueOption?.kind === 'SERVICE' ? (
-                          <Form.Item
-                            name="description"
-                            label="Service Description"
-                            rules={[{ required: true, message: 'Enter service description' }]}
-                          >
-                            <Input />
-                          </Form.Item>
-                        ) : null}
-
-                        {selectedJobIssueOption ? (
-                          <>
-                            <Form.Item
-                              name="warrantySelected"
-                              valuePropName="checked"
-                              tooltip="Tick only when this issued line should carry warranty."
-                            >
-                              <Checkbox disabled={!selectedJobIssueSupportsWarranty}>Warranty for this issued line</Checkbox>
-                            </Form.Item>
-                            {!selectedJobIssueSupportsWarranty && selectedJobIssueOption.kind === 'PART' ? (
-                              <Typography.Text type="secondary">
-                                Warranty is disabled for this part in inventory master. Enable `Warranty Applicable` in Part setup.
-                              </Typography.Text>
-                            ) : null}
-                            {jobIssueWarrantySelected ? (
-                              <Row gutter={8}>
-                                <Col span={10}>
-                                  <Form.Item
-                                    name="warrantyProvider"
-                                    label="Warranty Provider"
-                                    rules={[{ required: true, message: 'Select provider' }]}
-                                  >
-                                    <Select options={warrantyProviderOptions} />
-                                  </Form.Item>
-                                </Col>
-                                <Col span={14}>
-                                  <Form.Item name="warrantyReason" label="Reason">
-                                    <Input placeholder="Optional warranty note..." />
-                                  </Form.Item>
-                                </Col>
-                              </Row>
-                            ) : null}
-                            {needsJobIssueWarrantyVerificationInputs ? (
-                              <Row gutter={8}>
-                                <Col span={8}>
-                                  <Form.Item
-                                    name="vehicleChassisNo"
-                                    label="Chassis No (for warranty)"
-                                    rules={[{ required: true, message: 'Chassis Number is required for warranty' }]}
-                                  >
-                                    <Input placeholder="Required for warranty" />
-                                  </Form.Item>
-                                </Col>
-                                <Col span={8}>
-                                  <Form.Item
-                                    name="vehicleEngineNo"
-                                    label="Engine No (for warranty)"
-                                    rules={[{ required: true, message: 'Engine Number is required for warranty' }]}
-                                  >
-                                    <Input placeholder="Required for warranty" />
-                                  </Form.Item>
-                                </Col>
-                                <Col span={8}>
-                                  <Form.Item
-                                    name="vehiclePurchaseDate"
-                                    label="Purchase Date (for warranty)"
-                                    rules={[{ required: true, message: 'Date of Purchase is required for warranty' }]}
-                                  >
-                                    <Input type="date" max={getTodayInputValue()} />
-                                  </Form.Item>
-                                </Col>
-                              </Row>
-                            ) : null}
-                          </>
-                        ) : null}
-
-                        <Row gutter={8}>
-                          <Col span={12}>
-                            <Form.Item name="unitPrice" label="Unit Price" rules={[{ required: true }]}>
-                            <InputNumber
-                              min={0}
-                              style={{ width: '100%' }}
-                              disabled={Boolean(selectedJobIssueOption && jobIssueWarrantySelected)}
-                            />
-                          </Form.Item>
-                          </Col>
-                          <Col span={12}>
-                            <Form.Item name="quantity" label="Qty" rules={[{ required: true }]} initialValue={1}>
-                              <InputNumber min={1} style={{ width: '100%' }} />
-                            </Form.Item>
-                          </Col>
-                        </Row>
-                        <Button type="primary" htmlType="submit" loading={jobIssueSubmitting} block>
-                          {selectedJobIssueOption?.kind === 'PART' ? 'Request Part from Parts Desk' : 'Add Service Entry'}
-                        </Button>
-                      </Form>
-                    </Card>
-
-                    <Card title="Add Labor Item" style={{ marginBottom: 16, display: 'none' }}>
-                      <Form
-                        form={laborForm}
-                        layout="vertical"
-                        onFinish={async (values) => {
-                          try {
-                            await addLaborToJob({
-                              jobId: values.jobId,
-                              description: values.description,
-                              quantity: values.quantity,
-                              unitPrice: values.unitPrice
-                            });
-                            showServicePageSuccess('Labor item added');
-                            laborForm.resetFields();
-                            await load();
-                          } catch (error: unknown) {
-                            showServicePageError(error, 'Failed to add labor item');
-                          }
-                        }}
-                      >
-                        <Form.Item name="jobId" label="Job" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={editableJobs.map((job) => ({
-                              value: job.id,
-                              label: `${job.jobNo} - ${job.customer.fullName}${job.vehicleRegistrationNo ? ` (${job.vehicleRegistrationNo})` : ''}`
-                            }))}
-                          />
-                        </Form.Item>
-                        <Form.Item name="serviceTypeId" label="Service/Labor Template (Search)">
-                          <Select
-                            showSearch
-                            allowClear
-                            optionFilterProp="label"
-                            options={types.map((type) => ({
-                              value: type.id,
-                              label: `${type.name} (Base ${Number(type.basePrice ?? 0).toFixed(2)})`
-                            }))}
-                            onChange={(serviceTypeId) => {
-                              if (!serviceTypeId) {
-                                return;
-                              }
-                              const type = types.find((item) => item.id === serviceTypeId);
-                              if (type) {
-                                laborForm.setFieldsValue({
-                                  description: type.name,
-                                  unitPrice: Number(type.basePrice ?? 0)
-                                });
-                              }
-                            }}
-                          />
-                        </Form.Item>
-                        <Form.Item name="description" label="Description" rules={[{ required: true }]}>
+            {
+              key: 'platforms',
+              label: 'Platform Screens',
+              children: activeServiceTab === 'platforms' ? (
+                <Suspense
+                  fallback={
+                    <>
+                      <Form form={startForm} layout="vertical" />
+                      <Form form={jobIssueForm} layout="vertical">
+                        <Form.Item name="jobId" hidden>
                           <Input />
                         </Form.Item>
-                        <Space style={{ display: 'flex' }}>
-                          <Form.Item name="quantity" label="Qty" rules={[{ required: true }]}>
-                            <InputNumber min={1} />
-                          </Form.Item>
-                          <Form.Item name="unitPrice" label="Unit Price" rules={[{ required: true }]}>
-                            <InputNumber min={0} />
-                          </Form.Item>
-                        </Space>
-                        <Button htmlType="submit" block>
-                          Add Labor
-                        </Button>
+                        <Form.Item name="itemKey" hidden>
+                          <Input />
+                        </Form.Item>
+                        <Form.Item name="warrantySelected" hidden valuePropName="checked">
+                          <Checkbox />
+                        </Form.Item>
                       </Form>
-                    </Card>
-
-                    <Card title="Issue Part to Job" style={{ display: 'none' }}>
-                      <Form
-                        form={partForm}
-                        layout="vertical"
-                        onFinish={async (values) => {
-                          try {
-                            if (values.warrantySelected && !partSupportsWarranty(values.partId)) {
-                              message.error('Selected part does not support warranty');
-                              return;
-                            }
-                            if (values.warrantySelected && !values.warrantyProvider) {
-                              message.error('Select warranty provider');
-                              return;
-                            }
-
-                            const verificationPayload = buildWarrantyVerificationPayload(selectedJobForPartForm, values);
-                            const submitted = await issuePartWithDuplicatePrompt({
-                              jobId: values.jobId,
-                              partId: values.partId,
-                              quantity: values.quantity,
-                              unitPrice: values.unitPrice,
-                              warrantySelected: values.warrantySelected,
-                              warrantyProvider: values.warrantyProvider,
-                              warrantyReason: values.warrantyReason,
-                              ...verificationPayload
-                            });
-                            if (!submitted) {
-                              return;
-                            }
-                            showServicePageSuccess('Part request sent to Parts Desk');
-                            partForm.resetFields();
-                            partForm.setFieldsValue({
-                              quantity: 1,
-                              warrantySelected: false,
-                              warrantyProvider: undefined,
-                              warrantyReason: undefined
-                            });
-                            await load();
-                          } catch (error: unknown) {
-                            showServicePageError(error, 'Failed to issue part');
-                          }
-                        }}
-                      >
-                        <Form.Item name="jobId" label="Job" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={editableJobs.map((job) => ({
-                              value: job.id,
-                              label: `${job.jobNo} - ${job.customer.fullName}${job.vehicleRegistrationNo ? ` (${job.vehicleRegistrationNo})` : ''}`
-                            }))}
-                          />
+                      <Form form={partForm} layout="vertical">
+                        <Form.Item name="jobId" hidden>
+                          <Input />
                         </Form.Item>
-                        <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
-                          <Select
-                            showSearch
-                            optionFilterProp="label"
-                            options={partFormFilteredParts.map((part) => ({
-                              value: part.id,
-                              label: formatPartSelectLabel(part)
-                            }))}
-                            onChange={(partId) => {
-                              partForm.setFieldsValue({
-                                unitPrice: getPartUnitPrice(partId),
-                                warrantySelected: false,
-                                warrantyProvider: undefined,
-                                warrantyReason: undefined
-                              });
-                            }}
-                          />
+                        <Form.Item name="partId" hidden>
+                          <Input />
                         </Form.Item>
-                        <Form.Item
-                          name="warrantySelected"
-                          valuePropName="checked"
-                          tooltip="Tick only when this issued part should carry warranty."
-                        >
-                          <Checkbox
-                            disabled={!partSupportsWarranty(partFormPartId)}
-                            onChange={(event) => {
-                              if (!event.target.checked) {
-                                return;
-                              }
-                              if (!partSupportsWarranty(partFormPartId)) {
-                                message.info('Selected part has no warranty');
-                                partForm.setFieldsValue({
-                                  warrantySelected: false,
-                                  warrantyProvider: undefined,
-                                  warrantyReason: undefined
-                                });
-                              }
-                            }}
-                          >
-                            Warranty for this issued line
-                          </Checkbox>
+                        <Form.Item name="warrantySelected" hidden valuePropName="checked">
+                          <Checkbox />
                         </Form.Item>
-                        {partFormWarrantyUnsupported ? (
-                          <Typography.Text type="secondary">
-                            Warranty is disabled for this part in inventory master. Enable `Warranty Applicable` in Part setup.
-                          </Typography.Text>
-                        ) : null}
-                        {partFormWarrantySelected ? (
-                          <Row gutter={8}>
-                            <Col span={10}>
-                              <Form.Item
-                                name="warrantyProvider"
-                                label="Warranty Provider"
-                                rules={[{ required: true, message: 'Select provider' }]}
-                              >
-                                <Select options={warrantyProviderOptions} />
-                              </Form.Item>
-                            </Col>
-                            <Col span={14}>
-                              <Form.Item name="warrantyReason" label="Reason">
-                                <Input placeholder="Optional warranty note..." />
-                              </Form.Item>
-                            </Col>
-                          </Row>
-                        ) : null}
-                        {needsPartFormWarrantyVerificationInputs ? (
-                          <Row gutter={8}>
-                            <Col span={8}>
-                              <Form.Item
-                                name="vehicleChassisNo"
-                                label="Chassis No (for warranty)"
-                                rules={[{ required: true, message: 'Chassis Number is required for warranty' }]}
-                              >
-                                <Input placeholder="Required for warranty" />
-                              </Form.Item>
-                            </Col>
-                            <Col span={8}>
-                              <Form.Item
-                                name="vehicleEngineNo"
-                                label="Engine No (for warranty)"
-                                rules={[{ required: true, message: 'Engine Number is required for warranty' }]}
-                              >
-                                <Input placeholder="Required for warranty" />
-                              </Form.Item>
-                            </Col>
-                            <Col span={8}>
-                              <Form.Item
-                                name="vehiclePurchaseDate"
-                                label="Purchase Date (for warranty)"
-                                rules={[{ required: true, message: 'Date of Purchase is required for warranty' }]}
-                              >
-                                <Input type="date" max={getTodayInputValue()} />
-                              </Form.Item>
-                            </Col>
-                          </Row>
-                        ) : null}
-                          <Row gutter={8}>
-                            <Col span={12}>
-                              <Form.Item name="unitPrice" label="Unit Price">
-                                <InputNumber
-                                  min={0}
-                                  style={{ width: '100%' }}
-                                  disabled={partFormWarrantySelected}
-                                />
-                              </Form.Item>
-                            </Col>
-                          <Col span={12}>
-                            <Form.Item name="quantity" label="Qty" rules={[{ required: true }]}>
-                              <InputNumber min={1} style={{ width: '100%' }} />
-                            </Form.Item>
-                          </Col>
-                        </Row>
-                        <Button htmlType="submit" block>
-                          Issue Part
-                        </Button>
                       </Form>
-                    </Card>
-                  </Col>
-
-                  <Col span={16}>
-                    <Card title="Update Job Status" style={{ marginBottom: 16 }}>
-                      <Form
-                        form={statusForm}
-                        layout="inline"
-                        onFinish={async (values) => {
-                          try {
-                            await api.patch(`/services/jobs/${values.jobId}/status`, {
-                              status: values.status
-                            });
-                            showServicePageSuccess('Job status updated');
-                            statusForm.resetFields();
-                            await load();
-                          } catch (error: unknown) {
-                            showServicePageError(error, 'Failed to update status');
-                          }
-                        }}
-                      >
-                        <Form.Item name="jobId" label="Job" rules={[{ required: true }]}>
-                          <Select style={{ width: 220 }} options={jobs.map((job) => ({ value: job.id, label: job.jobNo }))} />
-                        </Form.Item>
-                        <Form.Item name="status" label="Status" rules={[{ required: true }]}>
-                          <Select
-                            style={{ width: 180 }}
-                            options={[
-                              { value: 'OPEN', label: 'OPEN' },
-                              { value: 'IN_PROGRESS', label: 'IN_PROGRESS' },
-                              { value: 'INSPECTION', label: 'INSPECTION' },
-                              { value: 'WAITING_BILL', label: 'WAITING_BILL' },
-                              { value: 'COMPLETED', label: 'COMPLETED' },
-                              { value: 'CLOSED', label: 'CLOSED' }
-                            ]}
-                          />
-                        </Form.Item>
-                        <Button type="primary" htmlType="submit">
-                          Update
-                        </Button>
-                      </Form>
-                    </Card>
-
-                    <Card
-                      title="Service Jobs"
-                      extra={
-                        <Input.Search
-                          allowClear
-                          placeholder="Search job, reg, chassis, engine, mechanic..."
-                          value={jobsSearch}
-                          onChange={(event) => setJobsSearch(event.target.value)}
-                          style={{ width: 340 }}
-                        />
-                      }
-                    >
-                      <Table
-                        loading={loading}
-                        rowKey="id"
-                        dataSource={filteredJobs}
-                        virtual
-                        scroll={{ x: 'max-content', y: 520 }}
-                        pagination={{ pageSize: 8 }}
-                        columns={[
-                          { title: 'Job Card', dataIndex: 'jobNo' },
-                          { title: 'Opened', render: (_, row: Job) => dayjs(row.openedAt).format('YYYY-MM-DD HH:mm') },
-                          {
-                            title: 'Reg Number',
-                            render: (_, row: Job) => getServiceVehiclePrimaryIdentity(row)
-                          },
-                          {
-                            title: 'Vehicle',
-                            render: (_, row: Job) =>
-                              row.vehicleRegistrationNo
-                                ? `${row.vehicleRegistrationNo} ${row.vehicleMake ?? ''} ${row.vehicleModel ?? ''}`.trim()
-                                : 'N/A'
-                          },
-                          { title: 'Status', render: (_, row: Job) => <Tag>{row.status}</Tag> },
-                          {
-                            title: 'Time',
-                            render: (_, row: Job) => {
-                              if (row.status === 'WAITING_BILL') {
-                                return `Bill Wait: ${formatElapsedFrom(row.inspectionDoneAt ?? row.inspectionAt)}`;
-                              }
-                              if (row.status === 'INSPECTION') {
-                                return `Inspection: ${formatElapsedFrom(row.inspectionAt ?? row.openedAt)}`;
-                              }
-                              return `Open: ${formatElapsedFrom(row.openedAt)}`;
-                            }
-                          },
-                          {
-                            title: 'Platform',
-                            render: (_, row: Job) =>
-                              row.platform ? `${row.platform.platformNo} - ${row.platform.name}` : <Tag color="gold">Not Assigned</Tag>
-                          },
-                          { title: 'Mechanic', render: (_, row: Job) => row.assignedTo?.fullName || 'Unassigned' },
-                          { title: 'Total', dataIndex: 'grandTotal' },
-                          {
-                            title: 'Actions',
-                            render: (_, row: Job) => (
-                              <Space wrap>
-                                <Button size="small" onClick={() => openQueueJobDetails(row.id)}>
-                                  Details
-                                </Button>
-                                {!row.platform && (row.status === 'OPEN' || row.status === 'IN_PROGRESS') ? (
-                                  <Button
-                                    size="small"
-                                    onClick={() => {
-                                      startForm.setFieldsValue({ jobId: row.id });
-                                      message.info('Select platform in Start Service panel');
-                                    }}
-                                  >
-                                    Start Service
-                                  </Button>
-                                ) : null}
-                                {row.status === 'IN_PROGRESS' && !row.sale ? (
-                                  <Button
-                                    size="small"
-                                    onClick={() => transferJobToInspection(row)}
-                                    loading={inspectionTransferJobId === row.id}
-                                  >
-                                    Move to Inspection
-                                  </Button>
-                                ) : null}
-                                {row.status === 'INSPECTION' && !row.sale ? (
-                                  <Button
-                                    size="small"
-                                    onClick={() => markInspectionDone(row)}
-                                    loading={inspectionDoneJobId === row.id}
-                                  >
-                                    Inspection Done
-                                  </Button>
-                                ) : null}
-                                {renderPartsDeskBillingHandoffButton(row)}
-                                {isSystemAdmin && (row.status === 'INSPECTION' || row.status === 'WAITING_BILL') && !row.sale ? (
-                                  <Button size="small" onClick={() => returnJobToPreviousPlatform(row)}>
-                                    Back to Previous Platform
-                                  </Button>
-                                ) : null}
-                              </Space>
-                            )
-                          }
-                        ]}
-                      />
-                    </Card>
-                  </Col>
-                </Row>
-              </>
-            )
-          },
-          {
-            key: 'platforms',
-            label: 'Platform Screens',
-            children: (
-              <>
-                <Row gutter={16}>
-                  <Col span={7}>
-                    <Card title="Platform Summary" style={{ marginBottom: 16 }}>
-                      <Typography.Paragraph>Total configured: {platforms.length}/{maxPlatformsForShop}</Typography.Paragraph>
-                      <Typography.Paragraph>Available: {availablePlatforms.length}</Typography.Paragraph>
-                      <Typography.Paragraph>In Use: {inUsePlatforms.length}</Typography.Paragraph>
-                      <Typography.Paragraph>Maintenance: {maintenancePlatforms.length}</Typography.Paragraph>
-                      <Typography.Paragraph style={{ marginBottom: 8 }}>
-                        Over-time after (minutes):
-                      </Typography.Paragraph>
-                      <InputNumber
-                        min={30}
-                        max={1440}
-                        value={overtimeLimitMinutes}
-                        onChange={(value) => setOvertimeLimitMinutes(Number(value || 120))}
-                        style={{ width: '100%', marginBottom: 8 }}
-                      />
-                      <Space wrap size={8} style={{ marginBottom: 12 }}>
-                        <Tag color={overtimeSaving ? 'processing' : 'default'} style={{ marginInlineEnd: 0 }}>
-                          {overtimeSaving ? 'Syncing board...' : `Customer board synced at ${overtimeLimitMinutes} min`}
-                        </Tag>
-                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                          {overtimeLastSyncedAt
-                            ? `Last synced to board: ${dayjs(overtimeLastSyncedAt).format('DD MMM YYYY, hh:mm:ss A')}`
-                            : 'Last synced to board: waiting for first sync'}
-                        </Typography.Text>
-                      </Space>
-                      <Space wrap style={{ marginBottom: 12 }}>
-                        <Tag color="green">AVAILABLE</Tag>
-                        <Tag color="blue">IN USE</Tag>
-                        <Tag color="red">OVER TIME</Tag>
-                        {dragDropSubmitting ? <Tag color="processing">Drag/Drop Processing</Tag> : null}
-                      </Space>
-                      <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-                        Drag unassigned job tiles to available platforms. Drag active platform job tiles to Inspection Queue.
-                      </Typography.Paragraph>
-                      <Button
-                        block
-                        onClick={async () => {
-                          if (!selectedShopId) {
-                            return;
-                          }
-                          try {
-                            await api.post('/services/platforms/initialize', {
-                              shopId: selectedShopId,
-                              totalPlatforms: maxPlatformsForShop
-                            });
-                            showServicePageSuccess(`Platform set synchronized up to ${maxPlatformsForShop}`);
-                            await load();
-                          } catch (error: unknown) {
-                            showServicePageError(error, 'Failed to initialize platforms');
-                          }
-                        }}
-                        disabled={!serviceEnabledForShop || maxPlatformsForShop < 1}
-                      >
-                        {`Ensure ${maxPlatformsForShop} Platforms`}
-                      </Button>
-                    </Card>
-
-                    <Card
-                      title="Unassigned Job Queue"
-                      style={{ marginBottom: 16 }}
-                      extra={
-                        <Button
-                          size="small"
-                          type="primary"
-                          onClick={() => {
-                            quickJobCardForm.resetFields();
-                            setQuickJobError(null);
-                            setQuickLookupOptions([]);
-                            setQuickJobModalOpen(true);
-                          }}
-                        >
-                          + New Job Card
-                        </Button>
-                      }
-                    >
-                      <Input.Search
-                        allowClear
-                        placeholder="Search job card, reg, chassis, engine..."
-                        value={platformQueueSearch}
-                        onChange={(event) => setPlatformQueueSearch(event.target.value)}
-                        style={{ marginBottom: 12 }}
-                      />
-                      {availablePlatforms.length === 0 ? (
-                        <Typography.Text type="warning">
-                          No available platforms right now. Free a platform or assign mechanic to continue.
-                        </Typography.Text>
-                      ) : null}
-                      <Row gutter={[10, 10]} style={{ marginTop: 8 }}>
-                        {unassignedJobsForPlatform.length === 0 ? (
-                          <Col span={24}>
-                            <Card
-                              size="small"
-                              style={{
-                                background: '#fffbe6',
-                                border: '1px solid #ffe58f'
-                              }}
-                            >
-                              <Typography.Text type="secondary">No open unassigned job cards</Typography.Text>
-                            </Card>
-                          </Col>
-                        ) : (
-                          unassignedJobsForPlatform.map((job) => (
-                            <Col xs={24} sm={12} lg={24} xl={12} key={job.id}>
-                              <Card
-                                size="small"
-                                hoverable
-                                draggable
-                                onDragStart={(event) => {
-                                  event.dataTransfer.effectAllowed = 'move';
-                                  event.dataTransfer.setData('text/plain', job.id);
-                                  beginDragUnassignedJob(job);
-                                }}
-                                onDragEnd={clearDragState}
-                                onDoubleClick={() => openQueueJobDetails(job.id)}
-                                style={{
-                                  background: '#fff7e6',
-                                  border: '1px solid #ffd591',
-                                  minHeight: 206
-                                }}
-                              >
-                                <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                    <Typography.Text strong>{job.jobNo}</Typography.Text>
-                                    <Tag color="orange">UNASSIGNED</Tag>
-                                  </div>
-                                  <Typography.Text type="secondary">Reg: {getServiceVehiclePrimaryIdentity(job)}</Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    Chassis / Engine: {getServiceVehicleSecondaryIdentity(job) ?? 'N/A'}
-                                  </Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    Unassigned Time: {getJobTimeBreakdown(job).unassigned}
-                                  </Typography.Text>
-                                  {job.customerNotes ? (
-                                    <Typography.Text type="secondary">Customer Notes: {job.customerNotes}</Typography.Text>
-                                  ) : null}
-                                  <Typography.Text type="secondary">Current Total: {Number(job.grandTotal ?? 0).toFixed(2)}</Typography.Text>
-                                  <Typography.Text type="secondary">Drag this tile to any green platform.</Typography.Text>
-                                  <Button
-                                    type="primary"
-                                    size="small"
-                                    disabled={availablePlatforms.length === 0 || dragDropSubmitting}
-                                    onClick={() => openQueueAssignModal(job)}
-                                  >
-                                    Choose Platform & Assign
-                                  </Button>
-                                </Space>
-                              </Card>
-                            </Col>
-                          ))
-                        )}
-                      </Row>
-                    </Card>
-
-                    <Card
-                      title="Inspection Queue"
-                      style={{
-                        marginBottom: 16,
-                        border:
-                          inspectionDropActive && dragPayload?.kind === 'PLATFORM_JOB'
-                            ? '2px dashed #1677ff'
-                            : undefined,
-                        background:
-                          inspectionDropActive && dragPayload?.kind === 'PLATFORM_JOB'
-                            ? '#f0f9ff'
-                            : undefined
-                      }}
-                      onDragOver={onInspectionDragOver}
-                      onDragLeave={() => setInspectionDropActive(false)}
-                      onDrop={onInspectionDrop}
-                    >
-                      <Input.Search
-                        allowClear
-                        placeholder="Search inspection job, reg, chassis, engine..."
-                        value={inspectionQueueSearch}
-                        onChange={(event) => setInspectionQueueSearch(event.target.value)}
-                        style={{ marginBottom: 12 }}
-                      />
-                      <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
-                        Drop active platform jobs here to move them into Inspection.
-                      </Typography.Paragraph>
-                      <Row gutter={[10, 10]}>
-                        {inspectionQueue.length === 0 ? (
-                          <Col span={24}>
-                            <Card
-                              size="small"
-                              style={{
-                                background: '#f0f5ff',
-                                border: '1px solid #adc6ff'
-                              }}
-                            >
-                              <Typography.Text type="secondary">No jobs waiting for inspection billing</Typography.Text>
-                            </Card>
-                          </Col>
-                        ) : (
-                          inspectionQueue.map((job) => (
-                            <Col xs={24} sm={12} lg={24} xl={12} key={job.id}>
-                              <Card
-                                className={job.id === inspectionAnimationJobId ? 'service-motion-inspection' : undefined}
-                                size="small"
-                                hoverable
-                                onDoubleClick={() => openQueueJobDetails(job.id)}
-                                style={{
-                                  background: '#e6f4ff',
-                                  border: '1px solid #91caff',
-                                  minHeight: 206
-                                }}
-                              >
-                                <Space direction="vertical" size={4} style={{ width: '100%' }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                    <Typography.Text strong>{job.jobNo}</Typography.Text>
-                                    <Space size={6} wrap>
-                                      {job.previousPlatform ? (
-                                        <Tag color="purple" style={{ marginInlineEnd: 0 }}>
-                                          Return: P-{String(job.previousPlatform.platformNo).padStart(2, '0')}
-                                        </Tag>
-                                      ) : null}
-                                      <Tag color={job.status === 'WAITING_BILL' ? 'gold' : 'cyan'} style={{ marginInlineEnd: 0 }}>
-                                        {job.status === 'WAITING_BILL' ? 'WAITING BILL' : 'INSPECTION'}
-                                      </Tag>
-                                    </Space>
-                                  </div>
-                                  <Typography.Text type="secondary">Reg: {getServiceVehiclePrimaryIdentity(job)}</Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    Chassis / Engine: {getServiceVehicleSecondaryIdentity(job) ?? 'N/A'}
-                                  </Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    Unassigned: {getJobTimeBreakdown(job).unassigned} | On Lift: {getJobTimeBreakdown(job).onLift}
-                                  </Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    {job.status === 'WAITING_BILL'
-                                      ? `Inspection: ${getJobTimeBreakdown(job).inspection} | Waiting Bill: ${formatElapsedFrom(job.inspectionDoneAt ?? job.inspectionAt)}`
-                                      : `Inspection: ${getJobTimeBreakdown(job).inspection}`}
-                                  </Typography.Text>
-                                  {job.previousPlatform ? (
-                                    <Typography.Text type="secondary">
-                                      Previous Platform: {job.previousPlatform.name}
-                                    </Typography.Text>
-                                  ) : null}
-                                  {job.customerNotes ? (
-                                    <Typography.Text type="secondary">Customer Notes: {job.customerNotes}</Typography.Text>
-                                  ) : null}
-                                  <Typography.Text type="secondary">Current Total: {Number(job.grandTotal ?? 0).toFixed(2)}</Typography.Text>
-                                  {hasOutstandingPartsDeskLines(job) ? (
-                                    <Tag color="gold" style={{ marginInlineEnd: 0 }}>
-                                      Parts Desk Pending
-                                    </Tag>
-                                  ) : null}
-                                  <Space wrap>
-                                    {job.status === 'INSPECTION' ? (
-                                      <Button
-                                        size="small"
-                                        onClick={() => markInspectionDone(job)}
-                                        loading={inspectionDoneJobId === job.id}
-                                      >
-                                        Inspection Done
-                                      </Button>
-                                    ) : null}
-                                    {renderPartsDeskBillingHandoffButton(job)}
-                                    {isSystemAdmin && (job.status === 'INSPECTION' || job.status === 'WAITING_BILL') && !job.sale ? (
-                                      <Button size="small" onClick={() => returnJobToPreviousPlatform(job)}>
-                                        Back to Previous Platform
-                                      </Button>
-                                    ) : null}
-                                  </Space>
-                                </Space>
-                              </Card>
-                            </Col>
-                          ))
-                        )}
-                      </Row>
-                    </Card>
-
-                    {!isServiceStaffOnly ? (
-                      <Card title="Assign Mechanic to Platform" style={{ marginBottom: 16 }}>
-                        <Form
-                          form={platformAssignForm}
-                          layout="vertical"
-                          onFinish={async (values) => {
-                            try {
-                              await api.patch(`/services/platforms/${values.platformId}/assign`, {
-                                mechanicUserId: values.mechanicUserId ?? null
-                              });
-                              showServicePageSuccess('Platform assignment updated');
-                              platformAssignForm.resetFields();
-                              await load();
-                            } catch (error: unknown) {
-                              showServicePageError(error, 'Failed to assign platform mechanic');
-                            }
-                          }}
-                        >
-                          <Form.Item name="platformId" label="Platform" rules={[{ required: true }]}>
-                            <Select options={platformOptions.map((platform) => ({ ...platform, label: platform.label.replace(/ \(.+\)$/, '') }))} />
-                          </Form.Item>
-                          <Form.Item name="mechanicUserId" label="Mechanic Staff">
-                            <Select allowClear options={mechanicOptions} />
-                          </Form.Item>
-                          <Button htmlType="submit" block>
-                            Save Assignment
-                          </Button>
-                        </Form>
+                      <Form form={laborForm} layout="vertical" />
+                      <Form form={statusForm} layout="inline" />
+                      <Card title="Platform Screens">
+                        <Typography.Text type="secondary">Loading platform workspace...</Typography.Text>
                       </Card>
-                    ) : null}
-
-                    {!isServiceStaffOnly ? (
-                      <Card title="Platform Status Control">
-                        <Form
-                          form={platformStatusForm}
-                          layout="vertical"
-                          onFinish={async (values) => {
-                            try {
-                              await api.patch(`/services/platforms/${values.platformId}/status`, {
-                                status: values.status,
-                                notes: values.notes
-                              });
-                              showServicePageSuccess('Platform status updated');
-                              platformStatusForm.resetFields();
-                              await load();
-                            } catch (error: unknown) {
-                              showServicePageError(error, 'Failed to update platform status');
-                            }
-                          }}
-                        >
-                          <Form.Item name="platformId" label="Platform" rules={[{ required: true }]}>
-                            <Select options={platformOptions.map((platform) => ({ ...platform, label: platform.label.replace(/ \(.+\)$/, '') }))} />
-                          </Form.Item>
-                          <Form.Item name="status" label="Status" rules={[{ required: true }]}>
-                            <Select
-                              options={[
-                                { value: 'AVAILABLE', label: 'AVAILABLE' },
-                                { value: 'MAINTENANCE', label: 'MAINTENANCE' },
-                                { value: 'IN_USE', label: 'IN_USE' }
-                              ]}
-                            />
-                          </Form.Item>
-                          <Form.Item name="notes" label="Notes">
-                            <Input />
-                          </Form.Item>
-                          <Button htmlType="submit" block>
-                            Update Status
-                          </Button>
-                        </Form>
-                      </Card>
-                    ) : null}
-                  </Col>
-
-                  <Col span={17}>
-                    <Card title="Live Platform Board">
-                      <Typography.Paragraph type="secondary">
-                        One-screen platform boxes with role-based visibility. Mechanics only see their assigned platforms.
-                      </Typography.Paragraph>
-                      <Typography.Paragraph type="secondary" style={{ marginTop: -8 }}>
-                        Double-click any platform box to open live vehicle/job details.
-                      </Typography.Paragraph>
-                      <Row gutter={[12, 12]}>
-                        {platformsSorted.map((platform) => {
-                          const overTime = isPlatformOverTime(platform);
-                          const draggablePlatformJob =
-                            Boolean(platform.activeJob) && platform.activeJob?.status === 'IN_PROGRESS';
-                          const canAcceptDraggedJob = canDropOnPlatform(platform);
-                          const isDropHover = dragOverPlatformId === platform.id && canAcceptDraggedJob;
-                          const tone =
-                            overTime
-                              ? { background: '#fff1f0', border: '#ff4d4f', color: 'red' as const, label: 'OVER TIME' }
-                              : platform.status === 'IN_USE'
-                                ? { background: '#e6f4ff', border: '#1677ff', color: 'blue' as const, label: 'IN USE' }
-                                : platform.status === 'AVAILABLE'
-                                  ? {
-                                      background: '#f6ffed',
-                                      border: '#52c41a',
-                                      color: 'green' as const,
-                                      label: 'AVAILABLE'
-                                    }
-                                  : {
-                                      background: '#fff7e6',
-                                      border: '#fa8c16',
-                                      color: 'orange' as const,
-                                      label: 'MAINTENANCE'
-                                    };
-
-                          return (
-                            <Col xs={24} sm={12} lg={8} xl={6} key={platform.id}>
-                              <Card
-                                className={
-                                  platform.activeJob?.id === assignedAnimationJobId
-                                    ? 'service-motion-assigned'
-                                    : undefined
-                                }
-                                size="small"
-                                hoverable
-                                draggable={draggablePlatformJob}
-                                onDragStart={(event) => {
-                                  if (!draggablePlatformJob) {
-                                    event.preventDefault();
-                                    return;
-                                  }
-                                  event.dataTransfer.effectAllowed = 'move';
-                                  event.dataTransfer.setData('text/plain', platform.activeJob?.id ?? '');
-                                  beginDragPlatformJob(platform);
-                                }}
-                                onDragEnd={clearDragState}
-                                onDragOver={(event) => onPlatformDragOver(event, platform)}
-                                onDragLeave={() => {
-                                  if (dragOverPlatformId === platform.id) {
-                                    setDragOverPlatformId(null);
-                                  }
-                                }}
-                                onDrop={(event) => onPlatformDrop(event, platform)}
-                                onDoubleClick={() => {
-                                  setSelectedPlatformForDetails(platform);
-                                  setPlatformDetailsOpen(true);
-                                }}
-                                style={{
-                                  background: tone.background,
-                                  border: isDropHover ? '2px dashed #1677ff' : `1px solid ${tone.border}`,
-                                  minHeight: 220,
-                                  cursor: draggablePlatformJob ? 'grab' : 'pointer'
-                                }}
-                              >
-                                <Space direction="vertical" size={6} style={{ width: '100%' }}>
-                                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                                    <Typography.Text strong>{`P-${String(platform.platformNo).padStart(2, '0')}`}</Typography.Text>
-                                    <Tag color={tone.color}>{tone.label}</Tag>
-                                  </div>
-                                  <Typography.Text>{platform.name}</Typography.Text>
-                                  <Typography.Text type="secondary">
-                                    Mechanic: {platform.assignedMechanic?.fullName || 'Unassigned'}
-                                  </Typography.Text>
-                                  {platform.activeJob ? (
-                                    <>
-                                      <Typography.Text strong>{platform.activeJob.jobNo}</Typography.Text>
-                                      <Typography.Text type="secondary">
-                                        Reg: {getServiceVehiclePrimaryIdentity(jobsById.get(platform.activeJob.id) ?? platform.activeJob)}
-                                      </Typography.Text>
-                                      {getServiceVehicleSecondaryIdentity(jobsById.get(platform.activeJob.id) ?? platform.activeJob) ? (
-                                        <Typography.Text type="secondary">
-                                          Chassis / Engine: {getServiceVehicleSecondaryIdentity(jobsById.get(platform.activeJob.id) ?? platform.activeJob)}
-                                        </Typography.Text>
-                                      ) : null}
-                                      {platform.activeJob.customerNotes ? (
-                                        <Typography.Text type="secondary">
-                                          Customer Notes: {platform.activeJob.customerNotes}
-                                        </Typography.Text>
-                                      ) : null}
-                                      <Typography.Text type="secondary">
-                                        Unassigned: {getJobTimeBreakdown(platform.activeJob).unassigned}
-                                      </Typography.Text>
-                                      <Typography.Text type={overTime ? 'danger' : 'secondary'}>
-                                        On Lift: {getJobTimeBreakdown(platform.activeJob).onLift}
-                                      </Typography.Text>
-                                      {platform.activeJob.status === 'IN_PROGRESS' ? (
-                                        <Typography.Text type="secondary">Drag this tile to Inspection Queue.</Typography.Text>
-                                      ) : null}
-                                    </>
-                                  ) : (
-                                    <Typography.Text type="secondary">No active job</Typography.Text>
-                                  )}
-                                  {platform.status === 'AVAILABLE' ? (
-                                    <Button
-                                      size="small"
-                                      type="primary"
-                                      disabled={!platform.assignedMechanicId || startableJobs.length === 0 || dragDropSubmitting}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        openPlatformJobModal(platform);
-                                      }}
-                                    >
-                                      Assign Job Card
-                                    </Button>
-                                  ) : null}
-                                </Space>
-                              </Card>
-                            </Col>
-                          );
-                        })}
-                      </Row>
-                    </Card>
-                  </Col>
-                </Row>
-              </>
-            )
-          },
+                    </>
+                  }
+                >
+                  <LazyServiceJobOperationsTab
+                    attendanceGateBlocksOperations={attendanceGateBlocksOperations}
+                    attendanceGateMessage={attendanceGateMessage}
+                    loading={loading}
+                    canManagePlatformWorkflow={canManagePlatformWorkflow}
+                    servicePlatformManagedByParts={servicePlatformManagedByParts}
+                    dragDropSubmitting={dragDropSubmitting}
+                    platformQueueSearch={platformQueueSearch}
+                    setPlatformQueueSearch={setPlatformQueueSearch}
+                    unassignedJobsForPlatform={unassignedJobsForPlatform}
+                    openQuickJobCardDesk={openQuickJobCardDesk}
+                    openQueueAssignModal={openQueueAssignModal}
+                    beginDragUnassignedJob={beginDragUnassignedJob}
+                    clearDragState={clearDragState}
+                    openQueueJobDetails={openQueueJobDetails}
+                    getServiceVehiclePrimaryIdentity={getServiceVehiclePrimaryIdentity}
+                    getServiceVehicleSecondaryIdentity={getServiceVehicleSecondaryIdentity}
+                    getJobTimeBreakdown={getJobTimeBreakdown}
+                    inspectionDropActive={inspectionDropActive}
+                    onInspectionDragOver={onInspectionDragOver}
+                    setInspectionDropActive={setInspectionDropActive}
+                    onInspectionDrop={onInspectionDrop}
+                    inspectionQueueSearch={inspectionQueueSearch}
+                    setInspectionQueueSearch={setInspectionQueueSearch}
+                    inspectionQueue={inspectionQueue}
+                    inspectionAnimationJobId={inspectionAnimationJobId}
+                    formatElapsedFrom={formatElapsedFrom}
+                    renderPartsDeskBillingHandoffButton={renderPartsDeskBillingHandoffButton}
+                    isSystemAdmin={isSystemAdmin}
+                    returnJobToPreviousPlatform={returnJobToPreviousPlatform}
+                    markInspectionDone={markInspectionDone}
+                    inspectionDoneJobId={inspectionDoneJobId}
+                    platformsSorted={platformsSorted}
+                    availablePlatforms={availablePlatforms}
+                    inUsePlatforms={inUsePlatforms}
+                    maintenancePlatforms={maintenancePlatforms}
+                    maxPlatformsForShop={maxPlatformsForShop}
+                    overtimeLimitMinutes={overtimeLimitMinutes}
+                    setOvertimeLimitMinutes={setOvertimeLimitMinutes}
+                    overtimeSaving={overtimeSaving}
+                    overtimeLastSyncedAt={overtimeLastSyncedAt}
+                    isPlatformOverTime={isPlatformOverTime}
+                    canDropOnPlatform={canDropOnPlatform}
+                    dragOverPlatformId={dragOverPlatformId}
+                    setDragOverPlatformId={setDragOverPlatformId}
+                    jobsById={jobsById}
+                    assignedAnimationJobId={assignedAnimationJobId}
+                    onPlatformDragOver={onPlatformDragOver}
+                    beginDragPlatformJob={beginDragPlatformJob}
+                    onPlatformDrop={onPlatformDrop}
+                    setSelectedPlatformForDetails={setSelectedPlatformForDetails}
+                    setPlatformDetailsOpen={setPlatformDetailsOpen}
+                    openPlatformJobModal={openPlatformJobModal}
+                    startableJobs={startableJobs}
+                    transferJobToInspection={transferJobToInspection}
+                    inspectionTransferJobId={inspectionTransferJobId}
+                    getMechanicDisplayName={getMechanicDisplayName}
+                    load={load}
+                  />
+                </Suspense>
+              ) : null
+            },
           ...(canManageServiceWorkflow
             ? [
                 {
                   key: 'campaigns',
                   label: 'Campaigns',
-                  children: (
-                    <Row gutter={16}>
-                      <Col span={24}>
-                        <Card
-                          title="Service Campaigns & Discounts"
-                          extra={
-                            <Space>
-                              <Checkbox
-                                checked={campaignIncludeAll}
-                                onChange={(e) => {
-                                  setCampaignIncludeAll(e.target.checked);
-                                  loadCampaigns(e.target.checked);
-                                }}
-                              >
-                                Show all statuses
-                              </Checkbox>
-                              <Button type="primary" onClick={() => openCampaignModal()}>
-                                New Campaign
-                              </Button>
-                            </Space>
-                          }
-                        >
-                          <Alert
-                            type="info"
-                            showIcon
-                            style={{ marginBottom: 12 }}
-                            message="Campaign workflow"
-                            description="Manager creates → System Admin approves. Only ACTIVE campaigns appear in billing. System Admin can deactivate, reactivate, or copy to other shops."
-                          />
-                          <Table<ServiceCampaign>
-                            rowKey="id"
-                            size="small"
-                            loading={campaignsLoading}
-                            dataSource={campaigns}
-                            pagination={{ pageSize: 20 }}
-                            locale={{ emptyText: 'No campaigns yet. Click New Campaign to create one.' }}
-                            columns={[
-                              {
-                                title: 'Name',
-                                dataIndex: 'name',
-                                render: (name: string, row: ServiceCampaign) => (
-                                  <Space direction="vertical" size={0}>
-                                    <Typography.Text strong>{name}</Typography.Text>
-                                    {row.description ? (
-                                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.description}</Typography.Text>
-                                    ) : null}
-                                    {row.sourceCampaignId ? <Tag color="cyan" style={{ fontSize: 11 }}>Copied</Tag> : null}
-                                  </Space>
-                                )
-                              },
-                              {
-                                title: 'Discount',
-                                width: 200,
-                                render: (_: unknown, row: ServiceCampaign) => (
-                                  <Space direction="vertical" size={0}>
-                                    <Tag color="volcano">{campaignDiscountLabel(row)}</Tag>
-                                    {row.maxCapAmount != null && Number(row.maxCapAmount) > 0 ? (
-                                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                                        Max cap: {Number(row.maxCapAmount).toFixed(2)}
-                                      </Typography.Text>
-                                    ) : null}
-                                  </Space>
-                                )
-                              },
-                              {
-                                title: 'Applies To',
-                                width: 150,
-                                render: (_: unknown, row: ServiceCampaign) =>
-                                  row.serviceType ? (
-                                    <Tag color="geekblue">{row.serviceType.name}</Tag>
-                                  ) : (
-                                    <Typography.Text type="secondary">All jobs</Typography.Text>
-                                  )
-                              },
-                              {
-                                title: 'Valid Period',
-                                width: 180,
-                                render: (_: unknown, row: ServiceCampaign) => {
-                                  if (!row.startsAt && !row.endsAt) return <Typography.Text type="secondary">Always</Typography.Text>;
-                                  const start = row.startsAt ? dayjs(row.startsAt).format('DD MMM YY') : '—';
-                                  const end = row.endsAt ? dayjs(row.endsAt).format('DD MMM YY') : '—';
-                                  return <Typography.Text>{start} → {end}</Typography.Text>;
-                                }
-                              },
-                              {
-                                title: 'Status',
-                                width: 150,
-                                render: (_: unknown, row: ServiceCampaign) => {
-                                  const colorMap: Record<CampaignStatus, string> = {
-                                    ACTIVE: 'green',
-                                    PENDING_APPROVAL: 'gold',
-                                    REJECTED: 'red',
-                                    INACTIVE: 'default'
-                                  };
-                                  return (
-                                    <Space direction="vertical" size={0}>
-                                      <Tag color={colorMap[row.status]}>{row.status.replace('_', ' ')}</Tag>
-                                      {row.approvalNotes ? (
-                                        <Typography.Text type="secondary" style={{ fontSize: 11 }}>{row.approvalNotes}</Typography.Text>
-                                      ) : null}
-                                    </Space>
-                                  );
-                                }
-                              },
-                              {
-                                title: 'Actions',
-                                width: 280,
-                                render: (_: unknown, row: ServiceCampaign) => (
-                                  <Space size={4} wrap>
-                                    <Button size="small" onClick={() => openCampaignModal(row)}>Edit</Button>
-                                    {isSystemAdmin && row.status === 'PENDING_APPROVAL' ? (
-                                      <Button size="small" type="primary" onClick={() => openCampaignReview(row)}>Review</Button>
-                                    ) : null}
-                                    {isSystemAdmin && row.status === 'ACTIVE' ? (
-                                      <Button size="small" onClick={() => deactivateCampaign(row)}>Deactivate</Button>
-                                    ) : null}
-                                    {isSystemAdmin && row.status === 'INACTIVE' ? (
-                                      <Button size="small" onClick={() => reactivateCampaign(row)}>Reactivate</Button>
-                                    ) : null}
-                                    {isSystemAdmin ? (
-                                      <Button size="small" onClick={() => openCampaignCopy(row)}>Copy</Button>
-                                    ) : null}
-                                    {isSystemAdmin ? (
-                                      <Button
-                                        size="small"
-                                        danger
-                                        onClick={() =>
-                                          Modal.confirm({
-                                            title: `Delete "${row.name}"?`,
-                                            content: 'Only possible if the campaign has never been used in any invoice.',
-                                            okText: 'Delete',
-                                            okButtonProps: { danger: true },
-                                            onOk: () => deleteCampaign(row)
-                                          })
-                                        }
-                                      >
-                                        Delete
-                                      </Button>
-                                    ) : null}
-                                  </Space>
-                                )
-                              }
-                            ]}
-                          />
+                  children: activeServiceTab === 'campaigns' ? (
+                    <Suspense
+                      fallback={
+                        <Card title="Service Campaigns & Discounts">
+                          <Typography.Text type="secondary">Loading campaigns workspace...</Typography.Text>
                         </Card>
-                      </Col>
-                    </Row>
-                  )
+                      }
+                    >
+                      <LazyServiceCampaignsTab
+                        campaignsLoading={campaignsLoading}
+                        campaigns={campaigns}
+                        campaignIncludeAll={campaignIncludeAll}
+                        onCampaignIncludeAllChange={(checked) => {
+                          setCampaignIncludeAll(checked);
+                          void loadCampaigns(checked);
+                        }}
+                        onNewCampaign={() => openCampaignModal()}
+                        isSystemAdmin={isSystemAdmin}
+                        campaignDiscountLabel={(campaign) => campaignDiscountLabel(campaign as ServiceCampaign)}
+                        getCampaignTimingState={(campaign) => getCampaignTimingState(campaign as ServiceCampaign)}
+                        onEditCampaign={(campaign) => openCampaignModal(campaign as ServiceCampaign)}
+                        onReviewCampaign={(campaign) => openCampaignReview(campaign as ServiceCampaign)}
+                        onDeactivateCampaign={(campaign) => {
+                          void deactivateCampaign(campaign as ServiceCampaign);
+                        }}
+                        onReactivateCampaign={(campaign) => {
+                          void reactivateCampaign(campaign as ServiceCampaign);
+                        }}
+                        onCopyCampaign={(campaign) => openCampaignCopy(campaign as ServiceCampaign)}
+                        onDeleteCampaign={(campaign) => {
+                          void deleteCampaign(campaign as ServiceCampaign);
+                        }}
+                      />
+                    </Suspense>
+                  ) : null
                 }
               ]
             : []),
@@ -5522,7 +5034,7 @@ export function ServicesPage() {
                 {
                   key: 'parts-desk',
                   label: 'Parts Desk',
-                  children: partsDeskTabContent
+                  children: activeServiceTab === 'parts-desk' ? partsDeskTabContent : null
                 }
               ]
             : [])
@@ -5531,1736 +5043,565 @@ export function ServicesPage() {
         )
       ) : null}
 
-      <Modal
-        open={Boolean(duplicatePartPrompt)}
-        title="Part Already Added"
-        closable={false}
-        maskClosable={false}
-        keyboard={false}
-        onCancel={() => resolveDuplicatePartPrompt(false)}
-        zIndex={2400}
-        footer={[
-          <Button key="no" onClick={() => resolveDuplicatePartPrompt(false)}>
-            No
-          </Button>,
-          <Button key="yes" type="primary" onClick={() => resolveDuplicatePartPrompt(true)}>
-            Yes
-          </Button>
-        ]}
-      >
-        {duplicatePartPrompt ? (
-          <Space direction="vertical" size={4}>
-            <Typography.Text strong>{duplicatePartPrompt.partLabel}</Typography.Text>
-            <Typography.Text type="secondary">
-              {typeof duplicatePartPrompt.existingQty === 'number'
-                ? `Current Qty: ${duplicatePartPrompt.existingQty.toFixed(2)} | New Qty: ${duplicatePartPrompt.newQty.toFixed(2)}`
-                : `New Qty: ${duplicatePartPrompt.newQty.toFixed(2)}`}
-            </Typography.Text>
-            <Typography.Text>Add More?</Typography.Text>
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={Boolean(nillInvoiceJob)}
-        title={nillInvoiceJob ? `Generate Nill Bill - ${nillInvoiceJob.jobNo}` : 'Generate Nill Bill'}
-        okText="Confirm Nill & Print"
-        confirmLoading={nillInvoiceSubmitting}
-        onOk={generateNillInvoiceForJob}
-        onCancel={closeNillInvoiceModal}
-        cancelButtonProps={{ disabled: nillInvoiceSubmitting }}
-        destroyOnClose
-      >
-        {nillInvoiceJob ? (
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
-            <Alert
-              type="warning"
-              showIcon
-              message="No part/service line found for this job."
-              description="Use Nill bill only when inspection is done and truly nothing was done."
-            />
-            <Input.TextArea
-              rows={3}
-              value={nillInvoiceReason}
-              onChange={(event) => setNillInvoiceReason(event.target.value)}
-              placeholder="Optional reason (e.g., customer left / no work required)"
-            />
-            <Checkbox
-              checked={nillInvoiceConfirmed}
-              onChange={(event) => setNillInvoiceConfirmed(event.target.checked)}
+      {partsDeskGivenSummaryTarget ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={`Given But Not Billed - ${partsDeskGivenSummaryTarget.partCode}`}
+              width={980}
+              footer={null}
+              onCancel={() => setPartsDeskGivenSummaryTarget(null)}
+              destroyOnHidden
             >
-              I confirm nothing was done on this job.
-            </Checkbox>
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={Boolean(deleteIssuedPrompt)}
-        title={
-          deleteIssuedPrompt
-            ? `${
-                deleteIssuedPrompt.itemType === 'PART' && deleteIssuedPrompt.fulfillmentStatus === 'GIVEN'
-                  ? 'Send Part Return to Parts Desk'
-                  : `Delete ${deleteIssuedPrompt.itemType === 'PART' ? 'Part' : 'Service'}`
-              } - ${deleteIssuedPrompt.jobNo}`
-            : 'Delete Issued Entry'
-        }
-        zIndex={2410}
-        okText={
-          deleteIssuedPrompt?.itemType === 'PART' && deleteIssuedPrompt.fulfillmentStatus === 'GIVEN'
-            ? 'Send to Parts Desk'
-            : 'Delete'
-        }
-        okType="danger"
-        confirmLoading={deleteIssuedSubmitting}
-        onOk={confirmDeleteIssuedItem}
-        onCancel={closeDeleteIssuedPrompt}
-        cancelButtonProps={{ disabled: deleteIssuedSubmitting }}
-        destroyOnClose
-      >
-        {deleteIssuedPrompt ? (
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
-            <Typography.Text>
-              {deleteIssuedPrompt.itemType === 'PART'
-                ? deleteIssuedPrompt.fulfillmentStatus === 'GIVEN'
-                  ? 'This will send the part back to Parts Desk for return verification. Stock will be restored only after Parts Desk confirms the return.'
-                  : 'This will remove the requested part line before it is given to the platform.'
-                : 'This will remove the service/labor line from the job bill.'}
-            </Typography.Text>
-            <Typography.Text strong>
-              {deleteIssuedPrompt.itemType === 'PART' && deleteIssuedPrompt.partCode
-                ? `${deleteIssuedPrompt.partCode} - ${deleteIssuedPrompt.description}`
-                : deleteIssuedPrompt.description}
-            </Typography.Text>
-            {deleteIssuedPrompt.itemType === 'PART' && deleteIssuedPrompt.fulfillmentStatus === 'GIVEN' ? (
-              <>
-                <Input.TextArea
-                  rows={3}
-                  value={deleteIssuedReason}
-                  placeholder="Reason for sending this part back to Parts Desk (minimum 5 characters)"
-                  onChange={(event) => setDeleteIssuedReason(event.target.value)}
-                />
-              </>
-            ) : null}
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={Boolean(billingReviewJob)}
-        title={billingReviewJob ? `Review Bill Before Save & Print - ${billingReviewJob.jobNo}` : 'Review Bill'}
-        width={980}
-        okText="Confirm Save & Print"
-        confirmLoading={Boolean(billingReviewJob && billingJobId === billingReviewJob.id)}
-        okButtonProps={{
-          disabled:
-            !billingReviewConfirmed ||
-            billingReviewRows.length < 1 ||
-            (billingReviewGrandTotal > 0 && !billingReviewPaymentMethod)
-        }}
-        onOk={confirmSaveAndPrintBill}
-        onCancel={closeBillingReviewModal}
-        destroyOnClose
-      >
-        {billingReviewJob ? (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Alert
-              type="info"
-              showIcon
-              message={`Please review ${billingReviewJob.jobNo} before final billing.`}
-              description="Check the parts issued and service work once, then choose how payment was collected. Billing and printing will happen only after this confirmation."
-            />
-            <Descriptions bordered size="small" column={2}>
-              <Descriptions.Item label="Reg Number">{getServiceVehiclePrimaryIdentity(billingReviewJob)}</Descriptions.Item>
-              <Descriptions.Item label="Status">{billingReviewJob.status}</Descriptions.Item>
-              <Descriptions.Item label="Chassis / Engine">{getServiceVehicleSecondaryIdentity(billingReviewJob) || 'N/A'}</Descriptions.Item>
-              <Descriptions.Item label="Vehicle Model">{billingReviewJob.vehicleModel || 'N/A'}</Descriptions.Item>
-              <Descriptions.Item label="Service Total">{billingReviewServiceTotal.toFixed(2)}</Descriptions.Item>
-              <Descriptions.Item label="Parts Total">{billingReviewPartsTotal.toFixed(2)}</Descriptions.Item>
-              {billingCampaignDiscount > 0 ? (
-                <Descriptions.Item label="Campaign Discount">
-                  <Typography.Text type="danger">−{billingCampaignDiscount.toFixed(2)}</Typography.Text>
-                </Descriptions.Item>
-              ) : null}
-              <Descriptions.Item label="Grand Total">
-                <Typography.Text strong>{billingReviewGrandTotal.toFixed(2)}</Typography.Text>
-              </Descriptions.Item>
-              <Descriptions.Item label="Issued Lines">{billingReviewRows.length}</Descriptions.Item>
-            </Descriptions>
-            <Card
-              size="small"
-              title="Campaign / Discount"
-              extra={
-                billingActiveCampaign ? (
-                  <Tag color="volcano">{campaignDiscountLabel(billingActiveCampaign)}</Tag>
-                ) : null
-              }
-            >
-              <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                <Typography.Text type="secondary">
-                  Optional: Apply an active campaign to this bill for a discount. Leave blank for no discount.
-                </Typography.Text>
-                <Select
-                  allowClear
-                  style={{ width: '100%' }}
-                  placeholder="No campaign — full price"
-                  value={billingCampaignId ?? undefined}
-                  onChange={(value) => setBillingCampaignId(value ?? null)}
-                  options={campaigns
-                    .filter((c) => c.status === 'ACTIVE')
-                    .map((c) => ({
-                      value: c.id,
-                      label: `${c.name} — ${campaignDiscountLabel(c)}`
-                    }))}
-                />
-                {billingActiveCampaign && billingCampaignDiscount > 0 ? (
-                  <Alert
-                    type="success"
-                    showIcon
-                    message={`Campaign discount: −${billingCampaignDiscount.toFixed(2)}${
-                      billingActiveCampaign.maxCapAmount != null &&
-                      billingCampaignDiscount >= Number(billingActiveCampaign.maxCapAmount)
-                        ? ` (capped at ${Number(billingActiveCampaign.maxCapAmount).toFixed(2)})`
-                        : ''
-                    }`}
-                    description={`Discounted total: ${billingReviewGrandTotal.toFixed(2)}`}
-                  />
-                ) : null}
-              </Space>
-            </Card>
-            {billingReviewGrandTotal > 0 ? (
-              <Card size="small" title="Payment Closing">
-                <Space direction="vertical" size={8} style={{ width: '100%' }}>
-                  <Typography.Text type="secondary">
-                    Select the payment channel used for this service bill so it is counted correctly in daily income closing.
-                  </Typography.Text>
-                  <Select<ServiceBillPaymentMethod>
-                    placeholder="Select payment method"
-                    value={billingReviewPaymentMethod ?? undefined}
-                    onChange={(value) => setBillingReviewPaymentMethod(value)}
-                    options={[
-                      { value: 'CASH', label: 'Cash' },
-                      { value: 'CARD', label: 'Card' },
-                      { value: 'ONLINE_TRANSFER', label: 'Online Transfer' }
-                    ]}
-                  />
-                </Space>
-              </Card>
-            ) : null}
-            <Table<BillingReviewRow>
-              size="small"
-              virtual
-              pagination={false}
-              rowKey="id"
-              scroll={{ x: 'max-content', y: 360 }}
-              dataSource={billingReviewRows}
-              columns={[
-                { title: 'Type', dataIndex: 'type', width: 90, render: (value) => (value === 'PART' ? <Tag color="geekblue">PART</Tag> : <Tag color="gold">SERVICE</Tag>) },
-                { title: 'Code', dataIndex: 'code', width: 120 },
-                { title: 'Item', dataIndex: 'item' },
-                { title: 'Warranty', dataIndex: 'warranty' },
-                { title: 'Unit Price', dataIndex: 'unitPrice', width: 120, align: 'right', render: (value: number) => value.toFixed(2) },
-                { title: 'Qty', dataIndex: 'quantity', width: 90, align: 'right', render: (value: number) => value.toFixed(2) },
-                { title: 'Line Total', dataIndex: 'lineTotal', width: 120, align: 'right', render: (value: number) => value.toFixed(2) }
-              ]}
-              summary={() => (
-                <Table.Summary.Row>
-                  <Table.Summary.Cell index={0} colSpan={6}>
-                    <Typography.Text strong>Final Bill Summary</Typography.Text>
-                  </Table.Summary.Cell>
-                  <Table.Summary.Cell index={6} align="right">
-                    <Typography.Text strong>{billingReviewGrandTotal.toFixed(2)}</Typography.Text>
-                  </Table.Summary.Cell>
-                </Table.Summary.Row>
-              )}
-            />
-            <Checkbox checked={billingReviewConfirmed} onChange={(event) => setBillingReviewConfirmed(event.target.checked)}>
-              I have checked the parts and work done. Save and print this bill now.
-            </Checkbox>
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={itemEditModalOpen}
-        title={editingIssuedItem ? `Edit ${editingIssuedItem.itemType} - ${editingIssuedItem.jobNo}` : 'Edit Issued Entry'}
-        okText="Save Changes"
-        confirmLoading={itemEditSubmitting}
-        onOk={submitIssuedItemEdit}
-        onCancel={closeIssuedItemEditor}
-        destroyOnClose
-      >
-        {editingIssuedItem ? (
-          <Form form={itemEditForm} layout="vertical" preserve={false}>
-            {editingIssuedItem.itemType === 'LABOR' ? (
-              <Form.Item name="description" label="Service Description" rules={[{ required: true }]}>
-                <Input />
-              </Form.Item>
-            ) : (
-              <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
-                Part: {editingIssuedItem.partCode ? `${editingIssuedItem.partCode} - ` : ''}
-                {editingIssuedItem.description}
-              </Typography.Paragraph>
-            )}
-            <Row gutter={8}>
-              <Col span={12}>
-                <Form.Item name="quantity" label="Qty" rules={[{ required: true }]}>
-                  <InputNumber min={1} style={{ width: '100%' }} />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item
-                  name="unitPrice"
-                  label="Unit Price"
-                  rules={
-                    editingIssuedItem.warrantySelected
-                      ? []
-                      : [{ required: true, message: 'Please enter Unit Price' }]
-                  }
-                >
-                  <InputNumber
-                    min={0}
-                    style={{ width: '100%' }}
-                    disabled={editingIssuedItem.warrantySelected}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-            {editingIssuedItem.warrantySelected ? (
-              <Typography.Text type="secondary">Warranty line is always free. Unit price is fixed at 0.</Typography.Text>
-            ) : null}
-            {editingIssuedItem.itemType === 'PART' && editingIssuedItem.fulfillmentStatus === 'GIVEN' ? (
-              <>
-                <Form.Item
-                  name="reason"
-                  label="Reason"
-                  rules={[{ required: true, min: 5, message: 'Reason is required (minimum 5 characters)' }]}
-                >
-                  <Input.TextArea rows={3} placeholder="Enter reason for part edit..." />
-                </Form.Item>
-                <Form.Item
-                  name="partsApprovalConfirmed"
-                  valuePropName="checked"
-                  rules={[
-                    {
-                      validator: async (_, value) => {
-                        if (value) {
-                          return;
-                        }
-                        throw new Error('Parts section confirmation is required');
-                      }
-                    }
-                  ]}
-                >
-                  <Checkbox>Confirmed by Parts section user</Checkbox>
-                </Form.Item>
-              </>
-            ) : null}
-            {editingIssuedItem.itemType === 'PART' && editingIssuedItem.fulfillmentStatus === 'REQUESTED' ? (
-              <Alert
-                type="info"
-                showIcon
-                style={{ marginTop: 8 }}
-                message="Requested part line"
-                description="This part has not been given yet. You can still adjust quantity or price without Parts Desk confirmation."
-              />
-            ) : null}
-          </Form>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={invoiceFinderOpen}
-        title="Invoice Finder (Old Bills)"
-        width={1320}
-        onCancel={closeInvoiceFinder}
-        footer={null}
-        destroyOnClose
-      >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          <Row gutter={8}>
-            <Col span={10}>
-              <Input
-                allowClear
-                placeholder="Search by reg, chassis, engine..."
-                value={invoiceFinderQuery}
-                onChange={(event) => setInvoiceFinderQuery(event.target.value)}
-                onPressEnter={() => void searchInvoices()}
-              />
-            </Col>
-            <Col span={6}>
-              <Input
-                allowClear
-                placeholder="Invoice number"
-                value={invoiceFinderInvoiceNo}
-                onChange={(event) => setInvoiceFinderInvoiceNo(event.target.value)}
-                onPressEnter={() => void searchInvoices()}
-              />
-            </Col>
-            <Col span={4}>
-              <Select
-                value={invoiceFinderStatus}
-                style={{ width: '100%' }}
-                onChange={(value: InvoiceStatusFilter) => setInvoiceFinderStatus(value)}
-                options={[
-                  { value: 'ALL', label: 'All' },
-                  { value: 'CONFIRMED', label: 'Confirmed' },
-                  { value: 'CANCELLED', label: 'Cancelled' },
-                  { value: 'DRAFT', label: 'Draft' }
-                ]}
-              />
-            </Col>
-            <Col span={4}>
-              <Space>
-                <Button type="primary" onClick={() => void searchInvoices()} loading={invoiceFinderLoading}>
-                  Search
-                </Button>
-                <Button
-                  onClick={() => {
-                    setInvoiceFinderQuery('');
-                    setInvoiceFinderInvoiceNo('');
-                    setInvoiceFinderStatus('ALL');
-                    void searchInvoices({
-                      q: '',
-                      invoiceNo: '',
-                      status: 'ALL'
-                    });
-                  }}
-                >
-                  Clear
-                </Button>
-              </Space>
-            </Col>
-          </Row>
-
-          {invoiceFinderFeedback ? <Alert type={invoiceFinderFeedback.type} showIcon message={invoiceFinderFeedback.message} /> : null}
-
-          <Table
-            rowKey="id"
-            loading={invoiceFinderLoading}
-            dataSource={invoiceFinderRows}
-            virtual
-            tableLayout="fixed"
-            scroll={{ x: 1480, y: 420 }}
-            pagination={{ pageSize: 8 }}
-            columns={[
-              {
-                title: 'Invoice',
-                width: 150,
-                render: (_, row: InvoiceSearchRow) => <span style={{ whiteSpace: 'nowrap' }}>{row.invoiceNo}</span>
-              },
-              {
-                title: 'Status',
-                width: 150,
-                render: (_, row: InvoiceSearchRow) => (
-                  <Tag color={row.status === 'CANCELLED' ? 'red' : row.status === 'DRAFT' ? 'orange' : 'green'}>
-                    {row.status}
-                  </Tag>
-                )
-              },
-              {
-                title: 'Reg Number',
-                width: 240,
-                render: (_, row: InvoiceSearchRow) => {
-                  const primary = getServiceInvoicePrimaryIdentity(row);
-                  const secondary = getServiceInvoiceSecondaryIdentity(row);
-                  return (
-                    <Space direction="vertical" size={0}>
-                      <Typography.Text strong>{primary}</Typography.Text>
-                      {secondary ? <Typography.Text type="secondary">{secondary}</Typography.Text> : null}
-                    </Space>
-                  );
-                }
-              },
-              {
-                title: 'Chassis Number',
-                width: 180,
-                render: (_, row: InvoiceSearchRow) => (
-                  <span style={{ whiteSpace: 'nowrap' }}>{row.serviceJob?.vehicleChassisNo ?? '-'}</span>
-                )
-              },
-              {
-                title: 'Date',
-                width: 170,
-                render: (_, row: InvoiceSearchRow) => dayjs(row.saleDate).format('YYYY-MM-DD HH:mm')
-              },
-              {
-                title: 'Net',
-                width: 120,
-                render: (_, row: InvoiceSearchRow) => Number(row.netTotal ?? 0).toFixed(2)
-              },
-              {
-                title: 'Due',
-                width: 120,
-                render: (_, row: InvoiceSearchRow) => Number(row.dueTotal ?? 0).toFixed(2)
-              },
-              {
-                title: 'Return',
-                width: 180,
-                render: (_, row: InvoiceSearchRow) => {
-                  const latestRequest = getLatestInvoiceReturnRequest(row);
-                  return latestRequest ? (
-                    <Tag color={returnRequestTagColor(latestRequest.status)}>
-                      {latestRequest.requestNo} · {latestRequest.status}
-                    </Tag>
-                  ) : (
-                    <Typography.Text type="secondary">-</Typography.Text>
-                  );
-                }
-              },
-              {
-                title: 'Actions',
-                width: 300,
-                render: (_, row: InvoiceSearchRow) => (
-                  <Space wrap size={8} className="app-table-action-group app-table-action-group--invoice">
-                    <Button size="small" style={{ minWidth: 72 }} onClick={() => void openInvoiceView(row.id)}>
-                      View
-                    </Button>
-                    <Button size="small" style={{ minWidth: 72 }} onClick={() => openPrintDocument(`/sales/${row.id}/print`)}>
-                      Print
-                    </Button>
-                    {canRequestInvoiceReturn ? (
-                      <Button
-                        size="small"
-                        danger
-                        style={{ minWidth: 130 }}
-                        disabled={row.status === 'CANCELLED' || row.status === 'DRAFT' || getLatestInvoiceReturnRequest(row)?.status === 'REQUESTED'}
-                        onClick={() => {
-                          setInvoiceReturnTarget(row);
-                          setInvoiceReturnReason('');
-                          setInvoiceReturnFeedback(null);
-                          setInvoiceReturnQtyByItemId(
-                            Object.fromEntries(
-                              (row.items ?? []).map((item) => [item.id, 0])
-                            )
-                          );
-                        }}
-                      >
-                        {getLatestInvoiceReturnRequest(row)?.status === 'REQUESTED' ? 'Return Pending' : 'Request Return'}
-                      </Button>
-                    ) : null}
-                  </Space>
-                )
-              }
-            ]}
-          />
-        </Space>
-      </Modal>
-
-      <Modal
-        open={invoiceViewOpen}
-        title={
-          invoiceViewTarget
-            ? `Invoice View - ${invoiceViewTarget.invoiceNo}${invoiceViewTarget.serviceJob?.vehicleRegistrationNo ? ` | ${invoiceViewTarget.serviceJob.vehicleRegistrationNo}` : ''}`
-            : 'Invoice View'
-        }
-        width={980}
-        footer={[
-          <Button
-            key="close"
-            onClick={() => {
-              setInvoiceViewOpen(false);
-              setInvoiceViewTarget(null);
-              setInvoiceViewFeedback(null);
-            }}
-          >
-            Close
-          </Button>,
-          <Button
-            key="print"
-            type="primary"
-            disabled={!invoiceViewTarget}
-            onClick={() => {
-              if (invoiceViewTarget) {
-                void openPrintDocument(`/sales/${invoiceViewTarget.id}/print`);
-              }
-            }}
-          >
-            Print Invoice
-          </Button>
-        ]}
-        onCancel={() => {
-          setInvoiceViewOpen(false);
-          setInvoiceViewTarget(null);
-          setInvoiceViewFeedback(null);
-        }}
-        destroyOnClose
-      >
-        <Space direction="vertical" style={{ width: '100%' }} size={14}>
-          {invoiceViewFeedback ? <Alert type={invoiceViewFeedback.type} showIcon message={invoiceViewFeedback.message} /> : null}
-          {invoiceViewLoading ? (
-            <Typography.Text type="secondary">Loading invoice details...</Typography.Text>
-          ) : invoiceViewTarget ? (
-            <>
-              <Descriptions bordered size="small" column={2}>
-                <Descriptions.Item label="Invoice">{invoiceViewTarget.invoiceNo}</Descriptions.Item>
-                <Descriptions.Item label="Status">{invoiceViewTarget.status}</Descriptions.Item>
-                <Descriptions.Item label="Reg Number">{getServiceInvoicePrimaryIdentity(invoiceViewTarget)}</Descriptions.Item>
-                <Descriptions.Item label="Contact Name">{invoiceViewTarget.customer?.fullName?.trim() || '-'}</Descriptions.Item>
-                <Descriptions.Item label="Shop">
-                  {invoiceViewTarget.shop?.code ? `${invoiceViewTarget.shop.code} - ${invoiceViewTarget.shop.name ?? ''}` : '-'}
-                </Descriptions.Item>
-                <Descriptions.Item label="Date">{dayjs(invoiceViewTarget.saleDate).format('YYYY-MM-DD HH:mm')}</Descriptions.Item>
-                <Descriptions.Item label="Price Tier">{invoiceViewTarget.pricingMode ?? 'RETAIL'}</Descriptions.Item>
-                <Descriptions.Item label="Payment Method">{invoiceViewTarget.paymentMethod ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Job Card">{invoiceViewTarget.serviceJob?.jobNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Chassis No">{invoiceViewTarget.serviceJob?.vehicleChassisNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Vehicle Reg">{invoiceViewTarget.serviceJob?.vehicleRegistrationNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Phone">{invoiceViewTarget.customer?.phone?.trim() || '-'}</Descriptions.Item>
-              </Descriptions>
-
-              <Table
-                rowKey="id"
-                size="small"
-                virtual
-                pagination={false}
-                scroll={{ x: 'max-content', y: 320 }}
-                dataSource={invoiceViewTarget.items ?? []}
-                columns={[
-                  {
-                    title: 'Item',
-                    render: (_, row: InvoiceSearchItem) => (
-                      <Space direction="vertical" size={0}>
-                        <Typography.Text strong>{row.part?.code ? `${row.part.code} - ${row.description}` : row.description}</Typography.Text>
-                        <Typography.Text type="secondary">
-                          Qty {row.quantity} | Returned {Number(row.quantityReturned ?? 0)}
-                        </Typography.Text>
-                      </Space>
-                    )
-                  },
-                  {
-                    title: 'Unit Price',
-                    width: 120,
-                    render: (_, row: InvoiceSearchItem) => Number(row.unitPrice).toFixed(2)
-                  },
-                  {
-                    title: 'Line Total',
-                    width: 120,
-                    render: (_, row: InvoiceSearchItem) => (Number(row.quantity) * Number(row.unitPrice)).toFixed(2)
-                  }
-                ]}
-              />
-
-              <Descriptions bordered size="small" column={2}>
-                <Descriptions.Item label="Sub Total">{Number(invoiceViewTarget.subTotal ?? 0).toFixed(2)}</Descriptions.Item>
-                <Descriptions.Item label="Discount">{Number(invoiceViewTarget.discountTotal ?? 0).toFixed(2)}</Descriptions.Item>
-                <Descriptions.Item label="Tax">{Number(invoiceViewTarget.taxTotal ?? 0).toFixed(2)}</Descriptions.Item>
-                <Descriptions.Item label="Net Total">{Number(invoiceViewTarget.netTotal ?? 0).toFixed(2)}</Descriptions.Item>
-                <Descriptions.Item label="Paid">{Number(invoiceViewTarget.paidTotal ?? 0).toFixed(2)}</Descriptions.Item>
-                <Descriptions.Item label="Due">{Number(invoiceViewTarget.dueTotal ?? 0).toFixed(2)}</Descriptions.Item>
-              </Descriptions>
-
-              {invoiceViewTarget.notes?.trim() ? (
-                <div>
-                  <Typography.Text type="secondary">Notes</Typography.Text>
-                  <div>{invoiceViewTarget.notes}</div>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <Alert type="warning" showIcon message="Invoice details are not available right now." />
-          )}
-        </Space>
-      </Modal>
-
-      <Modal
-        open={Boolean(invoiceReturnTarget)}
-        title={invoiceReturnTarget ? `Request Return Approval - ${invoiceReturnTarget.invoiceNo}` : 'Request Return Approval'}
-        okText="Submit Return Request"
-        okButtonProps={{ danger: true }}
-        confirmLoading={invoiceReturnSubmitting}
-        onOk={submitInvoiceReturn}
-        onCancel={() => {
-          if (invoiceReturnSubmitting) {
-            return;
+              <Typography.Text type="secondary">Loading parts desk summary...</Typography.Text>
+            </Modal>
           }
-          setInvoiceReturnTarget(null);
-          setInvoiceReturnReason('');
-          setInvoiceReturnQtyByItemId({});
-          setInvoiceReturnFeedback(null);
-        }}
-        destroyOnClose
-      >
-        {invoiceReturnTarget ? (
-          <Space direction="vertical" style={{ width: '100%' }}>
-            {invoiceReturnFeedback ? <Alert type={invoiceReturnFeedback.type} showIcon message={invoiceReturnFeedback.message} /> : null}
-            <Typography.Text type="secondary">
-              This creates an admin approval request first. Select one or more bill items and exact return qty. Inventory, accounts, and billing linkage reverse only after approval.
-            </Typography.Text>
-            <Table
-              rowKey="id"
-              size="small"
-              virtual
-              pagination={false}
-              scroll={{ x: 'max-content', y: 320 }}
-              dataSource={invoiceReturnTarget.items ?? []}
-              columns={[
-                {
-                  title: 'Item',
-                  render: (_, row: InvoiceSearchItem) => (
-                    <Space direction="vertical" size={0}>
-                      <Typography.Text strong>{row.part?.code ? `${row.part.code} - ${row.description}` : row.description}</Typography.Text>
-                      <Typography.Text type="secondary">
-                        Sold: {row.quantity} | Already Returned: {Number(row.quantityReturned ?? 0)} | Remaining: {getRemainingInvoiceReturnQty(row)}
-                      </Typography.Text>
-                    </Space>
-                  )
-                },
-                {
-                  title: 'Unit Price',
-                  width: 120,
-                  render: (_, row: InvoiceSearchItem) => Number(row.unitPrice).toFixed(2)
-                },
-                {
-                  title: 'Return Qty',
-                  width: 140,
-                  render: (_, row: InvoiceSearchItem) => {
-                    const remaining = getRemainingInvoiceReturnQty(row);
-                    return (
-                      <InputNumber
-                        min={0}
-                        max={remaining}
-                        disabled={remaining <= 0}
-                        value={invoiceReturnQtyByItemId[row.id] ?? 0}
-                        style={{ width: '100%' }}
-                        onChange={(value) =>
-                          setInvoiceReturnQtyByItemId((prev) => ({
-                            ...prev,
-                            [row.id]: Math.max(0, Math.min(Number(value ?? 0), remaining))
-                          }))
-                        }
-                      />
-                    );
-                  }
-                }
-              ]}
-            />
-            <Input.TextArea
-              rows={3}
-              value={invoiceReturnReason}
-              placeholder="Return reason (minimum 5 characters)"
-              onChange={(event) => setInvoiceReturnReason(event.target.value)}
-            />
-          </Space>
-        ) : null}
-      </Modal>
+        >
+          <LazyServicePartsDeskGivenSummaryModal
+            open={Boolean(partsDeskGivenSummaryTarget)}
+            summary={partsDeskGivenSummaryTarget}
+            onClose={() => setPartsDeskGivenSummaryTarget(null)}
+            onOpenJob={openQueueJobDetails}
+            formatElapsedFrom={formatElapsedFrom}
+          />
+        </Suspense>
+      ) : null}
 
-      <Modal
-        open={platformJobModalOpen}
-        title={
-          selectedPlatformForJob
-            ? `Assign Job Card to ${selectedPlatformForJob.name} (P-${String(selectedPlatformForJob.platformNo).padStart(2, '0')})`
-            : 'Assign Job Card'
-        }
-        okText="Assign and Start Service"
-        confirmLoading={platformJobSubmitting}
-        onOk={assignJobToSelectedPlatform}
-        onCancel={() => {
-          setPlatformJobModalOpen(false);
-          setSelectedPlatformForJob(null);
-          platformJobForm.resetFields();
-        }}
-      >
-        <Form form={platformJobForm} layout="vertical">
-          <Form.Item
-            name="jobId"
-            label="Open Job Card"
-            rules={[{ required: true, message: 'Select a job card to assign' }]}
-          >
-            <Select
-              showSearch
-              optionFilterProp="label"
-              options={startableJobOptions.map((job) => ({
-                ...job,
-                label: `${job.label}${jobsById.get(job.value)?.vehicleRegistrationNo ? ` (${jobsById.get(job.value)?.vehicleRegistrationNo})` : ''}`
-              }))}
-            />
-          </Form.Item>
-        </Form>
-      </Modal>
+      {duplicatePartPrompt ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title="Part Already Added"
+              closable={false}
+              maskClosable={false}
+              keyboard={false}
+              footer={null}
+              onCancel={() => resolveDuplicatePartPrompt(false)}
+              zIndex={2400}
+            >
+              <Typography.Text type="secondary">Loading duplicate part prompt...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceDuplicatePartPromptModal
+            open={Boolean(duplicatePartPrompt)}
+            prompt={duplicatePartPrompt}
+            onResolve={resolveDuplicatePartPrompt}
+          />
+        </Suspense>
+      ) : null}
 
-      <Modal
-        open={queueAssignModalOpen}
-        title={queueAssignJob ? `Assign ${queueAssignJob.jobNo} to Platform` : 'Assign Job Card'}
-        okText="Assign and Start Service"
-        confirmLoading={queueAssignSubmitting}
-        onOk={assignQueueJobToPlatform}
-        onCancel={() => {
-          setQueueAssignModalOpen(false);
-          setQueueAssignJob(null);
-          setQueueAssignPlatformId('');
-          setPlatformAssignSearch('');
-        }}
-        width={820}
-      >
-        {queueAssignJob ? (
-          <Space direction="vertical" size={10} style={{ width: '100%' }}>
-            <Card size="small" style={{ background: '#fff7e6', border: '1px solid #ffd591' }}>
-              <Space direction="vertical" size={2}>
-                <Typography.Text strong>{queueAssignJob.jobNo}</Typography.Text>
-                <Typography.Text type="secondary">Reg: {getServiceVehiclePrimaryIdentity(queueAssignJob)}</Typography.Text>
-                <Typography.Text type="secondary">
-                  Chassis / Engine: {getServiceVehicleSecondaryIdentity(queueAssignJob) || 'N/A'}
-                </Typography.Text>
-              </Space>
-            </Card>
+      {nillInvoiceJob ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={`Generate Nill Bill - ${nillInvoiceJob.jobNo}`}
+              footer={null}
+              onCancel={closeNillInvoiceModal}
+              destroyOnHidden
+            >
+              <Typography.Text type="secondary">Loading nill bill dialog...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceNillInvoiceModal
+            open={Boolean(nillInvoiceJob)}
+            jobNo={nillInvoiceJob.jobNo}
+            reason={nillInvoiceReason}
+            confirmed={nillInvoiceConfirmed}
+            confirmLoading={nillInvoiceSubmitting}
+            onReasonChange={setNillInvoiceReason}
+            onConfirmedChange={setNillInvoiceConfirmed}
+            onSubmit={generateNillInvoiceForJob}
+            onCancel={closeNillInvoiceModal}
+          />
+        </Suspense>
+      ) : null}
 
-            <Input.Search
-              allowClear
-              placeholder="Search platform no, name or mechanic..."
-              value={platformAssignSearch}
-              onChange={(event) => setPlatformAssignSearch(event.target.value)}
-            />
+      {deleteIssuedPrompt ? (
+        <Suspense
+          fallback={
+            <Modal open title="Delete Issued Entry" footer={null} onCancel={closeDeleteIssuedPrompt} destroyOnHidden>
+              <Typography.Text type="secondary">Loading delete dialog...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceIssuedItemDeleteModal
+            open={Boolean(deleteIssuedPrompt)}
+            prompt={deleteIssuedPrompt}
+            submitting={deleteIssuedSubmitting}
+            reason={deleteIssuedReason}
+            onReasonChange={setDeleteIssuedReason}
+            onCancel={closeDeleteIssuedPrompt}
+            onConfirm={confirmDeleteIssuedItem}
+          />
+        </Suspense>
+      ) : null}
 
-            <Row gutter={[10, 10]}>
-              {queueAssignPlatformOptions.length === 0 ? (
-                <Col span={24}>
-                  <Typography.Text type="secondary">No matching available platforms found.</Typography.Text>
-                </Col>
-              ) : (
-                queueAssignPlatformOptions.map((platform) => (
-                  <Col xs={24} sm={12} md={8} key={platform.id}>
-                    <Card
-                      size="small"
-                      hoverable
-                      onClick={() => setQueueAssignPlatformId(platform.id)}
-                      style={{
-                        background: queueAssignPlatformId === platform.id ? '#e6f4ff' : '#f6ffed',
-                        border: `2px solid ${queueAssignPlatformId === platform.id ? '#1677ff' : '#52c41a'}`
-                      }}
-                    >
-                      <Space direction="vertical" size={2}>
-                        <Typography.Text strong>{`P-${String(platform.platformNo).padStart(2, '0')}`}</Typography.Text>
-                        <Typography.Text>{platform.name}</Typography.Text>
-                        <Typography.Text type="secondary">
-                          Mechanic: {platform.assignedMechanic?.fullName ?? 'Unassigned'}
-                        </Typography.Text>
-                      </Space>
-                    </Card>
-                  </Col>
-                ))
-              )}
-            </Row>
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={quickJobModalOpen}
-        title="Create Job Card (Quick)"
-        width={920}
-        okText="Create Job Card"
-        confirmLoading={quickJobSubmitting}
-        onOk={() => quickJobCardForm.submit()}
-        onCancel={() => {
-          setQuickJobModalOpen(false);
-          quickJobCardForm.resetFields();
-          setQuickJobError(null);
-          setQuickLookupOptions([]);
-        }}
-      >
-        <Form
-          form={quickJobCardForm}
-          layout="vertical"
-          onFinish={createQuickJobCard}
-          onFinishFailed={({ errorFields }) => {
-            const firstError = errorFields[0]?.errors?.[0];
-            if (firstError) {
-              message.error(firstError);
-            } else {
-              message.error('Please fill the required fields');
+      {billingReviewJob ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={`Review Bill Before Save & Print - ${billingReviewJob.jobNo}`}
+              width={980}
+              footer={null}
+              onCancel={closeBillingReviewModal}
+              destroyOnHidden
+            >
+              <Typography.Text type="secondary">Loading billing review...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceBillingReviewModal
+            open={Boolean(billingReviewJob)}
+            title={`Review Bill Before Save & Print - ${billingReviewJob.jobNo}`}
+            confirmLoading={Boolean(billingJobId === billingReviewJob.id)}
+            confirmDisabled={
+              !billingReviewConfirmed ||
+              billingReviewRows.length < 1 ||
+              (billingReviewGrandTotal > 0 && !billingReviewPaymentMethod)
             }
-          }}
-          onValuesChange={(changedValues) => {
-            if ('vehicleChassisNo' in changedValues || 'vehicleEngineNo' in changedValues) {
+            jobNo={billingReviewJob.jobNo}
+            jobStatus={billingReviewJob.status}
+            regNumber={getServiceVehiclePrimaryIdentity(billingReviewJob)}
+            chassisEngine={getServiceVehicleSecondaryIdentity(billingReviewJob) || 'N/A'}
+            vehicleModelLabel={formatVehicleModelValue(billingReviewJob.vehicleModel) || 'N/A'}
+            serviceTotal={billingReviewServiceTotal}
+            partsTotal={billingReviewPartsTotal}
+            campaignDiscount={billingCampaignDiscount}
+            grandTotal={billingReviewGrandTotal}
+            issuedLinesCount={billingReviewRows.length}
+            activeCampaignLabel={billingActiveCampaign ? campaignDiscountLabel(billingActiveCampaign) : null}
+            activeCampaignCapAmount={
+              billingActiveCampaign?.maxCapAmount != null ? Number(billingActiveCampaign.maxCapAmount) : null
+            }
+            campaignOptions={billingSelectableCampaigns.map((campaign) => ({
+              value: campaign.id,
+              label: `${campaign.name} — ${campaignDiscountLabel(campaign)}`
+            }))}
+            selectedCampaignId={billingCampaignId}
+            paymentMethod={billingReviewPaymentMethod}
+            rows={billingReviewRows}
+            confirmed={billingReviewConfirmed}
+            onCancel={closeBillingReviewModal}
+            onConfirm={confirmSaveAndPrintBill}
+            onCampaignChange={(value) => setBillingCampaignId(value)}
+            onPaymentMethodChange={(value) => setBillingReviewPaymentMethod(value)}
+            onConfirmedChange={(checked) => setBillingReviewConfirmed(checked)}
+          />
+        </Suspense>
+      ) : null}
+
+      {itemEditModalOpen ? (
+        <Suspense
+          fallback={
+            <Modal open title="Edit Issued Entry" footer={null} onCancel={closeIssuedItemEditor} destroyOnHidden>
+              <Typography.Text type="secondary">Loading item editor...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceIssuedItemEditModal
+            open={itemEditModalOpen}
+            item={editingIssuedItem}
+            form={itemEditForm}
+            submitting={itemEditSubmitting}
+            onSubmit={submitIssuedItemEdit}
+            onCancel={closeIssuedItemEditor}
+          />
+        </Suspense>
+      ) : null}
+
+      {platformJobModalOpen ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={
+                selectedPlatformForJob
+                  ? `Assign Job Card to ${selectedPlatformForJob.name} (P-${String(selectedPlatformForJob.platformNo).padStart(2, '0')})`
+                  : 'Assign Job Card'
+              }
+              footer={null}
+              onCancel={() => {
+                setPlatformJobModalOpen(false);
+                setSelectedPlatformForJob(null);
+                platformJobForm.resetFields();
+              }}
+            >
+              <Typography.Text type="secondary">Loading assignment dialog...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServicePlatformJobAssignModal
+            open={platformJobModalOpen}
+            title={
+              selectedPlatformForJob
+                ? `Assign Job Card to ${selectedPlatformForJob.name} (P-${String(selectedPlatformForJob.platformNo).padStart(2, '0')})`
+                : 'Assign Job Card'
+            }
+            form={platformJobForm}
+            confirmLoading={platformJobSubmitting}
+            jobOptions={platformJobSelectOptions}
+            onSubmit={assignJobToSelectedPlatform}
+            onCancel={() => {
+              setPlatformJobModalOpen(false);
+              setSelectedPlatformForJob(null);
+              platformJobForm.resetFields();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {queueAssignModalOpen ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={queueAssignJob ? `Assign ${queueAssignJob.jobNo} to Platform` : 'Assign Job Card'}
+              footer={null}
+              onCancel={() => {
+                setQueueAssignModalOpen(false);
+                setQueueAssignJob(null);
+                setQueueAssignPlatformId('');
+                setPlatformAssignSearch('');
+              }}
+            >
+              <Typography.Text type="secondary">Loading platform assignment...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceQueueAssignModal
+            open={queueAssignModalOpen}
+            title={queueAssignJob ? `Assign ${queueAssignJob.jobNo} to Platform` : 'Assign Job Card'}
+            confirmLoading={queueAssignSubmitting}
+            job={
+              queueAssignJob
+                ? {
+                    jobNo: queueAssignJob.jobNo,
+                    primaryIdentity: getServiceVehiclePrimaryIdentity(queueAssignJob),
+                    secondaryIdentity: getServiceVehicleSecondaryIdentity(queueAssignJob) || 'N/A'
+                  }
+                : null
+            }
+            searchValue={platformAssignSearch}
+            selectedPlatformId={queueAssignPlatformId}
+            platforms={queueAssignPlatformCards}
+            onSearchChange={setPlatformAssignSearch}
+            onSelectPlatform={setQueueAssignPlatformId}
+            onSubmit={assignQueueJobToPlatform}
+            onCancel={() => {
+              setQueueAssignModalOpen(false);
+              setQueueAssignJob(null);
+              setQueueAssignPlatformId('');
+              setPlatformAssignSearch('');
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {quickJobModalOpen ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title="Create Job Card (Quick)"
+              width={920}
+              footer={null}
+              onCancel={() => {
+                setQuickJobModalOpen(false);
+                quickJobCardForm.resetFields();
+                setQuickJobError(null);
+                setQuickLookupOptions([]);
+              }}
+            >
+              <Typography.Text type="secondary">Loading quick job card...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceQuickJobCardModal
+            open={quickJobModalOpen}
+            form={quickJobCardForm}
+            confirmLoading={quickJobSubmitting}
+            error={quickJobError}
+            lookupLoading={quickLookupLoading}
+            lookupOptions={quickLookupSelectOptions}
+            serviceTypeOptions={serviceTypeOptions}
+            vehicleModelOptions={VEHICLE_MODEL_OPTIONS}
+            requiresCnic={quickJobRequiresCnic}
+            onSubmit={createQuickJobCard}
+            onCancel={() => {
+              setQuickJobModalOpen(false);
+              quickJobCardForm.resetFields();
+              setQuickJobError(null);
+              setQuickLookupOptions([]);
+            }}
+            onLookupSearch={handleQuickCustomerLookupSearch}
+            onLookupChange={(value) => {
+              if (!value) {
+                quickJobCardForm.setFieldsValue({
+                  customerId: undefined,
+                  customerCnic: undefined,
+                  odometerKm: undefined
+                });
+                return;
+              }
+              applyQuickLookup(String(value));
+            }}
+            onVehicleIdentityChange={() => {
               setQuickJobError(null);
               quickJobCardForm.setFields([
                 { name: 'vehicleChassisNo', errors: [] },
                 { name: 'vehicleEngineNo', errors: [] }
               ]);
-            }
-          }}
-        >
-          {quickJobError ? (
-            <Alert type="error" showIcon message={quickJobError} style={{ marginBottom: 12 }} />
-          ) : null}
-          <Form.Item name="customerId" hidden>
-            <Input />
-          </Form.Item>
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-          <Row gutter={12}>
-            <Col span={16}>
-              <Form.Item
-                name="lookupJobId"
-                label="Find Existing Customer / Vehicle (Reg, Chassis, Engine, Name)"
-                tooltip="Optional: search previous jobs to auto-fill customer and vehicle details."
-              >
-                <Select
-                  showSearch
-                  allowClear
-                  filterOption={false}
-                  optionFilterProp="label"
-                  loading={quickLookupLoading}
-                  onSearch={handleQuickCustomerLookupSearch}
-                  onChange={(value) => {
-                    if (!value) {
-                      quickJobCardForm.setFieldsValue({ customerId: undefined });
-                      return;
-                    }
-                    applyQuickLookup(String(value));
-                  }}
-                  options={quickLookupOptions.map((option) => ({
-                    value: option.jobId,
-                    label: `Reg: ${option.vehicleRegistrationNo ?? '-'} | Chassis: ${option.vehicleChassisNo ?? '-'} | Engine: ${option.vehicleEngineNo ?? '-'} | ${option.customerName}`
-                  }))}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item
-                name="serviceTypeId"
-                label="Service Type"
-                rules={[{ required: true, message: 'Service Type is required' }]}
-              >
-                <Select showSearch optionFilterProp="label" options={serviceTypeOptions} />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item
-                name="vehicleRegistrationNo"
-                label="Reg No."
-                rules={[{ required: true, message: 'Reg No. is required' }]}
-              >
-                <Input placeholder="LEA-1234" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="vehicleModel"
-                label="Vehicle Model"
-                rules={[{ required: true, message: 'Vehicle Model is required' }]}
-              >
-                <Select showSearch optionFilterProp="label" options={VEHICLE_MODEL_OPTIONS} />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item
-                name="customerName"
-                label="Cust Name"
-                rules={[{ required: true, message: 'Customer Name is required' }]}
-              >
-                <Input placeholder="Customer full name" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="customerPhone"
-                label="Contact Number"
-                rules={[
-                  { required: true, message: 'Contact Number is required' },
-                  { pattern: CUSTOMER_PHONE_REGEX, message: CUSTOMER_PHONE_MESSAGE }
-                ]}
-              >
-                <Input
-                  maxLength={12}
-                  placeholder="0301-2345678"
-                  onChange={(event) => {
-                    quickJobCardForm.setFieldsValue({
-                      customerPhone: formatCustomerPhoneInput(event.target.value)
-                    });
-                  }}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={12}>
-            <Col span={8}>
-              <Form.Item
-                name="vehicleChassisNo"
-                label="Chassis Number"
-                rules={[{ required: true, message: 'Chassis Number is required' }]}
-              >
-                <Input />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item
-                name="vehicleEngineNo"
-                label="Engine Number"
-                rules={[{ required: true, message: 'Engine Number is required' }]}
-              >
-                <Input />
-              </Form.Item>
-            </Col>
-            <Col span={8}>
-              <Form.Item
-                name="odometerKm"
-                label="Odometer KM"
-                rules={[{ required: true, message: 'Odometer KM is required' }]}
-              >
-                <InputNumber min={0} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="vehicleMake" label="Vehicle Make">
-                <Input placeholder="Honda" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="customerNotes"
-                label="Customer Notes"
-                rules={[{ required: true, message: 'Customer Notes are required' }]}
-              >
-                <Input placeholder="Complaint / required work..." />
-              </Form.Item>
-            </Col>
-          </Row>
-        </Form>
-      </Modal>
-
-      <Modal
-        open={queueJobDetailsOpen}
-        title={detailedQueueJob ? `Job Card ${detailedQueueJob.jobNo}` : 'Job Details'}
-        width={860}
-        footer={null}
-        onCancel={() => {
-          setQueueJobDetailsOpen(false);
-          setSelectedQueueJobId(null);
-        }}
-      >
-        {detailedQueueJob ? (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                  <Descriptions bordered size="small" column={2}>
-                    <Descriptions.Item label="Status">
-                      <Tag color={detailedQueueJob.status === 'WAITING_BILL' ? 'gold' : detailedQueueJob.status === 'INSPECTION' ? 'cyan' : 'blue'}>
-                        {detailedQueueJob.status}
-                      </Tag>
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Reg Number">{getServiceVehiclePrimaryIdentity(detailedQueueJob)}</Descriptions.Item>
-                    <Descriptions.Item label="Customer Notes" span={2}>
-                      {detailedQueueJob.customerNotes || 'No customer notes'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Opened At">
-                      {dayjs(detailedQueueJob.openedAt).format('YYYY-MM-DD HH:mm:ss')}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="In Shop">{formatElapsedFrom(detailedQueueJob.openedAt)}</Descriptions.Item>
-                    <Descriptions.Item label="Vehicle Reg">{detailedQueueJob.vehicleRegistrationNo || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Vehicle">
-                      {detailedQueueJob.vehicleType || 'N/A'} {detailedQueueJob.vehicleMake ?? ''} {detailedQueueJob.vehicleModel ?? ''}
-                    </Descriptions.Item>
-              <Descriptions.Item label="Chassis No">{detailedQueueJob.vehicleChassisNo || 'N/A'}</Descriptions.Item>
-              <Descriptions.Item label="Engine No">{detailedQueueJob.vehicleEngineNo || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Date of Purchase">
-                      {detailedQueueJob.vehiclePurchaseDate
-                        ? dayjs(detailedQueueJob.vehiclePurchaseDate).format('YYYY-MM-DD')
-                        : 'N/A'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Unassigned Time">{getJobTimeBreakdown(detailedQueueJob).unassigned}</Descriptions.Item>
-                    <Descriptions.Item label="On Lift Time">{getJobTimeBreakdown(detailedQueueJob).onLift}</Descriptions.Item>
-                    <Descriptions.Item label="Inspection Time">{getJobTimeBreakdown(detailedQueueJob).inspection}</Descriptions.Item>
-              <Descriptions.Item label="Previous Platform">
-                {detailedQueueJob.previousPlatform
-                  ? `P-${String(detailedQueueJob.previousPlatform.platformNo).padStart(2, '0')} ${detailedQueueJob.previousPlatform.name}`
-                  : 'Not Recorded'}
-              </Descriptions.Item>
-              <Descriptions.Item label="Waiting Bill Time">
-                {detailedQueueJob.inspectionDoneAt
-                  ? formatElapsedFrom(detailedQueueJob.inspectionDoneAt)
-                  : detailedQueueJob.status === 'WAITING_BILL'
-                    ? formatElapsedFrom(detailedQueueJob.inspectionAt)
-                    : 'Not Waiting'}
-              </Descriptions.Item>
-                  <Descriptions.Item label="Bill Total">{queueJobGrandTotal.toFixed(2)}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Given (Qty)">{queueJobPartsIssuedQty}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Requested (Qty)">{queueJobPartsRequestedQty}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Return Pending (Qty)">{queueJobPartsReturnPendingQty}</Descriptions.Item>
-                  <Descriptions.Item label="Services (Qty)">{queueJobLaborQty}</Descriptions.Item>
-                </Descriptions>
-
-                {hasOutstandingPartsDeskLines(detailedQueueJob) ? (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    message="Parts Desk still has pending work on this bike"
-                    description="Requested parts must be given, and return-pending parts must be verified by Parts Desk before billing."
-                  />
-                ) : detailedQueueJob.status === 'WAITING_BILL' ? (
-                  <Alert
-                    type="info"
-                    showIcon
-                    message="Billing handoff is with Parts Desk"
-                    description="Save Bill & Print and Nill Bill are handled from the Parts Desk billing queue. Parts/services editing is locked in waiting-bill stage until System Admin sends the bike back to the previous platform."
-                  />
-                ) : null}
-
-                <Card size="small" style={{ background: '#fafafa', border: '1px solid #d9d9d9' }}>
-                  <Space size={24} wrap>
-                    <Typography.Text>Service Total: <Typography.Text strong>{queueJobLaborTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                    <Typography.Text>Parts Total: <Typography.Text strong>{queueJobPartsTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                    <Typography.Text>Bill Total: <Typography.Text strong>{queueJobGrandTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                  </Space>
-                </Card>
-
-            <Space wrap>
-              <Dropdown
-                menu={{
-                  items: buildServiceJobPrintMenuItems(detailedQueueJob),
-                  onClick: ({ key }) => handleServiceJobPrintMenuClick(detailedQueueJob, String(key))
-                }}
-                trigger={['click']}
-              >
-                <Button>Print</Button>
-              </Dropdown>
-              {detailedQueueJob.status === 'IN_PROGRESS' ? (
-                <Button onClick={() => transferJobToInspection(detailedQueueJob)} loading={inspectionTransferJobId === detailedQueueJob.id}>
-                  Move to Inspection
-                </Button>
-              ) : null}
-              {isSystemAdmin && (detailedQueueJob.status === 'INSPECTION' || detailedQueueJob.status === 'WAITING_BILL') && !detailedQueueJob.sale ? (
-                <Button onClick={() => returnJobToPreviousPlatform(detailedQueueJob)}>
-                  Back to Previous Platform
-                </Button>
-              ) : null}
-              {detailedQueueJob.status === 'INSPECTION' ? (
-                <Button onClick={() => markInspectionDone(detailedQueueJob)} loading={inspectionDoneJobId === detailedQueueJob.id}>
-                  Inspection Done
-                </Button>
-              ) : null}
-              {canManagePartsDesk && !detailedQueueJob.sale?.id && detailedQueueJob.status === 'WAITING_BILL' ? (
-                <Button onClick={() => openPartsDeskBillingQueue({ closeQueueDetails: true })}>Open Parts Desk</Button>
-              ) : null}
-            </Space>
-
-            <Table
-              size="small"
-              virtual
-              pagination={false}
-              rowKey="id"
-              scroll={{ x: 'max-content', y: 360 }}
-              dataSource={queueJobIssuedItems}
-              locale={{ emptyText: 'No issued items yet' }}
-              columns={[
-                {
-                  title: 'Type',
-                  render: (_, row) => (row.itemType === 'PART' ? <Tag color="geekblue">PART</Tag> : <Tag color="gold">SERVICE</Tag>)
-                },
-                { title: 'Code', render: (_, row) => (row.itemType === 'PART' ? row.part?.code || '-' : '-') },
-                {
-                  title: 'Item',
-                  render: (_, row) => (row.itemType === 'PART' ? row.part?.name || row.description : row.description)
-                },
-                {
-                  title: 'Desk Status',
-                  render: (_, row) =>
-                    row.itemType === 'PART' ? getFulfillmentStatusTag(getPartFulfillmentStatus(row)) : <Tag color="blue">READY</Tag>
-                },
-                { title: 'Unit Price', render: (_, row) => Number(row.unitPrice).toFixed(2) },
-                { title: 'Qty', render: (_, row) => Number(row.quantity).toFixed(2) },
-                {
-                  title: 'Warranty',
-                  render: (_, row) =>
-                    row.warrantySelected && Number(row.warrantyMonths ?? 0) > 0
-                      ? `Yes (${row.warrantyProvider ?? '-'}${row.warrantyReason ? ` | ${row.warrantyReason}` : ''})`
-                      : 'No'
-                },
-                {
-                  title: 'Desk Notes',
-                  render: (_, row) => row.partsDeskNotes || '-'
-                },
-                { title: 'Line Total', render: (_, row) => Number(row.lineTotal).toFixed(2) },
-                ...(canEditDetailedQueueItems
-                  ? [
-                      {
-                        title: 'Actions',
-                        render: (_: unknown, row: NonNullable<Job['items']>[number]) => (
-                          <Space size={6}>
-                            <Button
-                              size="small"
-                              disabled={isReturnPendingPartLine(row)}
-                              onClick={() => openIssuedItemEditor(detailedQueueJob, row)}
-                            >
-                              Edit
-                            </Button>
-                            <Button
-                              size="small"
-                              danger
-                              disabled={isReturnPendingPartLine(row)}
-                              onClick={() => deleteIssuedItem(detailedQueueJob, row)}
-                            >
-                              Delete
-                            </Button>
-                          </Space>
-                        )
-                      }
-                    ]
-                  : [])
-              ]}
-            />
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={platformDetailsOpen}
-        title={
-          selectedPlatformForDetails
-            ? `Platform ${selectedPlatformForDetails.name} (P-${String(selectedPlatformForDetails.platformNo).padStart(2, '0')})`
-            : 'Platform Details'
-        }
-        width={960}
-        footer={null}
-        styles={{ body: { maxHeight: '74vh', overflowY: 'auto' } }}
-        onCancel={() => {
-          setPlatformDetailsOpen(false);
-          setSelectedPlatformForDetails(null);
-          setShowPlatformExtendedDetails(false);
-        }}
-      >
-        {selectedPlatformForDetails ? (
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Descriptions bordered size="small" column={2}>
-              <Descriptions.Item label="Platform Status">{selectedPlatformForDetails.status}</Descriptions.Item>
-              <Descriptions.Item label="Assigned Mechanic">
-                {selectedPlatformForDetails.assignedMechanic?.fullName || 'Unassigned'}
-              </Descriptions.Item>
-              <Descriptions.Item label="Current Job Card">
-                {selectedPlatformForDetails.activeJob?.jobNo || 'No active job'}
-              </Descriptions.Item>
-              <Descriptions.Item label="Reg Number">
-                {getServiceVehiclePrimaryIdentity(detailedPlatformJob ?? selectedPlatformForDetails.activeJob)}
-              </Descriptions.Item>
-            </Descriptions>
-
-            {detailedPlatformJob ? (
-              <>
-                <Descriptions bordered size="small" column={2}>
-                  <Descriptions.Item label="Job Status">{detailedPlatformJob.status}</Descriptions.Item>
-                  <Descriptions.Item label="In Shop">{formatElapsedFrom(detailedPlatformJob.openedAt)}</Descriptions.Item>
-                  <Descriptions.Item label="Customer Notes" span={2}>
-                    {detailedPlatformJob.customerNotes || 'No customer notes'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Vehicle">
-                    {detailedPlatformJob.vehicleRegistrationNo || 'N/A'} / {detailedPlatformJob.vehicleModel || 'N/A'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Chassis / Engine">
-                    {detailedPlatformJob.vehicleChassisNo || 'N/A'} / {detailedPlatformJob.vehicleEngineNo || 'N/A'}
-                  </Descriptions.Item>
-                  <Descriptions.Item label="Service Items (Lines)">{detailedLaborItems.length}</Descriptions.Item>
-                  <Descriptions.Item label="Service Items (Qty)">{detailedLaborQty}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Given (Lines)">{detailedGivenPartItems.length}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Given (Qty)">{detailedPartsIssuedQty}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Requested (Lines)">{detailedRequestedPartItems.length}</Descriptions.Item>
-                  <Descriptions.Item label="Parts Requested (Qty)">{detailedPartsRequestedQty}</Descriptions.Item>
-                  <Descriptions.Item label="Return Pending (Lines)">{detailedReturnPendingPartItems.length}</Descriptions.Item>
-                  <Descriptions.Item label="Return Pending (Qty)">{detailedPartsReturnPendingQty}</Descriptions.Item>
-                  <Descriptions.Item label="Bill Total">{detailedPlatformGrandTotal.toFixed(2)}</Descriptions.Item>
-                </Descriptions>
-
-                {hasOutstandingPartsDeskLines(detailedPlatformJob) ? (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    message="Parts Desk still has pending work on this bike"
-                    description="Requested parts must be given, and return-pending parts must be verified by Parts Desk before billing."
-                  />
-                ) : detailedPlatformJob.status === 'WAITING_BILL' ? (
-                  <Alert
-                    type="info"
-                    showIcon
-                    message="Billing handoff is with Parts Desk"
-                    description="Save Bill & Print and Nill Bill are handled from the Parts Desk billing queue. If anything must be edited, send the bike back to the previous platform first. Given/return checks still stay with Parts Desk."
-                  />
-                ) : null}
-
-                <Space style={{ justifyContent: 'space-between', width: '100%' }}>
-                  <Typography.Text type="secondary">
-                    Opened: {dayjs(detailedPlatformJob.openedAt).format('YYYY-MM-DD HH:mm:ss')}
-                  </Typography.Text>
-                  <Button type="link" onClick={() => setShowPlatformExtendedDetails((value) => !value)}>
-                    {showPlatformExtendedDetails ? 'Hide full vehicle details' : 'Show full vehicle details'}
-                  </Button>
-                </Space>
-
-                {showPlatformExtendedDetails ? (
-                  <Descriptions bordered size="small" column={2}>
-                    <Descriptions.Item label="In Shop">{formatElapsedFrom(detailedPlatformJob.openedAt)}</Descriptions.Item>
-                    <Descriptions.Item label="Vehicle Type">{detailedPlatformJob.vehicleType || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Vehicle Make">{detailedPlatformJob.vehicleMake || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Vehicle Year">{detailedPlatformJob.vehicleYear || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Date of Purchase">
-                      {detailedPlatformJob.vehiclePurchaseDate
-                        ? dayjs(detailedPlatformJob.vehiclePurchaseDate).format('YYYY-MM-DD')
-                        : 'N/A'}
-                    </Descriptions.Item>
-                    <Descriptions.Item label="Odometer Km">{detailedPlatformJob.odometerKm ?? 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Fuel Level">{detailedPlatformJob.fuelLevel || 'N/A'}</Descriptions.Item>
-                    <Descriptions.Item label="Unassigned Time">{getJobTimeBreakdown(detailedPlatformJob).unassigned}</Descriptions.Item>
-                    <Descriptions.Item label="On Lift Time">{getJobTimeBreakdown(detailedPlatformJob).onLift}</Descriptions.Item>
-                    <Descriptions.Item label="Inspection Time">{getJobTimeBreakdown(detailedPlatformJob).inspection}</Descriptions.Item>
-                    <Descriptions.Item label="Waiting Bill Time">
-                      {detailedPlatformJob.inspectionDoneAt
-                        ? formatElapsedFrom(detailedPlatformJob.inspectionDoneAt)
-                        : detailedPlatformJob.status === 'WAITING_BILL'
-                          ? formatElapsedFrom(detailedPlatformJob.inspectionAt)
-                          : 'Not Waiting'}
-                    </Descriptions.Item>
-                  </Descriptions>
-                ) : null}
-
-                <Card size="small" style={{ background: '#fafafa', border: '1px solid #d9d9d9' }}>
-                  <Space size={24} wrap>
-                    <Typography.Text>Service Total: <Typography.Text strong>{detailedPlatformLaborTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                    <Typography.Text>Parts Total: <Typography.Text strong>{detailedPlatformPartsTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                    <Typography.Text>Bill Total: <Typography.Text strong>{detailedPlatformGrandTotal.toFixed(2)}</Typography.Text></Typography.Text>
-                  </Space>
-                </Card>
-
-                <Space wrap>
-                  <Dropdown
-                    menu={{
-                      items: buildServiceJobPrintMenuItems(detailedPlatformJob),
-                      onClick: ({ key }) => handleServiceJobPrintMenuClick(detailedPlatformJob, String(key))
-                    }}
-                    trigger={['click']}
-                  >
-                    <Button>Print</Button>
-                  </Dropdown>
-                  {detailedPlatformJob.status === 'IN_PROGRESS' ? (
-                    <Button
-                      onClick={transferActivePlatformJobToInspection}
-                      loading={inspectionTransferJobId === detailedPlatformJob.id}
-                    >
-                      Move to Inspection
-                    </Button>
-                  ) : null}
-                  {detailedPlatformJob.status === 'INSPECTION' ? (
-                    <Button
-                      onClick={() => markInspectionDone(detailedPlatformJob)}
-                      loading={inspectionDoneJobId === detailedPlatformJob.id}
-                    >
-                      Inspection Done
-                    </Button>
-                  ) : null}
-                  {canManagePartsDesk && !detailedPlatformJob.sale?.id && detailedPlatformJob.status === 'WAITING_BILL' ? (
-                    <Button onClick={() => openPartsDeskBillingQueue({ closePlatformDetails: true })}>Open Parts Desk</Button>
-                  ) : null}
-                </Space>
-
-                {detailedPlatformJob.status === 'IN_PROGRESS' || detailedPlatformJob.status === 'OPEN' ? (
-                  <Card size="small" title={`Issue Parts/Services to ${detailedPlatformJob.jobNo}`}>
-                    <Form form={platformIssueForm} layout="vertical" onFinish={submitCombinedPlatformIssue}>
-                      <Form.Item name="itemKey" label="Service / Part (Search)" rules={[{ required: true }]}>
-                        <Select
-                          ref={platformIssueSearchRef}
-                          showSearch
-                          autoFocus
-                          optionFilterProp="label"
-                          options={platformIssueCatalogOptions}
-                          onChange={(value) => {
-                            const nextOption = platformIssueCatalogOptions.find((option) => option.value === value);
-                            platformIssueForm.setFieldsValue({
-                              description: nextOption?.kind === 'SERVICE' ? nextOption.name : undefined,
-                              unitPrice: getChargeableIssueUnitPrice(nextOption, false),
-                              quantity: Number(platformIssueForm.getFieldValue('quantity') ?? 1) || 1,
-                              warrantySelected: false,
-                              warrantyProvider: undefined,
-                              warrantyReason: undefined,
-                              vehicleChassisNo: undefined,
-                              vehicleEngineNo: undefined,
-                              vehiclePurchaseDate: undefined
-                            });
-                          }}
-                        />
-                      </Form.Item>
-                      {selectedPlatformIssuePart ? (
-                        <Space wrap size={8} style={{ marginTop: -4, marginBottom: 12 }}>
-                          <Tag color={getPartAvailableQuantity(selectedPlatformIssuePart.id) > 0 ? 'green' : 'red'}>
-                            Available {getPartAvailableQuantity(selectedPlatformIssuePart.id)}
-                          </Tag>
-                          <Tag color="blue">On Hand {Number(selectedPlatformIssuePart.stockQuantity ?? 0)}</Tag>
-                          <Tag color={Number(selectedPlatformIssuePart.reservedQuantity ?? 0) > 0 ? 'gold' : 'default'}>
-                            Reserved {Number(selectedPlatformIssuePart.reservedQuantity ?? 0)}
-                          </Tag>
-                        </Space>
-                      ) : null}
-                      {selectedPlatformIssueOption?.kind === 'PART' ? (
-                        <Alert
-                          type="info"
-                          showIcon
-                          style={{ marginBottom: 12 }}
-                          message="This part will be requested from Parts Desk"
-                          description="Stock leaves only after Parts Desk clicks GIVE. Billing will include only GIVEN part lines."
-                        />
-                      ) : null}
-
-                      {selectedPlatformIssueOption?.kind === 'SERVICE' ? (
-                        <Form.Item
-                          name="description"
-                          label="Service Description"
-                          rules={[{ required: true, message: 'Enter service description' }]}
-                        >
-                          <Input placeholder="Oil change, tuning, brake adjustment..." />
-                        </Form.Item>
-                      ) : null}
-
-                      {selectedPlatformIssueOption ? (
-                        <>
-                          <Form.Item
-                            name="warrantySelected"
-                            valuePropName="checked"
-                            tooltip="Tick only when this issued line should carry warranty."
-                          >
-                            <Checkbox disabled={!selectedPlatformIssueSupportsWarranty}>Warranty for this issued line</Checkbox>
-                          </Form.Item>
-                          {!selectedPlatformIssueSupportsWarranty && selectedPlatformIssueOption.kind === 'PART' ? (
-                            <Typography.Text type="secondary">
-                              Warranty is disabled for this part in inventory master. Enable `Warranty Applicable` in Part setup.
-                            </Typography.Text>
-                          ) : null}
-                          {platformIssueWarrantySelected ? (
-                            <Row gutter={8}>
-                              <Col span={10}>
-                                <Form.Item
-                                  name="warrantyProvider"
-                                  label="Warranty Provider"
-                                  rules={[{ required: true, message: 'Select provider' }]}
-                                >
-                                  <Select options={warrantyProviderOptions} />
-                                </Form.Item>
-                              </Col>
-                              <Col span={14}>
-                                <Form.Item name="warrantyReason" label="Reason">
-                                  <Input placeholder="Optional warranty note..." />
-                                </Form.Item>
-                              </Col>
-                            </Row>
-                          ) : null}
-                          {needsPlatformIssueWarrantyVerificationInputs ? (
-                            <Row gutter={8}>
-                              <Col span={8}>
-                                <Form.Item
-                                  name="vehicleChassisNo"
-                                  label="Chassis No (for warranty)"
-                                  rules={[{ required: true, message: 'Chassis Number is required for warranty' }]}
-                                >
-                                  <Input placeholder="Required for warranty" />
-                                </Form.Item>
-                              </Col>
-                              <Col span={8}>
-                                <Form.Item
-                                  name="vehicleEngineNo"
-                                  label="Engine No (for warranty)"
-                                  rules={[{ required: true, message: 'Engine Number is required for warranty' }]}
-                                >
-                                  <Input placeholder="Required for warranty" />
-                                </Form.Item>
-                              </Col>
-                              <Col span={8}>
-                                <Form.Item
-                                  name="vehiclePurchaseDate"
-                                  label="Purchase Date (for warranty)"
-                                  rules={[{ required: true, message: 'Date of Purchase is required for warranty' }]}
-                                >
-                                  <Input type="date" max={getTodayInputValue()} />
-                                </Form.Item>
-                              </Col>
-                            </Row>
-                          ) : null}
-                        </>
-                      ) : null}
-
-                      <Row gutter={8}>
-                        <Col span={12}>
-                          <Form.Item name="unitPrice" label="Unit Price" rules={[{ required: true }]}>
-                                <InputNumber
-                                  min={0}
-                                  style={{ width: '100%' }}
-                                  disabled={Boolean(selectedPlatformIssueOption && platformIssueWarrantySelected)}
-                                />
-                              </Form.Item>
-                        </Col>
-                        <Col span={12}>
-                          <Form.Item name="quantity" label="Qty" initialValue={1} rules={[{ required: true }]}>
-                            <InputNumber min={1} style={{ width: '100%' }} />
-                          </Form.Item>
-                        </Col>
-                      </Row>
-                      <Button type="primary" htmlType="submit" loading={platformActionSubmitting} block>
-                        {selectedPlatformIssueOption?.kind === 'PART' ? 'Request Part from Parts Desk' : 'Add Service Entry'}
-                      </Button>
-                    </Form>
-                  </Card>
-                ) : (
-                  <Alert
-                    type="info"
-                    showIcon
-                    message="This job is no longer in platform-work stage."
-                    description={
-                      detailedPlatformJob.status === 'WAITING_BILL'
-                        ? 'Waiting-bill jobs are read-only here. Send the bike back to the previous platform to edit it, and keep all GIVE/RETURN verification with Parts Desk.'
-                        : 'Parts/services entry is locked in inspection/completed states.'
-                    }
-                  />
-                )}
-
-                <Table
-                  size="small"
-                  virtual
-                  pagination={false}
-                  rowKey="id"
-                  scroll={{ x: 'max-content', y: 360 }}
-                  dataSource={detailedIssuedItems}
-                  locale={{ emptyText: 'No issued items yet' }}
-                  columns={[
-                    {
-                      title: 'Type',
-                      render: (_, row) => (row.itemType === 'PART' ? <Tag color="geekblue">PART</Tag> : <Tag color="gold">SERVICE</Tag>)
-                    },
-                    {
-                      title: 'Code',
-                      render: (_, row) => (row.itemType === 'PART' ? row.part?.code || '-' : '-')
-                    },
-                    {
-                      title: 'Description',
-                      render: (_, row) => row.itemType === 'PART' ? row.part?.name || row.description : row.description
-                    },
-                    {
-                      title: 'Desk Status',
-                      render: (_, row) =>
-                        row.itemType === 'PART' ? getFulfillmentStatusTag(getPartFulfillmentStatus(row)) : <Tag color="blue">READY</Tag>
-                    },
-                    {
-                      title: 'Unit Price',
-                      render: (_, row) => Number(row.unitPrice).toFixed(2)
-                    },
-                    {
-                      title: 'Qty',
-                      render: (_, row) => Number(row.quantity).toFixed(2)
-                    },
-                    {
-                      title: 'Warranty',
-                      render: (_, row) =>
-                        row.warrantySelected && Number(row.warrantyMonths ?? 0) > 0
-                          ? `Yes (${row.warrantyProvider ?? '-'}${row.warrantyReason ? ` | ${row.warrantyReason}` : ''})`
-                          : 'No'
-                    },
-                    {
-                      title: 'Line Total',
-                      render: (_, row) => Number(row.lineTotal).toFixed(2)
-                    },
-                    {
-                      title: 'Desk Notes',
-                      render: (_, row) => row.partsDeskNotes || '-'
-                    },
-                    ...(canEditDetailedPlatformItems
-                      ? [
-                          {
-                            title: 'Actions',
-                            render: (_: unknown, row: NonNullable<Job['items']>[number]) => (
-                              <Space size={6}>
-                                <Button
-                                  size="small"
-                                  disabled={isReturnPendingPartLine(row)}
-                                  onClick={() => openIssuedItemEditor(detailedPlatformJob, row)}
-                                >
-                                  Edit
-                                </Button>
-                                <Button
-                                  size="small"
-                                  danger
-                                  disabled={isReturnPendingPartLine(row)}
-                                  onClick={() => deleteIssuedItem(detailedPlatformJob, row)}
-                                >
-                                  Delete
-                                </Button>
-                              </Space>
-                            )
-                          }
-                        ]
-                      : [])
-                  ]}
-                />
-
-              </>
-            ) : (
-              <Typography.Text type="secondary">
-                No active job details on this platform right now.
-              </Typography.Text>
-            )}
-          </Space>
-        ) : null}
-      </Modal>
-
-      <Modal
-        open={campaignModalOpen}
-        title={editingCampaign ? `Edit Campaign — ${editingCampaign.name}` : 'New Campaign'}
-        okText={editingCampaign ? 'Save Changes' : 'Create Campaign'}
-        confirmLoading={campaignModalSubmitting}
-        onOk={submitCampaignForm}
-        onCancel={closeCampaignModal}
-        destroyOnClose
-        width={600}
-      >
-        <Form form={campaignForm} layout="vertical" preserve={false}>
-          <Form.Item name="name" label="Campaign Name" rules={[{ required: true, min: 2, max: 120, message: 'Name is required (2–120 chars)' }]}>
-            <Input placeholder="e.g. Eid Discount, Summer Service Special" />
-          </Form.Item>
-          <Form.Item name="description" label="Description (optional)">
-            <Input.TextArea rows={2} placeholder="Brief description shown to billing staff" />
-          </Form.Item>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="discountType" label="Discount Type" rules={[{ required: true, message: 'Select a discount type' }]}>
-                <Select
-                  placeholder="Select type"
-                  options={[
-                    { value: 'FLAT_PERCENT', label: 'Flat % off entire bill' },
-                    { value: 'LABOUR_PERCENT', label: '% off labour only' },
-                    { value: 'PARTS_PERCENT', label: '% off parts only' },
-                    { value: 'FREE_SERVICE', label: '100% free labour (Free Service)' }
-                  ]}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="discountValue"
-                label="Discount %"
-                rules={[{ required: true, type: 'number', min: 0, max: 100, message: 'Enter 0–100' }]}
-                tooltip="For Free Service type this is ignored (always 100%)"
-              >
-                <InputNumber min={0} max={100} step={5} style={{ width: '100%' }} addonAfter="%" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item name="serviceTypeId" label="Limit to Service Type (optional)" tooltip="Leave blank to apply to all jobs">
-            <Select
-              allowClear
-              placeholder="All service types"
-              options={types.map((t) => ({ value: t.id, label: t.name }))}
-            />
-          </Form.Item>
-          <Form.Item
-            name="maxCapAmount"
-            label="Maximum Discount Cap (optional)"
-            tooltip="Total discount will be capped at this amount. Leave blank for no cap."
-          >
-            <InputNumber min={0} step={100} style={{ width: '100%' }} placeholder="e.g. 500 — leave blank for unlimited" addonBefore="PKR" />
-          </Form.Item>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item name="startsAt" label="Starts At (optional)">
-                <Input type="datetime-local" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item name="endsAt" label="Ends At (optional)">
-                <Input type="datetime-local" />
-              </Form.Item>
-            </Col>
-          </Row>
-        </Form>
-      </Modal>
-
-      {/* Campaign Review Modal — System Admin approve/reject */}
-      <Modal
-        open={campaignReviewModalOpen}
-        title={`Review Campaign — ${campaignReviewTarget?.name ?? ''}`}
-        onCancel={() => {
-          setCampaignReviewModalOpen(false);
-          setCampaignReviewTarget(null);
-          setCampaignReviewNotes('');
-        }}
-        footer={
-          <Space>
-            <Button
-              onClick={() => {
-                setCampaignReviewModalOpen(false);
-                setCampaignReviewTarget(null);
-                setCampaignReviewNotes('');
+      {platformDetailsOpen && selectedPlatformForDetails ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={`Platform ${selectedPlatformForDetails.name} (P-${String(selectedPlatformForDetails.platformNo).padStart(2, '0')})`}
+              width={960}
+              footer={null}
+              onCancel={() => {
+                setPlatformDetailsOpen(false);
+                setSelectedPlatformForDetails(null);
               }}
+              destroyOnHidden
             >
-              Cancel
-            </Button>
-            <Button danger loading={campaignReviewSubmitting} onClick={() => void submitCampaignReview('REJECT')}>
-              Reject
-            </Button>
-            <Button type="primary" loading={campaignReviewSubmitting} onClick={() => void submitCampaignReview('APPROVE')}>
-              Approve &amp; Activate
-            </Button>
-          </Space>
-        }
-        width={480}
-        destroyOnClose
-      >
-        {campaignReviewTarget ? (
-          <Space direction="vertical" style={{ width: '100%' }}>
-            <Descriptions size="small" column={1} bordered>
-              <Descriptions.Item label="Type">{campaignReviewTarget.discountType.replace(/_/g, ' ')}</Descriptions.Item>
-              <Descriptions.Item label="Value">{campaignDiscountLabel(campaignReviewTarget)}</Descriptions.Item>
-              {campaignReviewTarget.maxCapAmount != null && Number(campaignReviewTarget.maxCapAmount) > 0 ? (
-                <Descriptions.Item label="Max Cap">PKR {Number(campaignReviewTarget.maxCapAmount).toFixed(2)}</Descriptions.Item>
-              ) : null}
-              {campaignReviewTarget.description ? (
-                <Descriptions.Item label="Description">{campaignReviewTarget.description}</Descriptions.Item>
-              ) : null}
-            </Descriptions>
-            <Form.Item label="Approval Notes (optional)" style={{ marginBottom: 0 }}>
-              <Input.TextArea
-                rows={3}
-                placeholder="Optional note for the campaign creator..."
-                value={campaignReviewNotes}
-                onChange={(e) => setCampaignReviewNotes(e.target.value)}
-              />
-            </Form.Item>
-          </Space>
-        ) : null}
-      </Modal>
+              <Typography.Text type="secondary">Loading platform details...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServicePlatformDetailsModal
+            open={platformDetailsOpen}
+            platform={selectedPlatformForDetails}
+            job={detailedPlatformJob}
+            platformIssueForm={platformIssueForm}
+            platformIssueSearchRef={platformIssueSearchRef}
+            platformIssueCatalogOptions={platformIssueCatalogOptions}
+            selectedPlatformIssueOption={selectedPlatformIssueOption}
+            selectedPlatformIssuePart={selectedPlatformIssuePart}
+            selectedPlatformIssueSupportsWarranty={selectedPlatformIssueSupportsWarranty}
+            platformIssueWarrantySelected={platformIssueWarrantySelected}
+            needsPlatformIssueWarrantyVerificationInputs={needsPlatformIssueWarrantyVerificationInputs}
+            warrantyProviderOptions={warrantyProviderOptions}
+            timeBreakdown={detailedPlatformJob ? getJobTimeBreakdown(detailedPlatformJob) : { unassigned: '0m', onLift: '0m', inspection: '0m' }}
+            inShopDuration={detailedPlatformJob ? formatElapsedFrom(detailedPlatformJob.openedAt) : '0m'}
+            waitingBillDuration={
+              detailedPlatformJob
+                ? detailedPlatformJob.inspectionDoneAt
+                  ? formatElapsedFrom(detailedPlatformJob.inspectionDoneAt)
+                  : detailedPlatformJob.status === 'WAITING_BILL'
+                    ? formatElapsedFrom(detailedPlatformJob.inspectionAt)
+                    : 'Not Waiting'
+                : 'Not Waiting'
+            }
+            serviceItemsCount={detailedLaborItems.length}
+            serviceItemsQty={detailedLaborQty}
+            partsGivenCount={detailedGivenPartItems.length}
+            partsIssuedQty={detailedPartsIssuedQty}
+            partsRequestedCount={detailedRequestedPartItems.length}
+            partsRequestedQty={detailedPartsRequestedQty}
+            partsReturnPendingCount={detailedReturnPendingPartItems.length}
+            partsReturnPendingQty={detailedPartsReturnPendingQty}
+            laborTotal={detailedPlatformLaborTotal}
+            partsTotal={detailedPlatformPartsTotal}
+            grandTotal={detailedPlatformGrandTotal}
+            servicePlatformManagedByParts={servicePlatformManagedByParts}
+            canManagePartsDesk={canManagePartsDesk}
+            canEditItems={canEditDetailedPlatformItems}
+            hasOutstandingPartsDeskLines={hasOutstandingPartsDeskLines(detailedPlatformJob)}
+            canGenerateNillBill={canGenerateNillBill(detailedPlatformJob)}
+            platformActionSubmitting={platformActionSubmitting}
+            inspectionTransferLoading={inspectionTransferJobId === detailedPlatformJob?.id}
+            inspectionDoneLoading={inspectionDoneJobId === detailedPlatformJob?.id}
+            billingLoading={billingJobId === detailedPlatformJob?.id}
+            issuedItems={detailedIssuedItems}
+            printMenuItems={detailedPlatformJob ? buildServiceJobPrintMenuItems(detailedPlatformJob) : []}
+            getAvailableQuantity={getPartAvailableQuantity}
+            getFulfillmentStatusTag={(row) => getFulfillmentStatusTag(getPartFulfillmentStatus(row))}
+            isReturnPendingPartLine={isReturnPendingPartLine}
+            onIssueCatalogChange={(value) => {
+              const nextOption = platformIssueCatalogOptions.find((option) => option.value === value);
+              platformIssueForm.setFieldsValue({
+                description: nextOption?.kind === 'SERVICE' ? nextOption.name : undefined,
+                unitPrice: getChargeableIssueUnitPrice(nextOption, false),
+                quantity: Number(platformIssueForm.getFieldValue('quantity') ?? 1) || 1,
+                warrantySelected: false,
+                warrantyProvider: undefined,
+                warrantyReason: undefined,
+                vehicleChassisNo: undefined,
+                vehicleEngineNo: undefined,
+                vehiclePurchaseDate: undefined
+              });
+            }}
+            onSubmitCombinedPlatformIssue={submitCombinedPlatformIssue}
+            onClose={() => {
+              setPlatformDetailsOpen(false);
+              setSelectedPlatformForDetails(null);
+            }}
+            onPrintMenuClick={(key) => {
+              if (detailedPlatformJob) {
+                handleServiceJobPrintMenuClick(detailedPlatformJob, key);
+              }
+            }}
+            onMoveToInspection={transferActivePlatformJobToInspection}
+            onInspectionDone={() => {
+              if (detailedPlatformJob) {
+                void markInspectionDone(detailedPlatformJob);
+              }
+            }}
+            onSaveBillAndPrint={() => {
+              if (detailedPlatformJob) {
+                void saveAndPrintBillForJob(detailedPlatformJob);
+              }
+            }}
+            onOpenNillBill={() => {
+              if (detailedPlatformJob) {
+                openNillInvoiceModal(detailedPlatformJob);
+              }
+            }}
+            onOpenPartsDesk={() => openPartsDeskBillingQueue({ closePlatformDetails: true })}
+            onEditItem={(row) => {
+              if (detailedPlatformJob) {
+                openIssuedItemEditor(detailedPlatformJob, row);
+              }
+            }}
+            onDeleteItem={(row) => {
+              if (detailedPlatformJob) {
+                void deleteIssuedItem(detailedPlatformJob, row);
+              }
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-      {/* Campaign Copy Modal — copy to another shop */}
-      <Modal
-        open={campaignCopyModalOpen}
-        title={`Copy Campaign — ${campaignCopyTarget?.name ?? ''}`}
-        okText="Copy to Shop (Pending Approval)"
-        confirmLoading={campaignCopySubmitting}
-        onOk={() => void submitCampaignCopy()}
-        onCancel={() => {
-          setCampaignCopyModalOpen(false);
-          setCampaignCopyTarget(null);
-          setCampaignCopyShopId('');
-        }}
-        width={440}
-        destroyOnClose
-      >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Typography.Text type="secondary">
-            The copied campaign will be created as <Tag color="gold">PENDING APPROVAL</Tag> in the target shop and must be approved by a System Admin before it becomes active.
-          </Typography.Text>
-          <Form.Item label="Target Shop" required style={{ marginBottom: 0 }}>
-            <Select
-              style={{ width: '100%' }}
-              placeholder="Select target shop"
-              value={campaignCopyShopId || undefined}
-              onChange={(value) => setCampaignCopyShopId(value)}
-              options={shops
-                .filter((s) => s.id !== selectedShopId)
-                .map((s) => ({ value: s.id, label: `${s.code} — ${s.name}` }))}
-            />
-          </Form.Item>
-        </Space>
-      </Modal>
+      {campaignModalOpen ? (
+        <Suspense
+          fallback={
+            <Modal open title={editingCampaign ? `Edit Campaign — ${editingCampaign.name}` : 'New Campaign'} footer={null} onCancel={closeCampaignModal}>
+              <Typography.Text type="secondary">Loading campaign editor...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceCampaignEditorModal
+            open={campaignModalOpen}
+            editingCampaignName={editingCampaign?.name}
+            submitting={campaignModalSubmitting}
+            form={campaignForm}
+            serviceTypeOptions={serviceTypeOptions}
+            onClose={closeCampaignModal}
+            onSubmit={() => {
+              void submitCampaignForm();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {campaignReviewModalOpen && campaignReviewTarget ? (
+        <Suspense
+          fallback={
+            <Modal open title={`Review Campaign — ${campaignReviewTarget.name}`} footer={null} onCancel={() => setCampaignReviewModalOpen(false)}>
+              <Typography.Text type="secondary">Loading campaign review...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceCampaignReviewModal
+            open={campaignReviewModalOpen}
+            campaignName={campaignReviewTarget.name}
+            discountTypeLabel={campaignReviewTarget.discountType.replace(/_/g, ' ')}
+            discountValueLabel={campaignDiscountLabel(campaignReviewTarget)}
+            maxCapAmount={campaignReviewTarget.maxCapAmount != null ? Number(campaignReviewTarget.maxCapAmount) : null}
+            description={campaignReviewTarget.description}
+            notes={campaignReviewNotes}
+            submitting={campaignReviewSubmitting}
+            onNotesChange={setCampaignReviewNotes}
+            onClose={() => {
+              setCampaignReviewModalOpen(false);
+              setCampaignReviewTarget(null);
+              setCampaignReviewNotes('');
+            }}
+            onReject={() => {
+              void submitCampaignReview('REJECT');
+            }}
+            onApprove={() => {
+              void submitCampaignReview('APPROVE');
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {campaignCopyModalOpen && campaignCopyTarget ? (
+        <Suspense
+          fallback={
+            <Modal open title={`Copy Campaign — ${campaignCopyTarget.name}`} footer={null} onCancel={() => setCampaignCopyModalOpen(false)}>
+              <Typography.Text type="secondary">Loading campaign copy...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServiceCampaignCopyModal
+            open={campaignCopyModalOpen}
+            campaignName={campaignCopyTarget.name}
+            targetShopId={campaignCopyShopId}
+            targetShopOptions={campaignTargetShopOptions}
+            submitting={campaignCopySubmitting}
+            onTargetShopChange={setCampaignCopyShopId}
+            onClose={() => {
+              setCampaignCopyModalOpen(false);
+              setCampaignCopyTarget(null);
+              setCampaignCopyShopId('');
+            }}
+            onSubmit={() => {
+              void submitCampaignCopy();
+            }}
+          />
+        </Suspense>
+      ) : null}
+
+      {pdQuickSaleOpen ? (
+        <Suspense
+          fallback={
+            <Modal open={pdQuickSaleOpen} title="Quick Sale — Parts Desk" footer={null} closable={false}>
+              <Typography.Text type="secondary">Loading quick sale tools...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazyServicePartsDeskQuickSaleModal
+            open={pdQuickSaleOpen}
+            submitting={pdQuickSaleSubmitting}
+            items={pdQuickSaleItems}
+            parts={parts}
+            selectedPartId={pdQuickSelectedPartId}
+            quickSaleForm={pdQuickSaleForm}
+            quickSalePartForm={pdQuickSalePartForm}
+            quickSaleLabourForm={pdQuickSaleLabourForm}
+            customerOptions={quickSaleCustomerOptions}
+            partOptions={quickSalePartOptions}
+            onClose={() => setPdQuickSaleOpen(false)}
+            onSubmit={(values) => void pdSubmitQuickSale(values)}
+            onAddPart={pdAddPart}
+            onAddLabour={pdAddLabour}
+            onSelectPart={(id) => {
+              setPdQuickSelectedPartId(id);
+              const part = parts.find((candidate) => candidate.id === id);
+              pdQuickSalePartForm.setFieldsValue({
+                quantity: 1,
+                unitPrice: Number(part?.salePrice ?? 0),
+                discount: 0
+              });
+            }}
+            onRemoveItem={(index) => setPdQuickSaleItems((prev) => prev.filter((_, currentIndex) => currentIndex !== index))}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }

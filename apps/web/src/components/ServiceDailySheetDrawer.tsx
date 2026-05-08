@@ -20,6 +20,7 @@ import dayjs, { type Dayjs } from 'dayjs';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getApiErrorMessage } from '../api/client';
 import { openPrintDocument } from '../utils/print';
+import { sortByText } from '../utils/sort';
 
 type PaperSize = 'A4' | 'A5';
 
@@ -332,8 +333,10 @@ export function ServiceDailySheetDrawer({ open, onClose, shopId, shopName }: Ser
 
   const employeeOptions = useMemo(
     () =>
-      employees
-        .filter((employee) => employee.isActive)
+      sortByText(
+        employees.filter((employee) => employee.isActive),
+        (employee) => `${employee.fullName} (${employee.employeeNo})${employee.designation ? ` - ${employee.designation}` : ''}`
+      )
         .map((employee) => ({
           value: employee.id,
           label: `${employee.fullName} (${employee.employeeNo})${employee.designation ? ` - ${employee.designation}` : ''}`
@@ -623,7 +626,7 @@ export function ServiceDailySheetDrawer({ open, onClose, shopId, shopName }: Ser
       open={open}
       onClose={onClose}
       width={1200}
-      destroyOnClose={false}
+      destroyOnHidden={false}
       extra={
         <Space wrap>
           <Button onClick={() => void load()} disabled={loading || saving}>

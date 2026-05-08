@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { toCanonicalVehicleModel, VEHICLE_MODELS } from '../../constants/vehicle-models.js';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { authRequired, requireRole } from '../../middleware/auth.js';
@@ -10,8 +11,20 @@ export const vehicleModelsRouter = Router();
 
 vehicleModelsRouter.use(authRequired);
 
+const canonicalVehicleModelNameSchema = z.string().trim().min(1).max(120).transform((value, ctx) => {
+  const canonical = toCanonicalVehicleModel(value);
+  if (!canonical) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: `Invalid vehicle model "${value}". Allowed: ${VEHICLE_MODELS.join(', ')}`
+    });
+    return z.NEVER;
+  }
+  return canonical;
+});
+
 const vehicleModelSchema = z.object({
-  name: z.string().trim().min(1).max(120),
+  name: canonicalVehicleModelNameSchema,
   sortOrder: z.coerce.number().int().optional().default(0),
   isActive: z.boolean().optional().default(true)
 });
@@ -74,6 +87,10 @@ vehicleModelsRouter.put(
         prisma.serviceJob.updateMany({
           where: { vehicleModel: oldName },
           data: { vehicleModel: newName }
+        }),
+        prisma.scrapLedgerEntry.updateMany({
+          where: { modelSnapshot: oldName },
+          data: { modelSnapshot: newName }
         }),
         // String[] array field — requires raw SQL array_replace
         prisma.$executeRaw`

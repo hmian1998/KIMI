@@ -1,0 +1,6 @@
+ALTER TABLE "Shop"
+  ADD COLUMN "supportsWholesalePricing" BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN "supportsPurchasing" BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN "supportsSales" BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN "supportsServices" BOOLEAN NOT NULL DEFAULT true,
+  ADD COLUMN "maxPlatforms" INTEGER NOT NULL DEFAULT 24;

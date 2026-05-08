@@ -204,32 +204,93 @@
 
 .sales-part-option {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
   padding: 6px 0;
 }
 
-.sales-part-option__header {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+.sales-part-option__main {
+  min-width: 0;
+  flex: 1;
 }
 
 .sales-part-option__code {
   color: #0f3b66;
   font-size: 14px;
   line-height: 1.2;
+  font-weight: 700;
 }
 
 .sales-part-option__name {
   color: #334155;
   line-height: 1.35;
+  margin-top: 2px;
+}
+
+.sales-part-option__models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.sales-part-option__model-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #eef4fb;
+  border: 1px solid #d7e3f1;
+  color: #35506b;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.sales-part-option__model-badge--discontinued {
+  background: #fff1f2;
+  border-color: #fecdd3;
+  color: #be123c;
+}
+
+.sales-part-option__side {
+  min-width: 96px;
+  text-align: right;
+}
+
+.sales-part-option__stockline {
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.sales-part-option__stockline--zero,
+.sales-part-option__stocksub--zero {
+  color: #dc2626;
+}
+
+.sales-part-option__stocksub {
+  color: #60758c;
+  font-size: 11px;
+  line-height: 1.25;
+  margin-top: 2px;
+}
+
+.sales-part-option__shelf {
+  color: #60758c;
+  font-size: 11px;
+  line-height: 1.25;
+  margin-top: 2px;
 }
 
 .sales-part-option__meta {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  width: 100%;
 }
 
 .sales-part-option__pill {
@@ -560,4 +621,81 @@
 .sales-draft-create-action .ant-btn {
   min-height: 42px;
   border-radius: 12px;
+}
+
+.sales-inline-customer-modal .ant-modal-content {
+  border-radius: 24px;
+  overflow: hidden;
+}
+
+.sales-inline-customer-modal .ant-modal-header {
+  border-bottom-color: #e8eef6;
+}
+
+.sales-inline-customer-modal .ant-modal-title {
+  font-size: 18px;
+  font-weight: 700;
+  color: #10233b;
+}
+
+.sales-inline-customer-note {
+  margin-bottom: 16px !important;
+  border: 1px solid #e6eef8;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #fafcff 0%, #f4f8ff 100%);
+  padding: 12px 14px;
+}
+
+.sales-inline-customer-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.sales-inline-customer-panel {
+  border-radius: 20px;
+  border: 1px solid #e7eef7;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.04);
+  overflow: hidden;
+}
+
+.sales-inline-customer-panel .ant-card-head {
+  background: linear-gradient(135deg, #fbfdff 0%, #f4f9ff 100%);
+  border-bottom-color: #e8eef6;
+}
+
+.sales-inline-customer-panel--accent .ant-card-head {
+  background: linear-gradient(135deg, #ffffff 0%, #f5fbf9 55%, #eefaf7 100%);
+}
+
+.sales-inline-customer-panel .ant-card-head-title {
+  color: #15304c;
+  font-weight: 700;
+}
+
+.sales-inline-customer-panel .ant-card-body {
+  padding: 18px 18px 8px;
+}
+
+.sales-inline-customer-panel .ant-form-item-label > label {
+  font-weight: 600;
+  color: #243b53;
+}
+
+.sales-inline-customer-panel .ant-input,
+.sales-inline-customer-panel .ant-input-textarea textarea,
+.sales-inline-customer-panel .ant-select-selector {
+  border-radius: 12px !important;
+}
+
+.sales-inline-customer-panel .ant-input,
+.sales-inline-customer-panel .ant-input-textarea textarea {
+  min-height: 42px;
+}
+
+@media (max-width: 900px) {
+  .sales-inline-customer-layout {
+    grid-template-columns: 1fr;
+  }
 }

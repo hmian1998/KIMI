@@ -14,10 +14,12 @@ function getTokenExpiryMs(token: string): number | null {
 }
 
 const SESSION_WARN_BEFORE_MS = 5 * 60 * 1000; // warn 5 minutes before expiry
+const SHOPS_STORAGE_KEY = 'bmp_shops_cache';
 
 interface AuthContextValue {
   user: AuthUser | null;
   token: string | null;
+  isRestoringSession: boolean;
   shops: Shop[];
   selectedShopId: string;
   setSelectedShopId: (shopId: string) => void;
@@ -26,6 +28,7 @@ interface AuthContextValue {
   login: (username: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
   reloadShops: () => Promise<void>;
+  reloadUser: () => Promise<AuthUser | null>;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
@@ -48,49 +51,121 @@ function readStoredAnalyticsShopIds(): string[] {
   }
 }
 
+function sanitizeStoredShops(value: unknown): Shop[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.filter((entry): entry is Shop => {
+    if (!entry || typeof entry !== 'object') {
+      return false;
+    }
+
+    const candidate = entry as Partial<Shop>;
+    return (
+      typeof candidate.id === 'string' &&
+      typeof candidate.code === 'string' &&
+      typeof candidate.name === 'string' &&
+      typeof candidate.supportsWholesalePricing === 'boolean' &&
+      typeof candidate.supportsPurchasing === 'boolean' &&
+      typeof candidate.supportsSales === 'boolean' &&
+      typeof candidate.supportsServices === 'boolean' &&
+      typeof candidate.supportsShowroom === 'boolean' &&
+      typeof candidate.supportsInterShopTransfers === 'boolean' &&
+      typeof candidate.maxPlatforms === 'number'
+    );
+  });
+}
+
+function readStoredShops(): Shop[] {
+  const raw = localStorage.getItem(SHOPS_STORAGE_KEY);
+  if (!raw) {
+    return [];
+  }
+
+  try {
+    return sanitizeStoredShops(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+function persistStoredShops(shops: Shop[]) {
+  if (!shops.length) {
+    localStorage.removeItem(SHOPS_STORAGE_KEY);
+    return;
+  }
+
+  localStorage.setItem(SHOPS_STORAGE_KEY, JSON.stringify(shops));
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(localStorage.getItem('bmp_token'));
-  const [shops, setShops] = useState<Shop[]>([]);
+  const [isRestoringSession, setIsRestoringSession] = useState<boolean>(Boolean(localStorage.getItem('bmp_token')));
+  const [shops, setShops] = useState<Shop[]>(readStoredShops);
   const [selectedShopId, setSelectedShopId] = useState<string>(localStorage.getItem('bmp_shop') || '');
   const [analyticsShopIds, setAnalyticsShopIdsState] = useState<string[]>(readStoredAnalyticsShopIds);
   const expiryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  async function reloadShops() {
+  async function reloadUser() {
     if (!token) {
-      return;
+      return null;
+    }
+
+    const response = await api.get<AuthUser>('/auth/me');
+    setUser(response.data);
+    return response.data;
+  }
+
+  async function loadShops(nextUserOverride?: AuthUser | null) {
+    const effectiveUser = nextUserOverride ?? user;
+    if (!token || !effectiveUser) {
+      return [];
     }
 
     const response = await api.get<Shop[]>('/shops');
-    const allowed = response.data.filter((shop) => user?.roles.includes('System Admin') || user?.shopIds.includes(shop.id));
+    const allowed = response.data.filter(
+      (shop) => effectiveUser.roles.includes('System Admin') || effectiveUser.shopIds.includes(shop.id)
+    );
     setShops(allowed);
+    persistStoredShops(allowed);
 
     if (allowed.length === 0) {
       setSelectedShopId('');
       localStorage.removeItem('bmp_shop');
       setAnalyticsShopIdsState([]);
       localStorage.removeItem('bmp_analytics_shops');
-      return;
+      localStorage.removeItem(SHOPS_STORAGE_KEY);
+      return allowed;
     }
 
-    const hasValidSelectedShop = allowed.some((shop) => shop.id === selectedShopId);
-    if (!selectedShopId || !hasValidSelectedShop) {
+    const storedSelectedShopId = localStorage.getItem('bmp_shop') || selectedShopId;
+    const hasValidSelectedShop = allowed.some((shop) => shop.id === storedSelectedShopId);
+    if (!storedSelectedShopId || !hasValidSelectedShop) {
       const fallbackShopId = pickDefaultShopId(allowed);
       setSelectedShopId(fallbackShopId);
       localStorage.setItem('bmp_shop', fallbackShopId);
     }
 
+    const storedAnalyticsShopIds = readStoredAnalyticsShopIds();
     const validShopIds = new Set(allowed.map((shop) => shop.id));
-    const nextAnalyticsShopIds = analyticsShopIds.filter((shopId) => validShopIds.has(shopId));
+    const nextAnalyticsShopIds = storedAnalyticsShopIds.filter((shopId) => validShopIds.has(shopId));
     if (nextAnalyticsShopIds.length === 0) {
       const fallbackAnalyticsShopIds =
-        user?.roles.includes('System Admin') ? allowed.map((shop) => shop.id) : [pickDefaultShopId(allowed)];
+        effectiveUser.roles.includes('System Admin') ? allowed.map((shop) => shop.id) : [pickDefaultShopId(allowed)];
       setAnalyticsShopIdsState(fallbackAnalyticsShopIds);
       localStorage.setItem('bmp_analytics_shops', JSON.stringify(fallbackAnalyticsShopIds));
-    } else if (nextAnalyticsShopIds.length !== analyticsShopIds.length) {
+    } else if (nextAnalyticsShopIds.length !== storedAnalyticsShopIds.length) {
       setAnalyticsShopIdsState(nextAnalyticsShopIds);
       localStorage.setItem('bmp_analytics_shops', JSON.stringify(nextAnalyticsShopIds));
     }
+
+    return allowed;
+  }
+
+  async function reloadShops() {
+    await loadShops();
   }
 
   function scheduleExpiryWarning(nextToken: string) {
@@ -111,6 +186,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   async function login(username: string, password: string) {
+    setIsRestoringSession(true);
     const response = await api.post<{ token: string; user: AuthUser }>('/auth/login', {
       username: username.trim(),
       password
@@ -127,26 +203,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setToken(nextToken);
     setUser(nextUser);
     scheduleExpiryWarning(nextToken);
-    const allowedShopSet = new Set(nextUser.shopIds);
-    const defaultShop = await api
-      .get<Shop[]>('/shops')
-      .then((shopResponse) =>
-        pickDefaultShopId(
-          shopResponse.data.filter((shop) => nextUser.roles.includes('System Admin') || allowedShopSet.has(shop.id))
-        )
-      )
-      .catch(() => nextUser.shopIds[0] ?? '');
-    setSelectedShopId(defaultShop);
-    localStorage.setItem('bmp_shop', defaultShop);
-    const defaultAnalyticsShopIds =
-      nextUser.roles.includes('System Admin') && nextUser.shopIds.length
-        ? nextUser.shopIds
-        : defaultShop
-          ? [defaultShop]
-          : [];
-    setAnalyticsShopIdsState(defaultAnalyticsShopIds);
-    localStorage.setItem('bmp_analytics_shops', JSON.stringify(defaultAnalyticsShopIds));
-    message.success('Logged in successfully');
+    try {
+      await loadShops(nextUser);
+      message.success('Logged in successfully');
+    } finally {
+      setIsRestoringSession(false);
+    }
   }
 
   async function logout() {
@@ -162,66 +224,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem('bmp_token');
       localStorage.removeItem('bmp_shop');
       localStorage.removeItem('bmp_analytics_shops');
+      localStorage.removeItem(SHOPS_STORAGE_KEY);
       setToken(null);
       setUser(null);
       setShops([]);
       setSelectedShopId('');
       setAnalyticsShopIdsState([]);
+      setIsRestoringSession(false);
     }
   }
 
   useEffect(() => {
     if (!token) {
+      setIsRestoringSession(false);
       return;
     }
 
-    api
-      .get<AuthUser>('/auth/me')
-      .then((response) => {
-        setUser(response.data);
-        if (!selectedShopId && response.data.shopIds.length > 0) {
-          api
-            .get<Shop[]>('/shops')
-            .then((shopResponse) => {
-              const allowedShopSet = new Set(response.data.shopIds);
-              const defaultShop = pickDefaultShopId(
-                shopResponse.data.filter((shop) => response.data.roles.includes('System Admin') || allowedShopSet.has(shop.id))
-              );
-              setSelectedShopId(defaultShop);
-              localStorage.setItem('bmp_shop', defaultShop);
-            })
-            .catch(() => {
-              const fallbackShopId = response.data.shopIds[0];
-              setSelectedShopId(fallbackShopId);
-              localStorage.setItem('bmp_shop', fallbackShopId);
-            });
+    let cancelled = false;
+    setIsRestoringSession(true);
+
+    reloadUser()
+      .then((nextUser) => {
+        if (!nextUser || cancelled) {
+          return;
         }
+        return loadShops(nextUser);
       })
       .catch(() => {
+        if (cancelled) {
+          return;
+        }
         localStorage.removeItem('bmp_token');
         localStorage.removeItem('bmp_shop');
         localStorage.removeItem('bmp_analytics_shops');
+        localStorage.removeItem(SHOPS_STORAGE_KEY);
         setToken(null);
         setUser(null);
         setSelectedShopId('');
         setAnalyticsShopIdsState([]);
+        setShops([]);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsRestoringSession(false);
+        }
       });
-  }, [token, selectedShopId]);
 
-  useEffect(() => {
-    if (!user || !token) {
-      return;
-    }
-
-    reloadShops().catch(() => {
-      message.error('Failed to load shops');
-    });
-  }, [user, token]);
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
 
   const value = useMemo(
     () => ({
       user,
       token,
+      isRestoringSession,
       shops,
       selectedShopId,
       setSelectedShopId: (shopId: string) => {
@@ -236,9 +294,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
       login,
       logout,
-      reloadShops
+      reloadShops,
+      reloadUser
     }),
-    [analyticsShopIds, user, token, shops, selectedShopId]
+    [analyticsShopIds, isRestoringSession, user, token, shops, selectedShopId]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

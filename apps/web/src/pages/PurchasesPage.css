@@ -1,0 +1,289 @@
+.purchases-page {
+  --purchases-border: #e4ebf5;
+  --purchases-shadow: 0 18px 38px rgba(15, 23, 42, 0.05);
+  --purchases-head-bg: linear-gradient(135deg, #f7fbff 0%, #eef6ff 100%);
+}
+
+.purchases-page__subtitle {
+  display: block;
+  margin-bottom: 2px;
+  max-width: 900px;
+}
+
+.purchases-page__alert {
+  border-radius: 16px;
+  border-color: #f8d6a8;
+  box-shadow: 0 10px 26px rgba(217, 119, 6, 0.08);
+}
+
+.purchases-panel-card,
+.purchases-subsection-card,
+.purchases-metric-card {
+  border-radius: 22px;
+  overflow: hidden;
+  border: 1px solid var(--purchases-border);
+  box-shadow: var(--purchases-shadow);
+}
+
+.purchases-panel-card .ant-card-head,
+.purchases-subsection-card .ant-card-head,
+.purchases-metric-card .ant-card-head {
+  border-bottom-color: #e8eef6;
+}
+
+.purchases-panel-card .ant-card-head {
+  background: var(--purchases-head-bg);
+}
+
+.purchases-panel-card--accent .ant-card-head {
+  background: linear-gradient(135deg, #ffffff 0%, #f5fbf9 55%, #eefaf7 100%);
+}
+
+.purchases-subsection-card .ant-card-head,
+.purchases-metric-card .ant-card-head {
+  background: linear-gradient(135deg, #fbfdff 0%, #f5f9ff 100%);
+}
+
+.purchases-panel-card .ant-card-head-title,
+.purchases-subsection-card .ant-card-head-title,
+.purchases-metric-card .ant-card-head-title {
+  color: #10233b;
+  font-weight: 700;
+}
+
+.purchases-panel-card .ant-card-body,
+.purchases-subsection-card .ant-card-body {
+  padding-top: 18px;
+}
+
+.purchases-metric-card .ant-card-body {
+  padding: 16px;
+}
+
+.purchases-panel-card .ant-input,
+.purchases-panel-card .ant-input-number,
+.purchases-panel-card .ant-select-selector,
+.purchases-subsection-card .ant-input,
+.purchases-subsection-card .ant-input-number,
+.purchases-subsection-card .ant-select-selector {
+  border-radius: 12px !important;
+}
+
+.purchases-panel-card .ant-input,
+.purchases-panel-card .ant-input-number,
+.purchases-subsection-card .ant-input,
+.purchases-subsection-card .ant-input-number {
+  min-height: 42px;
+}
+
+.purchases-panel-card .ant-select-selector,
+.purchases-subsection-card .ant-select-selector {
+  min-height: 42px !important;
+  display: flex;
+  align-items: center;
+}
+
+.purchases-panel-card .ant-form-item-label > label,
+.purchases-subsection-card .ant-form-item-label > label {
+  font-weight: 600;
+  color: #21364d;
+}
+
+.purchases-panel-card .ant-btn-primary,
+.purchases-subsection-card .ant-btn-primary {
+  background: linear-gradient(135deg, #0f766e 0%, #159f8d 100%);
+  border-color: #0f766e;
+}
+
+.purchases-panel-card .ant-btn-primary:hover,
+.purchases-subsection-card .ant-btn-primary:hover {
+  background: linear-gradient(135deg, #0d6b64 0%, #138879 100%) !important;
+  border-color: #0d6b64 !important;
+}
+
+.purchases-panel-card .ant-table,
+.purchases-subsection-card .ant-table {
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.purchases-panel-card .ant-table-thead > tr > th,
+.purchases-subsection-card .ant-table-thead > tr > th {
+  background: #f5f9ff;
+  color: #26415e;
+  font-weight: 700;
+}
+
+.purchases-panel-card .ant-table-tbody > tr > td,
+.purchases-subsection-card .ant-table-tbody > tr > td {
+  padding-top: 13px;
+  padding-bottom: 13px;
+}
+
+.purchases-panel-card .ant-table-tbody > tr:hover > td,
+.purchases-subsection-card .ant-table-tbody > tr:hover > td {
+  background: #f8fbff;
+}
+
+.purchases-panel-card .ant-tag,
+.purchases-subsection-card .ant-tag {
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.purchases-panel-card .ant-card-extra,
+.purchases-subsection-card .ant-card-extra {
+  display: flex;
+  align-items: center;
+}
+
+.purchases-part-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+}
+
+.purchases-part-option__main {
+  min-width: 0;
+  flex: 1;
+}
+
+.purchases-part-option__code {
+  color: #10233b;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.purchases-part-option__name {
+  color: #17324f;
+  line-height: 1.25;
+  margin-top: 2px;
+}
+
+.purchases-part-option__models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.purchases-part-option__model-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #eef4fb;
+  border: 1px solid #d7e3f1;
+  color: #35506b;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.purchases-part-option__model-badge--discontinued {
+  background: #fff1f2;
+  border-color: #fecdd3;
+  color: #be123c;
+}
+
+.purchases-part-option__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.purchases-part-option__pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 22px;
+  padding: 1px 9px;
+  border-radius: 999px;
+  background: #eef4fb;
+  border: 1px solid #d7e3f1;
+  color: #35506b;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.purchases-part-option__pill--cost {
+  background: #eff6ff;
+  border-color: #c7dcff;
+  color: #1d4ed8;
+}
+
+.purchases-part-option__side {
+  min-width: 96px;
+  text-align: right;
+}
+
+.purchases-part-option__stock {
+  color: #0f766e;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.purchases-part-option__stock--zero {
+  color: #dc2626;
+}
+
+.purchases-part-option__shelf {
+  color: #60758c;
+  font-size: 11px;
+  line-height: 1.25;
+  margin-top: 2px;
+}
+
+.purchases-supplier-modal .ant-modal-content {
+  border-radius: 24px;
+  overflow: hidden;
+}
+
+.purchases-supplier-layout {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.purchases-supplier-panel {
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid #e7eef7;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.04);
+}
+
+.purchases-supplier-panel .ant-card-head {
+  background: linear-gradient(135deg, #fbfdff 0%, #f5f9ff 100%);
+  border-bottom-color: #e8eef6;
+}
+
+.purchases-supplier-panel .ant-card-head-title {
+  color: #15304c;
+  font-weight: 700;
+}
+
+.purchases-supplier-panel .ant-card-body {
+  padding: 18px 18px 8px;
+}
+
+.purchases-supplier-submit {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.purchases-supplier-submit .ant-btn {
+  min-width: 180px;
+}
+
+@media (max-width: 900px) {
+  .purchases-supplier-layout {
+    grid-template-columns: 1fr;
+  }
+}

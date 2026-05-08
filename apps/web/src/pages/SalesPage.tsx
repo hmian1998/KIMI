@@ -21,12 +21,19 @@ import {
 } from 'antd';
 import type { MenuProps } from 'antd';
 import dayjs from 'dayjs';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useLocation } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../api/client';
+import { formatVehicleModelValue, isDiscontinuedVehicleModel } from '../constants/vehicleModels';
 import { useAuth } from '../context/AuthContext';
 import { CUSTOMER_PHONE_MESSAGE, CUSTOMER_PHONE_REGEX, formatCustomerPhoneInput, normalizeCustomerPhone } from '../utils/customer';
+import { trackAsyncOperation } from '../utils/performance';
 import { openPrintDocument } from '../utils/print';
+import { sortByText } from '../utils/sort';
+import { toUppercaseValue } from '../utils/text';
 import './SalesPage.css';
+
+const LazySalesInvoiceViewModal = lazy(() => import('./sales/SalesInvoiceViewModal'));
 
 interface Customer {
   id: string;
@@ -58,10 +65,18 @@ interface Part {
   reservedQuantity?: number;
   availableQuantity?: number;
   shelf?: string | null;
+  applicableModels?: string[];
+}
+
+interface WholesaleReserveRow {
+  partId: string;
+  reserveQty: number;
+  onOrderQty: number;
 }
 
 interface SaleItemDraft {
-  partId: string;
+  partId?: string;               // absent for Quick Labour lines
+  itemType: 'PART' | 'LABOUR';  // frontend-only, not sent to API
   description: string;
   quantity: number;
   unitPrice: number;
@@ -73,12 +88,22 @@ type SaleStatusFilter = SaleStatusValue | 'ALL';
 type SalePricingModeValue = 'RETAIL' | 'WHOLESALE';
 type SalePaymentType = 'CASH' | 'CREDIT' | 'PARTIAL';
 type DraftStage = 'DEMAND' | 'ARRANGING' | 'READY';
+type FbrPosStatusValue = 'NOT_CONFIGURED' | 'NOT_REQUIRED' | 'PENDING' | 'SYNCED' | 'FAILED';
 type DraftStageFilter = DraftStage | 'ALL';
 type SalesWorkspace = 'DRAFTS' | 'COUNTER' | 'REGISTER' | 'RETURNS';
 type ReturnRequestStatusValue = 'REQUESTED' | 'APPROVED' | 'REJECTED';
 type CreditSaleVoidRequestStatusValue = 'REQUESTED' | 'APPROVED' | 'REJECTED';
 
 type CreditVoucherEditRequestStatusValue = 'REQUESTED' | 'APPROVED' | 'REJECTED';
+
+interface SalesMasterCacheEntry {
+  customers: Customer[];
+  parts: Part[];
+  employees: EmployeeOption[];
+  loadedAt: number;
+}
+
+const SALES_MASTER_CACHE_TTL_MS = 2 * 60 * 1000;
 
 interface CreditVoucherEditRequest {
   id: string;
@@ -179,6 +204,9 @@ interface Sale {
   saleDate: string;
   customerId?: string | null;
   notes?: string | null;
+  fbrPosStatus?: FbrPosStatusValue;
+  fbrPosInvoiceNo?: string | null;
+  fbrPosError?: string | null;
   customer?: { fullName?: string | null; businessName?: string | null };
   serviceJob?: { jobNo: string | null; vehicleRegistrationNo?: string | null } | null;
   returnRequests?: SaleReturnRequest[];
@@ -224,6 +252,9 @@ interface InvoiceViewSale {
   paymentMethod?: string | null;
   notes?: string | null;
   pricingMode?: SalePricingModeValue;
+  fbrPosStatus?: FbrPosStatusValue;
+  fbrPosInvoiceNo?: string | null;
+  fbrPosError?: string | null;
   shop?: {
     code?: string | null;
     name?: string | null;
@@ -337,6 +368,36 @@ function draftStageLabel(stage: DraftStage | null | undefined): string {
 
 function money(value: number | string | null | undefined): string {
   return Number(value ?? 0).toFixed(2);
+}
+
+function fbrPosTagColor(status?: FbrPosStatusValue | null) {
+  switch (status) {
+    case 'SYNCED':
+      return 'green';
+    case 'FAILED':
+      return 'red';
+    case 'PENDING':
+      return 'gold';
+    case 'NOT_REQUIRED':
+      return 'blue';
+    default:
+      return 'default';
+  }
+}
+
+function fbrPosTagLabel(status?: FbrPosStatusValue | null) {
+  switch (status) {
+    case 'SYNCED':
+      return 'FBR Synced';
+    case 'FAILED':
+      return 'FBR Failed';
+    case 'PENDING':
+      return 'FBR Pending';
+    case 'NOT_REQUIRED':
+      return 'Parts Only Rule';
+    default:
+      return 'No FBR';
+  }
 }
 
 function returnRequestTagColor(status: ReturnRequestStatusValue): string {
@@ -467,6 +528,7 @@ function buildPartSearchText(part: Part, supportsWholesalePricing: boolean) {
   return [
     part.code,
     part.name,
+    ...(part.applicableModels ?? []),
     `retail ${money(part.salePrice)}`,
     supportsWholesalePricing ? `wholesale ${money(getEffectiveWholesalePrice(part))}` : '',
     `available ${getImmediateAvailableQuantityForPart(part)}`,
@@ -479,6 +541,16 @@ function buildPartSearchText(part: Part, supportsWholesalePricing: boolean) {
     .toLowerCase();
 }
 
+function getWholesaleReserveMeta(
+  reserveByPartId: Record<string, WholesaleReserveRow>,
+  partId?: string | null
+): WholesaleReserveRow | null {
+  if (!partId) {
+    return null;
+  }
+  return reserveByPartId[partId] ?? null;
+}
+
 function matchesOptionSearch(
   option: { searchText?: string; data?: { searchText?: string } } | undefined,
   input: string
@@ -489,9 +561,11 @@ function matchesOptionSearch(
 }
 
 export function SalesPage() {
+  const location = useLocation();
   const { selectedShopId, user, shops } = useAuth();
   const [quickSaleForm] = Form.useForm();
   const [quickItemForm] = Form.useForm();
+  const [quickLabourForm] = Form.useForm();
   const [draftCreateForm] = Form.useForm();
   const [draftHeaderForm] = Form.useForm();
   const [draftItemForm] = Form.useForm();
@@ -501,6 +575,7 @@ export function SalesPage() {
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [employees, setEmployees] = useState<EmployeeOption[]>([]);
   const [parts, setParts] = useState<Part[]>([]);
+  const [wholesaleReserveByPartId, setWholesaleReserveByPartId] = useState<Record<string, WholesaleReserveRow>>({});
   const [quickItems, setQuickItems] = useState<SaleItemDraft[]>([]);
   const [sales, setSales] = useState<Sale[]>([]);
   const [salesLoading, setSalesLoading] = useState(false);
@@ -546,6 +621,10 @@ export function SalesPage() {
   const [inlineCustomerSubmitting, setInlineCustomerSubmitting] = useState(false);
   const [pageFeedback, setPageFeedback] = useState<SalesFeedback | null>(null);
   const [salesWorkspace, setSalesWorkspace] = useState<SalesWorkspace>('COUNTER');
+  const [priceOverrideWarning, setPriceOverrideWarning] = useState<string | null>(null);
+  const [priceOverridePendingPayload, setPriceOverridePendingPayload] = useState<object | null>(null);
+  const [wholesaleDemandWarning, setWholesaleDemandWarning] = useState<string | null>(null);
+  const [wholesaleDemandPendingPayload, setWholesaleDemandPendingPayload] = useState<object | null>(null);
   const duplicatePartResolverRef = useRef<((value: boolean) => void) | null>(null);
 
   const isSystemAdmin = user?.roles.includes('System Admin') === true;
@@ -594,6 +673,26 @@ export function SalesPage() {
 
     setSalesWorkspace((current) => (allowedWorkspaces.includes(current) ? current : allowedWorkspaces[0]));
   }, [isMainStore, isSystemAdmin, selectedShopId]);
+  useEffect(() => {
+    if (!selectedShopId) {
+      return;
+    }
+
+    const params = new URLSearchParams(location.search);
+    const nextQ = params.get('q') ?? '';
+    const nextInvoiceNo = params.get('invoiceNo') ?? '';
+    if (nextQ === salesFilters.q && nextInvoiceNo === salesFilters.invoiceNo) {
+      return;
+    }
+
+    const nextFilters = {
+      ...salesFilters,
+      q: nextQ,
+      invoiceNo: nextInvoiceNo
+    };
+    setSalesFilters(nextFilters);
+    void loadSalesData(nextFilters);
+  }, [location.search, selectedShopId]);
   const showSalesPageFeedback = useCallback((type: SalesFeedback['type'], messageText: string) => {
     setPageFeedback({ type, message: messageText });
   }, []);
@@ -618,6 +717,9 @@ export function SalesPage() {
   const quickInvoiceTaxTotal = Number(Form.useWatch('taxTotal', quickSaleForm) ?? 0);
   const quickPaidTotalValue = Form.useWatch('paidTotal', quickSaleForm);
   const quickPartId = Form.useWatch('partId', quickItemForm);
+  const highlightedSaleId = useMemo(() => new URLSearchParams(location.search).get('highlightSaleId') ?? '', [location.search]);
+  const autoOpenedSaleIdRef = useRef('');
+  const salesMasterCacheRef = useRef<Map<string, SalesMasterCacheEntry>>(new Map());
 
   const draftHeaderPricingMode = (Form.useWatch('pricingMode', draftHeaderForm) ?? selectedDraft?.pricingMode ?? 'RETAIL') as SalePricingModeValue;
   const draftConfirmPaymentType = (Form.useWatch('paymentType', draftConfirmForm) ?? 'CASH') as SalePaymentType;
@@ -650,61 +752,92 @@ export function SalesPage() {
 
   const selectedQuickPart = useMemo(() => parts.find((row) => row.id === quickPartId) ?? null, [parts, quickPartId]);
   const selectedDraftPart = useMemo(() => parts.find((row) => row.id === draftPartId) ?? null, [parts, draftPartId]);
+  const selectedQuickPartReserve = useMemo(
+    () => getWholesaleReserveMeta(wholesaleReserveByPartId, selectedQuickPart?.id),
+    [selectedQuickPart?.id, wholesaleReserveByPartId]
+  );
+  const selectedDraftPartReserve = useMemo(
+    () => getWholesaleReserveMeta(wholesaleReserveByPartId, selectedDraftPart?.id),
+    [selectedDraftPart?.id, wholesaleReserveByPartId]
+  );
   const partSelectOptions = useMemo(
     () =>
-      parts.map((part) => ({
+      sortByText(parts, (part) => part.name).map((part) => ({
         value: part.id,
         label: `${part.code} - ${part.name}`,
         searchText: buildPartSearchText(part, supportsWholesalePricing),
-        part
+        part,
+        reserve: wholesaleReserveByPartId[part.id] ?? null
       })),
-    [parts, supportsWholesalePricing]
+    [parts, supportsWholesalePricing, wholesaleReserveByPartId]
+  );
+  const customerSelectOptions = useMemo(
+    () =>
+      sortByText(customers, (customer) => customerOptionLabel(customer)).map((customer) => ({
+        value: customer.id,
+        label: customerOptionLabel(customer)
+      })),
+    [customers]
   );
   const renderPartSelectOption = useCallback(
-    (option: { data?: { part?: Part; label?: string } }) => {
+    (option: { data?: { part?: Part; label?: string; reserve?: WholesaleReserveRow | null } }) => {
       const part = option.data?.part;
+      const reserve = option.data?.reserve ?? null;
       if (!part) {
         return option.data?.label ?? null;
       }
 
+      const models = part.applicableModels ?? [];
+      const availableQty = getImmediateAvailableQuantityForPart(part);
+      const onHandQty = Number(part.stockQuantity ?? 0);
+
       return (
         <div className="sales-part-option">
-          <div className="sales-part-option__header">
-            <Typography.Text strong className="sales-part-option__code">
-              {part.code}
-            </Typography.Text>
-            <Typography.Text className="sales-part-option__name">
-              {part.name}
-            </Typography.Text>
+          <div className="sales-part-option__main">
+            <div className="sales-part-option__code">{part.code}</div>
+            <div className="sales-part-option__name">{part.name}</div>
+            <div className="sales-part-option__models">
+              {models.length > 0 ? (
+                models.map((model) => (
+                  <span
+                    key={model}
+                    className={`sales-part-option__model-badge${isDiscontinuedVehicleModel(model) ? ' sales-part-option__model-badge--discontinued' : ''}`}
+                  >
+                    {formatVehicleModelValue(model)}
+                  </span>
+                ))
+              ) : (
+                <span className="sales-part-option__model-badge">ALL MODELS</span>
+              )}
+            </div>
+          </div>
+          <div className="sales-part-option__side">
+            <div className={`sales-part-option__stockline${availableQty <= 0 ? ' sales-part-option__stockline--zero' : ''}`}>Avl {availableQty}</div>
+            <div className={`sales-part-option__stocksub${onHandQty <= 0 ? ' sales-part-option__stocksub--zero' : ''}`}>On Hand {onHandQty}</div>
+            {part.shelf ? <div className="sales-part-option__shelf">Shelf {part.shelf}</div> : null}
           </div>
           <div className="sales-part-option__meta">
             <span className="sales-part-option__pill sales-part-option__pill--stock">
-              Avl {getImmediateAvailableQuantityForPart(part)}
-            </span>
-            <span className="sales-part-option__pill">
-              On Hand {Number(part.stockQuantity ?? 0)}
-            </span>
-            <span className="sales-part-option__pill">
               Reserved {Number(part.reservedQuantity ?? 0)}
             </span>
             <span className="sales-part-option__pill sales-part-option__pill--price">
               Retail {money(part.salePrice)}
             </span>
-            {supportsWholesalePricing ? (
-              <span className="sales-part-option__pill sales-part-option__pill--price">
-                Wholesale {money(getEffectiveWholesalePrice(part))}
+            {isMainStore && reserve && reserve.reserveQty > 0 ? (
+              <span className="sales-part-option__pill sales-part-option__pill--stock">
+                Reserve {reserve.reserveQty}
               </span>
             ) : null}
-            {part.shelf ? (
-              <span className="sales-part-option__pill sales-part-option__pill--shelf">
-                Shelf {part.shelf}
+            {isMainStore && reserve && reserve.onOrderQty > 0 ? (
+              <span className="sales-part-option__pill">
+                On Order {reserve.onOrderQty}
               </span>
             ) : null}
           </div>
         </div>
       );
     },
-    [supportsWholesalePricing]
+    [isMainStore, supportsWholesalePricing]
   );
 
   const quickSubTotal = useMemo(
@@ -799,30 +932,60 @@ export function SalesPage() {
 
   const loadSalesData = async (filters: SaleFilters = salesFilters) => {
     if (!selectedShopId) {
+      setWholesaleReserveByPartId({});
       return;
     }
 
     setSalesLoading(true);
     setPageFeedback(null);
     try {
-      const [cusRes, partRes, employeeRes, saleRes] = await Promise.all([
-        api.get('/customers', { params: { shopId: selectedShopId } }),
-        api.get('/inventory/parts', { params: { shopId: selectedShopId } }),
-        api.get<EmployeeOption[]>('/hr/employees', { params: { shopId: selectedShopId } }),
-        api.get('/sales', {
-          params: {
-            shopId: selectedShopId,
-            q: filters.q.trim() || undefined,
-            invoiceNo: filters.invoiceNo.trim() || undefined,
-            status: filters.status === 'ALL' ? undefined : filters.status,
-            limit: 300
-          }
-        })
-      ]);
-      setCustomers(cusRes.data);
-      setParts(partRes.data);
-      setEmployees(employeeRes.data);
-      setSales(saleRes.data);
+      await trackAsyncOperation('sales.loadSalesData', async () => {
+        const now = Date.now();
+        const cachedMasters = salesMasterCacheRef.current.get(selectedShopId);
+        const mastersPromise =
+          cachedMasters && now - cachedMasters.loadedAt < SALES_MASTER_CACHE_TTL_MS
+            ? Promise.resolve(cachedMasters)
+            : Promise.all([
+                api.get<Customer[]>('/customers', { params: { shopId: selectedShopId, lookup: 'true' } }),
+                api.get<Part[]>('/inventory/parts', { params: { shopId: selectedShopId, lookup: 'true' } }),
+                api.get<EmployeeOption[]>('/hr/employees', { params: { shopId: selectedShopId, lookup: 'true' } })
+              ]).then(([cusRes, partRes, employeeRes]) => {
+                const nextEntry: SalesMasterCacheEntry = {
+                  customers: cusRes.data,
+                  parts: partRes.data,
+                  employees: employeeRes.data,
+                  loadedAt: Date.now()
+                };
+                salesMasterCacheRef.current.set(selectedShopId, nextEntry);
+                return nextEntry;
+              });
+
+        const [masters, saleRes, reserveRes] = await Promise.all([
+          mastersPromise,
+          api.get('/sales', {
+            params: {
+              shopId: selectedShopId,
+              q: filters.q.trim() || undefined,
+              invoiceNo: filters.invoiceNo.trim() || undefined,
+              status: filters.status === 'ALL' ? undefined : filters.status,
+              limit: 300
+            }
+          }),
+          selectedShop?.code === 'MAIN'
+            ? api.get<{ rows: WholesaleReserveRow[] }>('/sales/wholesale-demand-reserve', {
+                params: { shopId: selectedShopId }
+              })
+            : Promise.resolve({ data: { rows: [] as WholesaleReserveRow[] } })
+        ]);
+
+        setCustomers(masters.customers);
+        setParts(masters.parts);
+        setEmployees(masters.employees);
+        setWholesaleReserveByPartId(
+          Object.fromEntries((reserveRes.data.rows ?? []).map((row) => [row.partId, row]))
+        );
+        setSales(saleRes.data);
+      });
     } catch (error) {
       const detail = getApiErrorMessage(error, 'Failed to load sales data');
       showSalesPageError(detail);
@@ -882,6 +1045,75 @@ export function SalesPage() {
     }
   }, []);
 
+  useEffect(() => {
+    if (!selectedShopId || !highlightedSaleId || salesLoading) {
+      return;
+    }
+
+    const autoOpenKey = `${selectedShopId}:${highlightedSaleId}`;
+    if (autoOpenedSaleIdRef.current === autoOpenKey) {
+      return;
+    }
+
+    const match = sales.find((sale) => sale.id === highlightedSaleId);
+    if (!match) {
+      return;
+    }
+
+    autoOpenedSaleIdRef.current = autoOpenKey;
+    void openInvoiceView(match.id);
+  }, [highlightedSaleId, openInvoiceView, sales, salesLoading, selectedShopId]);
+
+  const maybePrintInvoice = useCallback(async (sale: Pick<Sale, 'id' | 'invoiceNo' | 'fbrPosStatus' | 'fbrPosError'>) => {
+    if (sale.fbrPosStatus === 'FAILED') {
+      const detail = sale.fbrPosError?.trim() || 'FBR POS sync failed';
+      message.warning(`${sale.invoiceNo} was saved, but FBR POS sync failed. Retry before using the final FBR bill. ${detail}`);
+      return;
+    }
+
+    if (sale.fbrPosStatus === 'PENDING') {
+      message.warning(`${sale.invoiceNo} was saved, but FBR POS sync is still pending. Retry before using the final FBR bill.`);
+      return;
+    }
+
+    await openPrintDocument(`/sales/${sale.id}/print`);
+  }, []);
+
+  const retryFbrPosSync = useCallback(
+    async (saleId: string) => {
+      setPageFeedback(null);
+      try {
+        const response = await api.post<{
+          invoiceNo: string;
+          fbrPosStatus: FbrPosStatusValue;
+          fbrPosInvoiceNo?: string | null;
+          fbrPosError?: string | null;
+        }>(`/sales/${saleId}/fbr-pos/retry`);
+
+        await loadSalesData();
+        if (invoiceViewTarget?.id === saleId) {
+          await openInvoiceView(saleId);
+        }
+
+        if (response.data.fbrPosStatus === 'SYNCED') {
+          message.success(`FBR POS synced for ${response.data.invoiceNo}`);
+          await openPrintDocument(`/sales/${saleId}/print`);
+          return;
+        }
+
+        message.warning(
+          response.data.fbrPosError?.trim() ||
+            `FBR POS sync is ${fbrPosTagLabel(response.data.fbrPosStatus)} for ${response.data.invoiceNo}`
+        );
+      } catch (error) {
+        const detail = getApiErrorMessage(error, 'Failed to retry FBR POS sync');
+        showSalesPageError(detail);
+        message.error(detail);
+      }
+    },
+    [invoiceViewTarget?.id, loadSalesData, openInvoiceView, showSalesPageError]
+  );
+
   const loadReturnRequests = useCallback(async () => {
     if (!selectedShopId || !isSystemAdmin) {
       setReturnRequests([]);
@@ -909,6 +1141,7 @@ export function SalesPage() {
 
   useEffect(() => {
     setQuickItems([]);
+    quickLabourForm.resetFields();
     setSalesFilters(DEFAULT_FILTERS);
     setDraftFilters(DEFAULT_DRAFT_FILTERS);
     setDrafts([]);
@@ -1198,6 +1431,7 @@ export function SalesPage() {
       ...prev,
       {
         partId: part.id,
+        itemType: 'PART' as const,
         description: part.name,
         quantity: requestedQuantity,
         unitPrice: Number(values.unitPrice ?? getPartSalePrice(part.id, quickSelectedPricingMode)),
@@ -1209,6 +1443,38 @@ export function SalesPage() {
     quickItemForm.setFieldsValue({ quantity: 1, discount: 0 });
   };
 
+  const addQuickLabourItem = () => {
+    const values = quickLabourForm.getFieldsValue() as {
+      labourDescription?: string;
+      labourQty?: number;
+      labourUnitPrice?: number;
+      labourDiscount?: number;
+    };
+    const desc = values.labourDescription?.trim();
+    if (!desc) {
+      message.error('Enter a description for the labour item');
+      return;
+    }
+    const qty = Number(values.labourQty ?? 1);
+    const unitPrice = Number(values.labourUnitPrice ?? 0);
+    if (unitPrice <= 0) {
+      message.error('Unit price must be greater than 0 for a labour charge');
+      return;
+    }
+    setQuickItems((prev) => [
+      ...prev,
+      {
+        itemType: 'LABOUR' as const,
+        description: desc,
+        quantity: qty,
+        unitPrice,
+        discount: Number(values.labourDiscount ?? 0)
+      }
+    ]);
+    quickLabourForm.resetFields();
+    quickLabourForm.setFieldsValue({ labourQty: 1, labourDiscount: 0 });
+  };
+
   const createQuickSale = async (values: {
     customerId?: string;
     pricingMode?: SalePricingModeValue;
@@ -1218,7 +1484,7 @@ export function SalesPage() {
     paidTotal?: number;
   }) => {
     if (!selectedShopId || quickItems.length === 0) {
-      message.error('Add at least one sale item');
+      message.error('Add at least one sale item (part or labour)');
       return;
     }
 
@@ -1232,7 +1498,9 @@ export function SalesPage() {
       return;
     }
 
+    // Stock check only applies to parts (labour items have no inventory)
     const stockIssues = quickItems
+      .filter((item) => item.itemType === 'PART')
       .map((item) => {
         const part = parts.find((entry) => entry.id === item.partId);
         const availableQty = getImmediateAvailableQuantityForPart(part);
@@ -1254,26 +1522,102 @@ export function SalesPage() {
     }
 
     setPageFeedback(null);
+    const payload = {
+      shopId: selectedShopId,
+      customerId: values.customerId,
+      invoiceType: 'QUICK',
+      pricingMode: supportsWholesalePricing ? (values.pricingMode ?? 'RETAIL') : 'RETAIL',
+      discountTotal: values.discountTotal || 0,
+      taxTotal: values.taxTotal || 0,
+      paidTotal: values.paidTotal,
+      // Strip frontend-only `itemType` before sending to API
+      items: quickItems.map(({ itemType: _type, ...rest }) => rest)
+    };
     try {
-      const res = await api.post<Sale>('/sales', {
-        shopId: selectedShopId,
-        customerId: values.customerId,
-        pricingMode: supportsWholesalePricing ? (values.pricingMode ?? 'RETAIL') : 'RETAIL',
-        discountTotal: values.discountTotal || 0,
-        taxTotal: values.taxTotal || 0,
-        paidTotal: values.paidTotal,
-        items: quickItems
-      });
+      const res = await api.post<Sale>('/sales', payload);
       message.success('Sale created');
       setQuickItems([]);
       quickSaleForm.resetFields();
       quickSaleForm.setFieldsValue({ pricingMode: 'RETAIL', paymentType: 'CASH' });
+      quickLabourForm.resetFields();
       await loadSalesData();
       showSalesPageSuccess(`Invoice ${res.data.invoiceNo} created successfully.`);
-    } catch (error) {
-      const detail = getApiErrorMessage(error, 'Failed to create sale');
+      await maybePrintInvoice(res.data);
+    } catch (error: unknown) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const status = (error as any)?.response?.status;
+      const detail = getApiErrorMessage(error as Error, 'Failed to create sale');
+      if (status === 428) {
+        setWholesaleDemandWarning(detail);
+        setWholesaleDemandPendingPayload(payload);
+      } else if (status === 422) {
+        // Below current cost but above FIFO cost — admin must acknowledge
+        setPriceOverrideWarning(detail);
+        setPriceOverridePendingPayload(payload);
+      } else {
+        showSalesPageError(detail);
+        message.error(detail);
+      }
+    }
+  };
+
+  const confirmPriceOverride = async () => {
+    if (!priceOverridePendingPayload) return;
+    try {
+      const res = await api.post<Sale>('/sales', { ...priceOverridePendingPayload, adminPriceOverride: true });
+      setPriceOverrideWarning(null);
+      setPriceOverridePendingPayload(null);
+      message.success('Sale created with admin price override');
+      setQuickItems([]);
+      quickSaleForm.resetFields();
+      quickSaleForm.setFieldsValue({ pricingMode: 'RETAIL', paymentType: 'CASH' });
+      quickLabourForm.resetFields();
+      await loadSalesData();
+      showSalesPageSuccess(`Invoice ${res.data.invoiceNo} created successfully.`);
+      await maybePrintInvoice(res.data);
+    } catch (error: unknown) {
+      const detail = getApiErrorMessage(error as Error, 'Failed to create sale');
       showSalesPageError(detail);
       message.error(detail);
+      setPriceOverrideWarning(null);
+      setPriceOverridePendingPayload(null);
+    }
+  };
+
+  const confirmWholesaleDemandOverride = async () => {
+    if (!wholesaleDemandPendingPayload) return;
+    try {
+      const res = await api.post<Sale>('/sales', {
+        ...wholesaleDemandPendingPayload,
+        wholesaleDemandOverride: true
+      });
+      setWholesaleDemandWarning(null);
+      setWholesaleDemandPendingPayload(null);
+      message.success('Sale created with Main Store demand caution acknowledged');
+      setQuickItems([]);
+      quickSaleForm.resetFields();
+      quickSaleForm.setFieldsValue({ pricingMode: 'RETAIL', paymentType: 'CASH' });
+      quickLabourForm.resetFields();
+      await loadSalesData();
+      showSalesPageSuccess(`Invoice ${res.data.invoiceNo} created successfully.`);
+      await maybePrintInvoice(res.data);
+    } catch (error: unknown) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const status = (error as any)?.response?.status;
+      const detail = getApiErrorMessage(error as Error, 'Failed to create sale');
+      if (status === 422) {
+        setWholesaleDemandWarning(null);
+        setPriceOverrideWarning(detail);
+        setPriceOverridePendingPayload({
+          ...wholesaleDemandPendingPayload,
+          wholesaleDemandOverride: true
+        });
+      } else {
+        showSalesPageError(detail);
+        message.error(detail);
+        setWholesaleDemandWarning(null);
+        setWholesaleDemandPendingPayload(null);
+      }
     }
   };
 
@@ -1346,7 +1690,20 @@ export function SalesPage() {
         region: values.region.trim(),
         salesManagerName: String(values.salesManagerName ?? '').trim()
       });
-      setCustomers((prev) => [res.data, ...prev.filter((customer) => customer.id !== res.data.id)]);
+      setCustomers((prev) => {
+        const nextCustomers = [res.data, ...prev.filter((customer) => customer.id !== res.data.id)];
+        if (selectedShopId) {
+          const cached = salesMasterCacheRef.current.get(selectedShopId);
+          if (cached) {
+            salesMasterCacheRef.current.set(selectedShopId, {
+              ...cached,
+              customers: nextCustomers,
+              loadedAt: Date.now()
+            });
+          }
+        }
+        return nextCustomers;
+      });
       draftCreateForm.setFieldsValue({ customerId: res.data.id });
       setInlineCustomerOpen(false);
       inlineCustomerForm.resetFields();
@@ -1682,7 +2039,7 @@ export function SalesPage() {
       setDraftConfirmOpen(false);
       await Promise.all([loadSalesData(), loadDrafts()]);
       showSalesPageSuccess(`Invoice ${res.data.invoiceNo} saved and ready to print.`);
-      await openPrintDocument(`/sales/${res.data.id}/print`);
+      await maybePrintInvoice(res.data);
     } catch (error) {
       const detail = getApiErrorMessage(error, 'Failed to confirm draft invoice');
       setDraftConfirmError(detail);
@@ -1978,13 +2335,10 @@ export function SalesPage() {
             allowClear
             showSearch
             optionFilterProp="label"
-            options={customers.map((customer) => ({
-              value: customer.id,
-              label: customerOptionLabel(customer)
-            }))}
+            options={customerSelectOptions}
           />
         </Form.Item>
-        <Card size="small" title="Add Item">
+        <Card size="small" title="Add Part">
           <Form form={quickItemForm} layout="vertical">
             <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
               <Select
@@ -2023,6 +2377,12 @@ export function SalesPage() {
                   {supportsWholesalePricing ? (
                     <Tag color="purple">Wholesale {money(getEffectiveWholesalePrice(selectedQuickPart))}</Tag>
                   ) : null}
+                  {isMainStore && selectedQuickPartReserve && selectedQuickPartReserve.reserveQty > 0 ? (
+                    <Tag color="magenta">Monthly Reserve {selectedQuickPartReserve.reserveQty}</Tag>
+                  ) : null}
+                  {isMainStore && selectedQuickPartReserve && selectedQuickPartReserve.onOrderQty > 0 ? (
+                    <Tag color="gold">On Order {selectedQuickPartReserve.onOrderQty}</Tag>
+                  ) : null}
                   {selectedQuickPart.shelf ? <Tag color="geekblue">Shelf {selectedQuickPart.shelf}</Tag> : null}
                 </Space>
               </div>
@@ -2038,7 +2398,32 @@ export function SalesPage() {
                 <InputNumber min={0} style={{ width: '100%' }} />
               </Form.Item>
             </Space>
-            <Button onClick={() => void addQuickItem()}>Add Item</Button>
+            <Button onClick={() => void addQuickItem()}>Add Part</Button>
+          </Form>
+        </Card>
+
+        <Card size="small" title="Add Quick Labour" style={{ marginTop: 12 }}>
+          <Form form={quickLabourForm} layout="vertical">
+            <Form.Item
+              name="labourDescription"
+              label="Description"
+              rules={[{ required: true, message: 'Enter a description' }]}
+              getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+            >
+              <Input placeholder="e.g. Oil change, AC service, labour charge" />
+            </Form.Item>
+            <Space style={{ display: 'flex' }}>
+              <Form.Item name="labourQty" label="Qty" initialValue={1} style={{ flex: 1 }}>
+                <InputNumber min={1} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item name="labourUnitPrice" label="Unit Price" rules={[{ required: true, message: 'Enter price' }]} style={{ flex: 1 }}>
+                <InputNumber min={0} style={{ width: '100%' }} />
+              </Form.Item>
+              <Form.Item name="labourDiscount" label="Discount" initialValue={0} style={{ flex: 1 }}>
+                <InputNumber min={0} style={{ width: '100%' }} />
+              </Form.Item>
+            </Space>
+            <Button onClick={addQuickLabourItem}>Add Labour</Button>
           </Form>
         </Card>
 
@@ -2050,6 +2435,14 @@ export function SalesPage() {
           scroll={{ x: 'max-content', y: 260 }}
           dataSource={quickItems}
           columns={[
+            {
+              title: 'Type',
+              dataIndex: 'itemType',
+              width: 80,
+              render: (t: string) => (
+                <Tag color={t === 'LABOUR' ? 'purple' : 'blue'}>{t === 'LABOUR' ? 'Labour' : 'Part'}</Tag>
+              )
+            },
             { title: 'Item', dataIndex: 'description' },
             { title: 'Qty', dataIndex: 'quantity' },
             { title: 'Unit', render: (_, row) => money(row.unitPrice) },
@@ -2287,6 +2680,12 @@ export function SalesPage() {
                         <Tag color="cyan">Retail {money(selectedDraftPart.salePrice)}</Tag>
                         {supportsWholesalePricing ? (
                           <Tag color="purple">Wholesale {money(getEffectiveWholesalePrice(selectedDraftPart))}</Tag>
+                        ) : null}
+                        {isMainStore && selectedDraftPartReserve && selectedDraftPartReserve.reserveQty > 0 ? (
+                          <Tag color="magenta">Monthly Reserve {selectedDraftPartReserve.reserveQty}</Tag>
+                        ) : null}
+                        {isMainStore && selectedDraftPartReserve && selectedDraftPartReserve.onOrderQty > 0 ? (
+                          <Tag color="gold">On Order {selectedDraftPartReserve.onOrderQty}</Tag>
                         ) : null}
                         {selectedDraftPart.shelf ? <Tag color="geekblue">Shelf {selectedDraftPart.shelf}</Tag> : null}
                       </Space>
@@ -2628,6 +3027,7 @@ export function SalesPage() {
         className="sales-register-table"
         dataSource={visibleSales}
         scroll={{ x: 'max-content', y: 540 }}
+        rowClassName={(row) => (row.id === highlightedSaleId ? 'search-highlight-row' : '')}
         onRow={(row) => ({
           onClick: () => void openInvoiceView(row.id),
           style: { cursor: 'pointer' }
@@ -2641,6 +3041,10 @@ export function SalesPage() {
           {
             title: 'Price Tier',
             render: (_, row) => row.pricingMode ?? 'RETAIL'
+          },
+          {
+            title: 'FBR POS',
+            render: (_, row) => <Tag color={fbrPosTagColor(row.fbrPosStatus)}>{fbrPosTagLabel(row.fbrPosStatus)}</Tag>
           },
           {
             title: 'Credit Void',
@@ -2781,6 +3185,10 @@ export function SalesPage() {
             render: (_, row) => row.pricingMode ?? 'RETAIL'
           },
           {
+            title: 'FBR POS',
+            render: (_, row) => <Tag color={fbrPosTagColor(row.fbrPosStatus)}>{fbrPosTagLabel(row.fbrPosStatus)}</Tag>
+          },
+          {
             title: 'Credit Void',
             render: (_, row) => {
               if (!row.manualBookNo || !row.manualPageNo) {
@@ -2818,6 +3226,72 @@ export function SalesPage() {
 
   return (
     <>
+      <div style={{ display: 'none' }} aria-hidden="true">
+        {isMainStore ? (
+          <>
+            <Form form={quickSaleForm} layout="vertical">
+              <Form.Item name="pricingMode" hidden>
+                <Input />
+              </Form.Item>
+              <Form.Item name="paymentType" hidden>
+                <Input />
+              </Form.Item>
+              <Form.Item name="discountTotal" hidden>
+                <InputNumber />
+              </Form.Item>
+              <Form.Item name="taxTotal" hidden>
+                <InputNumber />
+              </Form.Item>
+              <Form.Item name="paidTotal" hidden>
+                <InputNumber />
+              </Form.Item>
+            </Form>
+            <Form form={quickItemForm} layout="vertical">
+              <Form.Item name="partId" hidden>
+                <Input />
+              </Form.Item>
+            </Form>
+            <Form form={quickLabourForm} layout="vertical" />
+          </>
+        ) : null}
+
+        {!isMainStore || !selectedDraft ? (
+          <>
+            <Form form={draftHeaderForm} layout="vertical">
+              <Form.Item name="pricingMode" hidden>
+                <Input />
+              </Form.Item>
+            </Form>
+            <Form form={draftItemForm} layout="vertical">
+              <Form.Item name="partId" hidden>
+                <Input />
+              </Form.Item>
+            </Form>
+          </>
+        ) : null}
+
+        {!draftCreateOpen ? <Form form={draftCreateForm} layout="vertical" /> : null}
+        {!inlineCustomerOpen ? <Form form={inlineCustomerForm} layout="vertical" /> : null}
+        {!draftLineEditTarget ? <Form form={draftLineEditForm} layout="vertical" /> : null}
+
+        {!draftConfirmOpen ? (
+          <Form form={draftConfirmForm} layout="vertical">
+            <Form.Item name="paymentType" hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name="discountTotal" hidden>
+              <InputNumber />
+            </Form.Item>
+            <Form.Item name="taxTotal" hidden>
+              <InputNumber />
+            </Form.Item>
+            <Form.Item name="paidTotal" hidden>
+              <InputNumber />
+            </Form.Item>
+          </Form>
+        ) : null}
+      </div>
+
       <Modal
         open={draftCreateOpen}
         title="New Demand Draft"
@@ -2831,7 +3305,7 @@ export function SalesPage() {
             setDraftCreateOpen(false);
           }
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={draftCreateForm}
@@ -2855,10 +3329,7 @@ export function SalesPage() {
                   showSearch
                   optionFilterProp="label"
                   placeholder="Search business name, customer, phone, region..."
-                  options={customers.map((customer) => ({
-                    value: customer.id,
-                    label: customerOptionLabel(customer)
-                  }))}
+                  options={customerSelectOptions}
                 />
               </Form.Item>
             </Col>
@@ -2894,7 +3365,7 @@ export function SalesPage() {
               </Col>
             ) : null}
             <Col xs={24} md={supportsWholesalePricing ? 16 : 24}>
-              <Form.Item name="notes" label="Draft Notes">
+              <Form.Item name="notes" label="Draft Notes" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
                 <Input placeholder="Optional notes for demand/arranging desk" />
               </Form.Item>
             </Col>
@@ -2905,6 +3376,8 @@ export function SalesPage() {
       <Modal
         open={inlineCustomerOpen}
         title="Add New Customer"
+        width={1040}
+        className="sales-inline-customer-modal"
         okText="Save Customer"
         onOk={() => void submitInlineCustomer()}
         confirmLoading={inlineCustomerSubmitting}
@@ -2913,7 +3386,7 @@ export function SalesPage() {
             setInlineCustomerOpen(false);
           }
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={inlineCustomerForm}
@@ -2923,73 +3396,67 @@ export function SalesPage() {
             message.error(errorFields[0]?.errors?.[0] ?? 'Please fill the customer form correctly');
           }}
         >
-          <Typography.Paragraph type="secondary">
+          <Typography.Paragraph type="secondary" className="sales-inline-customer-note">
             Contact Number must be unique in this entity and must follow `0000-0000000`.
           </Typography.Paragraph>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item
-                name="businessName"
-                label="Business Name"
-                rules={[{ required: true, message: 'Business Name is required' }]}
-              >
-                <Input placeholder="Business / shop name" />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="fullName"
-                label="Customer Name"
-                rules={[{ required: true, message: 'Customer Name is required' }]}
-              >
-                <Input placeholder="Customer contact person" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={12}>
-              <Form.Item
-                name="phone"
-                label="Contact Number"
-                rules={[
-                  { required: true, message: 'Contact Number is required' },
-                  { pattern: CUSTOMER_PHONE_REGEX, message: CUSTOMER_PHONE_MESSAGE }
-                ]}
-              >
-                <Input
-                  maxLength={12}
-                  placeholder="0301-2345678"
-                  onChange={(event) => {
-                    inlineCustomerForm.setFieldsValue({
-                      phone: formatCustomerPhoneInput(event.target.value)
-                    });
-                  }}
-                />
-              </Form.Item>
-            </Col>
-            <Col span={12}>
-              <Form.Item
-                name="region"
-                label="Region"
-                rules={[{ required: true, message: 'Region is required' }]}
-              >
-                <Input placeholder="Region / market area" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={24}>
-              <Form.Item
-                name="address"
-                label="Business Address"
-                rules={[{ required: true, message: 'Business Address is required' }]}
-              >
-                <Input.TextArea rows={2} placeholder="Business address" />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Row gutter={12}>
-            <Col span={24}>
+          <div className="sales-inline-customer-layout">
+            <Card size="small" title="Business & Contact" className="sales-inline-customer-panel sales-inline-customer-panel--accent">
+              <Row gutter={12}>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    name="businessName"
+                    label="Business Name"
+                    rules={[{ required: true, message: 'Business Name is required' }]}
+                    getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                  >
+                    <Input placeholder="Business / shop name" />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    name="fullName"
+                    label="Customer Name"
+                    rules={[{ required: true, message: 'Customer Name is required' }]}
+                    getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                  >
+                    <Input placeholder="Customer contact person" />
+                  </Form.Item>
+                </Col>
+              </Row>
+              <Row gutter={12}>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    name="phone"
+                    label="Contact Number"
+                    rules={[
+                      { required: true, message: 'Contact Number is required' },
+                      { pattern: CUSTOMER_PHONE_REGEX, message: CUSTOMER_PHONE_MESSAGE }
+                    ]}
+                  >
+                    <Input
+                      maxLength={12}
+                      placeholder="0301-2345678"
+                      onChange={(event) => {
+                        inlineCustomerForm.setFieldsValue({
+                          phone: formatCustomerPhoneInput(event.target.value)
+                        });
+                      }}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    name="region"
+                    label="Region"
+                    rules={[{ required: true, message: 'Region is required' }]}
+                    getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                  >
+                    <Input placeholder="Region / market area" />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </Card>
+            <Card size="small" title="Territory & Assignment" className="sales-inline-customer-panel">
               <Form.Item
                 name="salesManagerName"
                 label="Sales Manager"
@@ -3002,8 +3469,16 @@ export function SalesPage() {
                   options={salesManagerOptions}
                 />
               </Form.Item>
-            </Col>
-          </Row>
+              <Form.Item
+                name="address"
+                label="Business Address"
+                rules={[{ required: true, message: 'Business Address is required' }]}
+                getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+              >
+                <Input.TextArea rows={5} placeholder="Business address" />
+              </Form.Item>
+            </Card>
+          </div>
         </Form>
       </Modal>
 
@@ -3036,185 +3511,150 @@ export function SalesPage() {
       </Modal>
 
       <Modal
-        open={invoiceViewOpen}
-        title={invoiceViewTarget ? `Invoice — ${invoiceViewTarget.invoiceNo}` : 'Invoice Details'}
-        width={980}
+        open={Boolean(wholesaleDemandWarning)}
+        title="Main Store Wholesale Caution"
+        closable={false}
+        maskClosable={false}
+        keyboard={false}
         footer={[
           <Button
-            key="close"
+            key="cancel"
             onClick={() => {
+              setWholesaleDemandWarning(null);
+              setWholesaleDemandPendingPayload(null);
+            }}
+          >
+            Cancel
+          </Button>,
+          <Button key="confirm" type="primary" onClick={() => void confirmWholesaleDemandOverride()}>
+            Proceed Anyway
+          </Button>
+        ]}
+      >
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Alert
+            type="warning"
+            showIcon
+            message="Wholesale Qty Is Touching Platform Demand Reserve"
+            description={wholesaleDemandWarning ?? ''}
+          />
+          <Typography.Text>
+            This does not block the sale. It is a Main Store caution so you can check whether the item is already in purchase and whether branch demand coverage stays safe.
+          </Typography.Text>
+        </Space>
+      </Modal>
+
+      {/* Admin price override confirmation — shown when selling below current cost but above FIFO cost */}
+      <Modal
+        open={Boolean(priceOverrideWarning)}
+        title="Admin Acknowledgment Required"
+        closable={false}
+        maskClosable={false}
+        keyboard={false}
+        footer={[
+          <Button
+            key="cancel"
+            onClick={() => {
+              setPriceOverrideWarning(null);
+              setPriceOverridePendingPayload(null);
+            }}
+          >
+            Cancel
+          </Button>,
+          <Button key="confirm" type="primary" danger onClick={() => void confirmPriceOverride()}>
+            Acknowledge & Proceed
+          </Button>
+        ]}
+      >
+        <Space direction="vertical" size={8} style={{ width: '100%' }}>
+          <Alert
+            type="warning"
+            showIcon
+            message="Selling Below Current Purchase Cost"
+            description={priceOverrideWarning ?? ''}
+          />
+          <Typography.Text>
+            The item(s) above are priced below the current purchase cost, but still above the original (FIFO) batch cost.
+            This means an older batch at a lower price is available.
+          </Typography.Text>
+          <Typography.Text type="secondary">
+            As an admin, you can acknowledge this and proceed. The sale will be recorded with your authorisation.
+          </Typography.Text>
+        </Space>
+      </Modal>
+
+      {invoiceViewOpen ? (
+        <Suspense
+          fallback={
+            <Modal
+              open
+              title={invoiceViewTarget ? `Invoice — ${invoiceViewTarget.invoiceNo}` : 'Invoice Details'}
+              footer={null}
+              onCancel={() => {
+                setInvoiceViewOpen(false);
+                setInvoiceViewTarget(null);
+                setInvoiceViewFeedback(null);
+              }}
+              destroyOnHidden
+            >
+              <Typography.Text type="secondary">Loading invoice details...</Typography.Text>
+            </Modal>
+          }
+        >
+          <LazySalesInvoiceViewModal
+            open={invoiceViewOpen}
+            loading={invoiceViewLoading}
+            feedback={invoiceViewFeedback}
+            invoice={invoiceViewTarget}
+            footer={[
+              <Button
+                key="close"
+                onClick={() => {
+                  setInvoiceViewOpen(false);
+                  setInvoiceViewTarget(null);
+                  setInvoiceViewFeedback(null);
+                }}
+              >
+                Close
+              </Button>,
+              <Button
+                key="print"
+                type="primary"
+                disabled={!invoiceViewTarget}
+                onClick={() => {
+                  if (invoiceViewTarget) {
+                    void maybePrintInvoice(invoiceViewTarget);
+                  }
+                }}
+              >
+                Print Invoice
+              </Button>,
+              invoiceViewTarget &&
+              invoiceViewTarget.fbrPosStatus !== 'SYNCED' &&
+              invoiceViewTarget.fbrPosStatus !== 'NOT_REQUIRED' ? (
+                <Button key="retry-fbr" onClick={() => void retryFbrPosSync(invoiceViewTarget.id)}>
+                  Retry FBR POS
+                </Button>
+              ) : null,
+              invoiceViewTarget ? (
+                <span key="void-action">{renderCreditSaleVoidButton(invoiceViewTarget)}</span>
+              ) : null,
+              invoiceViewTarget ? (
+                <span key="edit-voucher-action">{renderVoucherEditButton(invoiceViewTarget)}</span>
+              ) : null,
+              invoiceViewTarget ? (
+                <span key="return-action">{renderReturnRequestButton(invoiceViewTarget)}</span>
+              ) : null
+            ]}
+            onClose={() => {
               setInvoiceViewOpen(false);
               setInvoiceViewTarget(null);
               setInvoiceViewFeedback(null);
             }}
-          >
-            Close
-          </Button>,
-          <Button
-            key="print"
-            type="primary"
-            disabled={!invoiceViewTarget}
-            onClick={() => {
-              if (invoiceViewTarget) {
-                void openPrintDocument(`/sales/${invoiceViewTarget.id}/print`);
-              }
-            }}
-          >
-            Print Invoice
-          </Button>,
-          invoiceViewTarget ? (
-            <span key="void-action">{renderCreditSaleVoidButton(invoiceViewTarget)}</span>
-          ) : null,
-          invoiceViewTarget ? (
-            <span key="edit-voucher-action">{renderVoucherEditButton(invoiceViewTarget)}</span>
-          ) : null,
-          invoiceViewTarget ? (
-            <span key="return-action">{renderReturnRequestButton(invoiceViewTarget)}</span>
-          ) : null
-        ]}
-        onCancel={() => {
-          setInvoiceViewOpen(false);
-          setInvoiceViewTarget(null);
-          setInvoiceViewFeedback(null);
-        }}
-        destroyOnClose
-      >
-        <Space direction="vertical" size={14} style={{ width: '100%' }}>
-          {invoiceViewFeedback ? <Alert type={invoiceViewFeedback.type} showIcon message={invoiceViewFeedback.message} /> : null}
-          {invoiceViewLoading ? (
-            <Typography.Text type="secondary">Loading invoice details...</Typography.Text>
-          ) : invoiceViewTarget ? (
-            <>
-              {(() => {
-                const latestCreditVoidRequest = getLatestCreditSaleVoidRequest(invoiceViewTarget);
-                if (!invoiceViewTarget.manualBookNo || !invoiceViewTarget.manualPageNo) {
-                  return null;
-                }
-
-                return (
-                  <Alert
-                    type={
-                      latestCreditVoidRequest?.status === 'APPROVED'
-                        ? 'error'
-                        : latestCreditVoidRequest?.status === 'REQUESTED'
-                          ? 'warning'
-                          : latestCreditVoidRequest?.status === 'REJECTED'
-                            ? 'info'
-                            : 'success'
-                    }
-                    showIcon
-                    message={creditSaleVoidTagLabel(latestCreditVoidRequest?.status)}
-                    description={
-                      latestCreditVoidRequest
-                        ? `${latestCreditVoidRequest.reason}${
-                            latestCreditVoidRequest.reviewNotes ? ` | Review: ${latestCreditVoidRequest.reviewNotes}` : ''
-                          }`
-                        : `Manual credit sale voucher B# ${invoiceViewTarget.manualBookNo} / P# ${invoiceViewTarget.manualPageNo}`
-                    }
-                  />
-                );
-              })()}
-              <Descriptions bordered size="small" column={2}>
-                <Descriptions.Item label="Invoice">{invoiceViewTarget.invoiceNo}</Descriptions.Item>
-                <Descriptions.Item label="Status">{invoiceViewTarget.status}</Descriptions.Item>
-                <Descriptions.Item label="Business Name">{getCustomerDisplayName(invoiceViewTarget.customer)}</Descriptions.Item>
-                <Descriptions.Item label="Contact Name">{invoiceViewTarget.customer?.fullName?.trim() || '-'}</Descriptions.Item>
-                <Descriptions.Item label="Shop">
-                  {invoiceViewTarget.shop?.code ? `${invoiceViewTarget.shop.code} - ${invoiceViewTarget.shop.name ?? ''}` : '-'}
-                </Descriptions.Item>
-                <Descriptions.Item label="Date">{dayjs(invoiceViewTarget.saleDate).format('YYYY-MM-DD HH:mm')}</Descriptions.Item>
-                <Descriptions.Item label="Price Tier">{invoiceViewTarget.pricingMode ?? 'RETAIL'}</Descriptions.Item>
-                <Descriptions.Item label="Payment Method">{invoiceViewTarget.paymentMethod ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Credit Voucher Ref">
-                  {invoiceViewTarget.manualBookNo && invoiceViewTarget.manualPageNo ? (
-                    <Space direction="vertical" size={2}>
-                      <span><strong>B# {invoiceViewTarget.manualBookNo} / P# {invoiceViewTarget.manualPageNo}</strong></span>
-                      <span>Paid: {Number(invoiceViewTarget.paidTotal).toFixed(2)} | Due: {Number(invoiceViewTarget.dueTotal).toFixed(2)}</span>
-                      {(() => {
-                        const er = getLatestVoucherEditRequest(invoiceViewTarget);
-                        if (!er) return null;
-                        const color = er.status === 'APPROVED' ? 'green' : er.status === 'REQUESTED' ? 'orange' : 'default';
-                        return (
-                          <Tag color={color}>
-                            {er.status === 'APPROVED'
-                              ? `Voucher changed → B# ${er.newBookNo} / P# ${er.newPageNo}`
-                              : er.status === 'REQUESTED'
-                                ? `Edit pending: B# ${er.newBookNo} / P# ${er.newPageNo}`
-                                : `Edit rejected: ${er.reviewNotes || ''}`}
-                          </Tag>
-                        );
-                      })()}
-                    </Space>
-                  ) : '-'}
-                </Descriptions.Item>
-                <Descriptions.Item label="Credit Void Status">
-                  {invoiceViewTarget.manualBookNo && invoiceViewTarget.manualPageNo ? (
-                    <Tag color={creditSaleVoidTagColor(getLatestCreditSaleVoidRequest(invoiceViewTarget)?.status)}>
-                      {creditSaleVoidTagLabel(getLatestCreditSaleVoidRequest(invoiceViewTarget)?.status)}
-                    </Tag>
-                  ) : (
-                    '-'
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label="Job Card">{invoiceViewTarget.serviceJob?.jobNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Chassis No">{invoiceViewTarget.serviceJob?.vehicleChassisNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Vehicle Reg">{invoiceViewTarget.serviceJob?.vehicleRegistrationNo ?? '-'}</Descriptions.Item>
-                <Descriptions.Item label="Phone">{invoiceViewTarget.customer?.phone?.trim() || '-'}</Descriptions.Item>
-              </Descriptions>
-
-              <Table
-                rowKey="id"
-                size="small"
-                virtual
-                pagination={false}
-                scroll={{ x: 'max-content', y: 320 }}
-                dataSource={invoiceViewTarget.items ?? []}
-                columns={[
-                  {
-                    title: 'Item',
-                    render: (_, row: SaleInvoiceItem) => (
-                      <Space direction="vertical" size={0}>
-                        <Typography.Text strong>{row.part?.code ? `${row.part.code} - ${row.description}` : row.description}</Typography.Text>
-                        <Typography.Text type="secondary">
-                          Qty {row.quantity} | Returned {Number(row.quantityReturned ?? 0)}
-                        </Typography.Text>
-                      </Space>
-                    )
-                  },
-                  {
-                    title: 'Unit Price',
-                    width: 120,
-                    render: (_, row: SaleInvoiceItem) => money(row.unitPrice)
-                  },
-                  {
-                    title: 'Line Total',
-                    width: 120,
-                    render: (_, row: SaleInvoiceItem) => money(row.lineTotal)
-                  }
-                ]}
-              />
-
-              <Descriptions bordered size="small" column={2}>
-                <Descriptions.Item label="Sub Total">{money(invoiceViewTarget.subTotal)}</Descriptions.Item>
-                <Descriptions.Item label="Discount">{money(invoiceViewTarget.discountTotal)}</Descriptions.Item>
-                <Descriptions.Item label="Tax">{money(invoiceViewTarget.taxTotal)}</Descriptions.Item>
-                <Descriptions.Item label="Net Total">{money(invoiceViewTarget.netTotal)}</Descriptions.Item>
-                <Descriptions.Item label="Paid">{money(invoiceViewTarget.paidTotal)}</Descriptions.Item>
-                <Descriptions.Item label="Due">{money(invoiceViewTarget.dueTotal)}</Descriptions.Item>
-              </Descriptions>
-
-              {invoiceViewTarget.notes?.trim() ? (
-                <div>
-                  <Typography.Text type="secondary">Notes</Typography.Text>
-                  <div>{invoiceViewTarget.notes}</div>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <Alert type="warning" showIcon message="Invoice details are not available right now." />
-          )}
-        </Space>
-      </Modal>
+            money={money}
+          />
+        </Suspense>
+      ) : null}
 
       <Modal
         open={Boolean(voucherEditModalState)}
@@ -3226,7 +3666,7 @@ export function SalesPage() {
           if (voucherEditSubmitting) return;
           setVoucherEditModalState(null);
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {voucherEditModalState ? (
@@ -3271,13 +3711,13 @@ export function SalesPage() {
           <Input.TextArea
             rows={3}
             value={voucherEditReason}
-            onChange={(e) => setVoucherEditReason(e.target.value)}
+            onChange={(e) => setVoucherEditReason(toUppercaseValue(e.target.value))}
             placeholder="Reason for voucher number change (min 5 characters)"
           />
           <Input.TextArea
             rows={3}
             value={voucherEditDetailNotes}
-            onChange={(e) => setVoucherEditDetailNotes(e.target.value)}
+            onChange={(e) => setVoucherEditDetailNotes(toUppercaseValue(e.target.value))}
             placeholder="Detail notes — e.g. original voucher cancelled, switched with invoice INV-XXXX, transferred to payment dated DD/MM/YYYY, etc. (optional)"
           />
         </Space>
@@ -3300,7 +3740,7 @@ export function SalesPage() {
           setCreditSaleVoidModalState(null);
           setCreditSaleVoidReason('');
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {creditSaleVoidModalState ? (
@@ -3319,7 +3759,7 @@ export function SalesPage() {
           <Input.TextArea
             rows={4}
             value={creditSaleVoidReason}
-            onChange={(event) => setCreditSaleVoidReason(event.target.value)}
+            onChange={(event) => setCreditSaleVoidReason(toUppercaseValue(event.target.value))}
             placeholder="State clearly why this credit sale invoice should be voided."
           />
         </Space>
@@ -3339,7 +3779,7 @@ export function SalesPage() {
           setDraftCancelTarget(null);
           setDraftCancelFeedback(null);
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Space direction="vertical" size={12} style={{ width: '100%' }}>
           {draftCancelFeedback ? <Alert type={draftCancelFeedback.type} showIcon message={draftCancelFeedback.message} /> : null}
@@ -3366,7 +3806,7 @@ export function SalesPage() {
           setReturnReason('');
           setReturnQtyByItemId({});
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         {returnTarget ? (
           <Space direction="vertical" style={{ width: '100%' }}>
@@ -3424,7 +3864,7 @@ export function SalesPage() {
             <Input.TextArea
               rows={3}
               value={returnReason}
-              onChange={(event) => setReturnReason(event.target.value)}
+              onChange={(event) => setReturnReason(toUppercaseValue(event.target.value))}
               placeholder="Reason for return/correction (minimum 5 characters)"
             />
           </Space>
@@ -3471,7 +3911,7 @@ export function SalesPage() {
             Approve Return
           </Button>
         ]}
-        destroyOnClose
+        destroyOnHidden
       >
         {returnReviewTarget ? (
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -3506,7 +3946,7 @@ export function SalesPage() {
             <Input.TextArea
               rows={3}
               value={returnReviewNotes}
-              onChange={(event) => setReturnReviewNotes(event.target.value)}
+              onChange={(event) => setReturnReviewNotes(toUppercaseValue(event.target.value))}
               placeholder="Review notes. Required when rejecting. Optional when approving."
             />
           </Space>
@@ -3524,7 +3964,7 @@ export function SalesPage() {
             setDraftLineEditTarget(null);
           }
         }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={draftLineEditForm} layout="vertical">
           <Form.Item label="Part">
@@ -3558,7 +3998,7 @@ export function SalesPage() {
           }
         }}
         width={820}
-        destroyOnClose
+        destroyOnHidden
       >
         {selectedDraft ? (
           <Space direction="vertical" style={{ width: '100%' }} size={16}>
@@ -3621,7 +4061,7 @@ export function SalesPage() {
                   </Form.Item>
                 </Col>
                 <Col span={8}>
-                  <Form.Item name="notes" label="Invoice Notes">
+                  <Form.Item name="notes" label="Invoice Notes" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
                     <Input placeholder="Optional invoice notes" />
                   </Form.Item>
                 </Col>

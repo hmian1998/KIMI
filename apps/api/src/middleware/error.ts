@@ -126,6 +126,14 @@ export function errorHandler(
     return;
   }
 
+  if (err instanceof Prisma.PrismaClientInitializationError) {
+    res.status(503).json({
+      message: ensureErrorPrefix('Database unavailable. Backend is up, but the database connection failed.'),
+      code: 'DATABASE_UNAVAILABLE'
+    });
+    return;
+  }
+
   if (err instanceof Error) {
     res.status(500).json({ message: err.message });
     return;

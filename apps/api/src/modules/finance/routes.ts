@@ -1,39 +1,63 @@
 import {
   CreditSaleVoidRequestStatus,
   FinancialDirection,
+  FinancialPeriodLockStatus,
   FinancialSource,
   Prisma,
   PurchaseCancellationRequestStatus,
   PurchaseOrderStatus,
   PurchasePaymentStatus,
   PurchaseReturnRequestStatus,
+  SaleReturnRequestStatus,
   SaleStatus,
+  ServiceJobItemFulfillmentStatus,
+  ServiceJobStatus,
   TreasuryMovementType,
   VoucherCancellationStatus,
   VoucherCancellationType
 } from '@prisma/client';
 import dayjs from 'dayjs';
-import { Router } from 'express';
+import { Request, Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission, requireRole } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
+import {
+  buildA4PrintBrandProfile,
+  renderA4MetaTable,
+  renderA4Panel,
+  renderA4ReportDocument
+} from '../../utils/a4-print.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
 import { HttpError } from '../../utils/errors.js';
-import { SYSTEM_ACCOUNT_HEADS, createFinancialEntry, ensureSystemAccountHead } from '../../utils/financial.js';
+import {
+  assertFinancialPeriodOpen,
+  formatFinancialPeriodLabel,
+  isFutureFinancialPeriodMonth,
+  listRecentFinancialPeriodMonths,
+  normalizeFinancialPeriodMonth
+} from '../../utils/financial-period-lock.js';
+import {
+  SYSTEM_ACCOUNT_HEADS,
+  SYSTEM_ACCOUNT_MAPPINGS,
+  createBalancedFinancialEntries,
+  ensureIndustryChartOfAccounts,
+  ensureSystemAccountHead
+} from '../../utils/financial.js';
 import { assertMainStoreFinanceAccess, getMainStoreShop } from '../../utils/main-store-finance.js';
 import { isPageInBookRange, MANUAL_VOUCHER_MODULES, manualVoucherLabel } from '../../utils/manual-vouchers.js';
+import { hasApprovalAccess, hasFinanceAccess } from '../../utils/control-suite.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
 import { calculatePurchaseSettlement, computePurchasePaymentStatus } from '../../utils/purchase-settlement.js';
+import { normalizeUppercaseText } from '../../utils/text-normalization.js';
 import {
-  buildBrandProfile,
   buildTrackingCode,
   buildTrackingUrl,
   createPrintLog,
-  formatMoney,
-  renderThermalReceiptPage
+  escapeHtml,
+  formatMoney
 } from '../../utils/thermal-print.js';
 import {
   SALE_PAYMENT_METHODS,
@@ -44,8 +68,8 @@ import {
 const accountHeadSchema = z.object({
   shopId: z.string().uuid(),
   parentAccountHeadId: z.string().uuid().nullable().optional(),
-  code: z.string().min(2),
-  name: z.string().min(2),
+  code: z.string().trim().min(2).transform(normalizeUppercaseText),
+  name: z.string().trim().min(2).transform(normalizeUppercaseText),
   type: z.enum(['INCOME', 'EXPENSE', 'ASSET', 'LIABILITY', 'EQUITY']),
   isSystem: z.boolean().optional().default(false)
 });
@@ -55,11 +79,21 @@ const expenseSchema = z.object({
   accountHeadId: z.string().uuid(),
   paidByAccountHeadId: z.string().uuid().optional(),
   amount: z.coerce.number().positive(),
-  description: z.string().min(3)
+  description: z.string().trim().min(3).transform(normalizeUppercaseText)
 });
 
 const expenseContextQuerySchema = z.object({
   shopId: z.string().uuid()
+});
+
+const accountHeadListQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  lookup: z.coerce.boolean().optional()
+});
+
+const financeIntegrityQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  days: z.coerce.number().int().min(1).max(365).optional().default(90)
 });
 
 const creditSalesQuerySchema = z.object({
@@ -81,6 +115,11 @@ const payableOrdersQuerySchema = z.object({
   includeSettled: z.coerce.boolean().optional().default(false)
 });
 
+const vendorPositionQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  includeSettled: z.coerce.boolean().optional().default(true)
+});
+
 const salePaymentSchema = z
   .object({
     shopId: z.string().uuid(),
@@ -89,7 +128,7 @@ const salePaymentSchema = z
     manualBookNo: z.coerce.number().int().min(1).max(999),
     manualPageNo: z.coerce.number().int().min(1).max(999999),
     amount: z.coerce.number().positive(),
-    notes: z.string().trim().max(400).optional()
+    notes: z.string().trim().max(400).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (!isPageInBookRange(value.manualBookNo, value.manualPageNo)) {
@@ -125,7 +164,7 @@ const customerAdvanceSchema = z
     manualBookNo: z.coerce.number().int().min(1).max(999),
     manualPageNo: z.coerce.number().int().min(1).max(999999),
     amount: z.coerce.number().positive(),
-    notes: z.string().trim().max(400).optional()
+    notes: z.string().trim().max(400).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (!isPageInBookRange(value.manualBookNo, value.manualPageNo)) {
@@ -145,13 +184,13 @@ const voucherCancellationRequestSchema = z.object({
   shopId: z.string().uuid(),
   voucherType: z.nativeEnum(VoucherCancellationType),
   voucherId: z.string().uuid(),
-  reason: z.string().trim().min(5).max(500)
+  reason: z.string().trim().min(5).max(500).transform(normalizeUppercaseText)
 });
 
 const voucherCancellationReviewSchema = z
   .object({
     decision: z.enum(['APPROVE', 'REJECT']),
-    reviewNotes: z.string().trim().max(500).optional()
+    reviewNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 5)) {
@@ -165,7 +204,15 @@ const voucherCancellationReviewSchema = z
 
 const PURCHASE_SETTLEMENT_ACCOUNT_CODES = ['MMM', 'MHM', 'CASH_ADMIN', 'CASH'] as const;
 const TREASURY_GROUP_CODES = ['CASH', 'CASH_ADMIN', 'MMM', 'MHM'] as const;
-const TREASURY_MAJOR_ACCOUNT_CODES = ['CASH_ADMIN', 'MMM', 'MHM'] as const;
+const TREASURY_ACCOUNT_CODES = ['CASH', 'CARD', 'ONLINE_TRANSFER', 'CASH_ADMIN', 'MMM', 'MHM'] as const;
+const TREASURY_ACCOUNT_GROUP_BY_CODE: Record<(typeof TREASURY_ACCOUNT_CODES)[number], (typeof TREASURY_GROUP_CODES)[number]> = {
+  CASH: 'CASH',
+  CARD: 'CASH',
+  ONLINE_TRANSFER: 'CASH',
+  CASH_ADMIN: 'CASH_ADMIN',
+  MMM: 'MMM',
+  MHM: 'MHM'
+};
 
 const purchasePaymentSchema = z.object({
   shopId: z.string().uuid(),
@@ -173,7 +220,7 @@ const purchasePaymentSchema = z.object({
   payerAccountHeadId: z.string().uuid().optional(),
   payerAccountCode: z.enum(PURCHASE_SETTLEMENT_ACCOUNT_CODES).optional().default('MMM'),
   amount: z.coerce.number().positive(),
-  notes: z.string().trim().max(400).optional()
+  notes: z.string().trim().max(400).transform(normalizeUppercaseText).optional()
 });
 
 const dailyClosingQuerySchema = z.object({
@@ -197,7 +244,7 @@ const treasuryMovementSchema = z
     toAccountHeadId: z.string().uuid(),
     fromAccountHeadId: z.string().uuid().optional(),
     amount: z.coerce.number().positive(),
-    notes: z.string().trim().max(400).optional()
+    notes: z.string().trim().max(400).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.movementType === TreasuryMovementType.TRANSFER && !value.fromAccountHeadId) {
@@ -223,7 +270,8 @@ const dailyClosingSchema = z.object({
   transferToMMM: z.coerce.number().min(0),
   transferToMHM: z.coerce.number().min(0),
   transferToCashAdmin: z.coerce.number().min(0).optional().default(0),
-  notes: z.string().trim().max(600).optional()
+  dependencyAcknowledged: z.coerce.boolean().optional().default(false),
+  notes: z.string().trim().max(600).transform(normalizeUppercaseText).optional()
 });
 
 const dailyClosingApprovalSchema = z.object({
@@ -234,7 +282,7 @@ const dailyClosingReviewSchema = z
   .object({
     shopId: z.string().uuid(),
     decision: z.enum(['APPROVE', 'REJECT']),
-    reviewNotes: z.string().trim().max(500).optional()
+    reviewNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 3)) {
@@ -246,10 +294,58 @@ const dailyClosingReviewSchema = z
     }
   });
 
+const periodLockListQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  months: z.coerce.number().int().min(3).max(24).optional().default(12)
+});
+
+const periodLockMutationSchema = z.object({
+  shopId: z.string().uuid(),
+  periodMonth: z.string().trim().min(7),
+  reason: z.string().trim().min(3).max(500).transform(normalizeUppercaseText)
+});
+
 const MAX_VOUCHER_RETRIES = 12;
 
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function periodLockActorLabel(actor?: { fullName?: string | null; username?: string | null } | null): string | null {
+  return actor?.fullName?.trim() || actor?.username?.trim() || null;
+}
+
+function mapFinancialPeriodLockRow(
+  periodMonth: Date,
+  lock?: {
+    id: string;
+    status: FinancialPeriodLockStatus;
+    notes?: string | null;
+    lockedAt?: Date | null;
+    lockedReason?: string | null;
+    reopenedAt?: Date | null;
+    reopenReason?: string | null;
+    lockedBy?: { fullName?: string | null; username?: string | null } | null;
+    reopenedBy?: { fullName?: string | null; username?: string | null } | null;
+  } | null,
+  currentMonth = normalizeFinancialPeriodMonth(new Date())
+) {
+  const normalizedMonth = normalizeFinancialPeriodMonth(periodMonth);
+  return {
+    id: lock?.id ?? `${normalizedMonth.toISOString()}:open`,
+    periodMonth: normalizedMonth.toISOString(),
+    periodKey: dayjs(normalizedMonth).format('YYYY-MM'),
+    label: formatFinancialPeriodLabel(normalizedMonth),
+    status: lock?.status ?? FinancialPeriodLockStatus.OPEN,
+    notes: lock?.notes ?? null,
+    isCurrentMonth: normalizedMonth.getTime() === currentMonth.getTime(),
+    lockedAt: lock?.lockedAt?.toISOString() ?? null,
+    lockedByName: periodLockActorLabel(lock?.lockedBy),
+    lockedReason: lock?.lockedReason ?? null,
+    reopenedAt: lock?.reopenedAt?.toISOString() ?? null,
+    reopenedByName: periodLockActorLabel(lock?.reopenedBy),
+    reopenReason: lock?.reopenReason ?? null
+  };
 }
 
 function getTodayRange() {
@@ -260,6 +356,119 @@ function getTodayRange() {
 }
 
 type TreasuryGroupCode = (typeof TREASURY_GROUP_CODES)[number];
+type FinanceAccountHeadBaseRow = {
+  id: string;
+  code: string;
+  name: string;
+  type: string;
+  isSystem: boolean;
+  parentAccountHeadId: string | null;
+};
+
+type StructuredFinanceAccountHeadRow = FinanceAccountHeadBaseRow & {
+  parentAccountHead: { id: string; code: string; name: string } | null;
+  hierarchy: {
+    level: number;
+    path: string;
+    level1: { id: string; code: string; name: string } | null;
+    level2: { id: string; code: string; name: string } | null;
+    level3: { id: string; code: string; name: string } | null;
+    level4: { id: string; code: string; name: string } | null;
+  };
+  hasChildren: boolean;
+  postingAllowed: boolean;
+};
+
+function buildStructuredAccountHeadRows(rows: FinanceAccountHeadBaseRow[]): StructuredFinanceAccountHeadRow[] {
+  const headById = new Map(rows.map((row) => [row.id, row]));
+  const childCounts = new Map<string, number>();
+
+  for (const row of rows) {
+    if (!row.parentAccountHeadId) {
+      continue;
+    }
+    childCounts.set(row.parentAccountHeadId, (childCounts.get(row.parentAccountHeadId) ?? 0) + 1);
+  }
+
+  const getLineage = (row: FinanceAccountHeadBaseRow) => {
+    const lineage: Array<{ id: string; code: string; name: string }> = [];
+    let current: FinanceAccountHeadBaseRow | undefined = row;
+
+    while (current) {
+      lineage.unshift({
+        id: current.id,
+        code: current.code,
+        name: current.name
+      });
+      current = current.parentAccountHeadId ? headById.get(current.parentAccountHeadId) : undefined;
+    }
+
+    return lineage;
+  };
+
+  return rows
+    .map((row) => {
+      const parent = row.parentAccountHeadId ? headById.get(row.parentAccountHeadId) ?? null : null;
+      const lineage = getLineage(row);
+      const hasChildren = (childCounts.get(row.id) ?? 0) > 0;
+
+      return {
+        ...row,
+        parentAccountHead: parent
+          ? {
+              id: parent.id,
+              code: parent.code,
+              name: parent.name
+            }
+          : null,
+        hierarchy: {
+          level: lineage.length,
+          path: lineage.map((entry) => entry.name).join(' / '),
+          level1: lineage[0] ?? null,
+          level2: lineage[1] ?? null,
+          level3: lineage[2] ?? null,
+          level4: lineage[3] ?? null
+        },
+        hasChildren,
+        postingAllowed: !hasChildren
+      };
+    })
+    .sort((first, second) => {
+      const firstKey = [
+        first.hierarchy.level1?.name ?? '',
+        first.hierarchy.level2?.name ?? '',
+        first.hierarchy.level3?.name ?? '',
+        first.hierarchy.level4?.name ?? '',
+        first.code
+      ].join('|');
+      const secondKey = [
+        second.hierarchy.level1?.name ?? '',
+        second.hierarchy.level2?.name ?? '',
+        second.hierarchy.level3?.name ?? '',
+        second.hierarchy.level4?.name ?? '',
+        second.code
+      ].join('|');
+      return firstKey.localeCompare(secondKey);
+    });
+}
+
+async function loadStructuredAccountHeads(shopId: string) {
+  await ensureIndustryChartOfAccounts(prisma, shopId);
+
+  const rows = await prisma.accountHead.findMany({
+    where: { shopId },
+    select: {
+      id: true,
+      code: true,
+      name: true,
+      type: true,
+      isSystem: true,
+      parentAccountHeadId: true
+    }
+  });
+
+  return buildStructuredAccountHeadRows(rows);
+}
 
 function isTreasuryGroupCode(value: string): value is TreasuryGroupCode {
   return (TREASURY_GROUP_CODES as readonly string[]).includes(value);
@@ -269,14 +478,15 @@ function resolveTreasuryGroupCode(head?: {
   code?: string | null;
   parentAccountHead?: { code?: string | null } | null;
 } | null): TreasuryGroupCode | null {
-  const code = String(head?.code ?? '').toUpperCase();
-  const parentCode = String(head?.parentAccountHead?.code ?? '').toUpperCase();
+  const lineageCodes = [String(head?.code ?? '').toUpperCase(), String(head?.parentAccountHead?.code ?? '').toUpperCase()].filter(Boolean);
 
-  if (isTreasuryGroupCode(code)) {
-    return code;
-  }
-  if (isTreasuryGroupCode(parentCode)) {
-    return parentCode;
+  for (const code of lineageCodes) {
+    if (code in TREASURY_ACCOUNT_GROUP_BY_CODE) {
+      return TREASURY_ACCOUNT_GROUP_BY_CODE[code as keyof typeof TREASURY_ACCOUNT_GROUP_BY_CODE];
+    }
+    if (isTreasuryGroupCode(code)) {
+      return code;
+    }
   }
   return null;
 }
@@ -292,7 +502,8 @@ function buildSupplierPaymentVoucherWhere(
     ...(purchaseOrderId ? { sourceRefId: purchaseOrderId } : {}),
     OR: [
       { accountHead: { code: { in: [...TREASURY_GROUP_CODES] } } },
-      { accountHead: { parentAccountHead: { code: { in: [...TREASURY_MAJOR_ACCOUNT_CODES] } } } }
+      { accountHead: { code: { in: [...TREASURY_ACCOUNT_CODES] } } },
+      { accountHead: { parentAccountHead: { code: { in: [...TREASURY_GROUP_CODES] } } } }
     ]
   };
 }
@@ -348,8 +559,8 @@ async function buildTreasurySnapshot(shopId: string, asOf: Date) {
       where: {
         shopId,
         OR: [
-          { code: { in: [...TREASURY_GROUP_CODES] } },
-          { parentAccountHead: { code: { in: [...TREASURY_MAJOR_ACCOUNT_CODES] } } }
+          { code: { in: [...TREASURY_ACCOUNT_CODES] } },
+          { parentAccountHead: { code: { in: [...TREASURY_GROUP_CODES] } } }
         ]
       },
       include: {
@@ -368,8 +579,8 @@ async function buildTreasurySnapshot(shopId: string, asOf: Date) {
         shopId,
         transactionDate: { lte: asOf },
         OR: [
-          { accountHead: { code: { in: [...TREASURY_GROUP_CODES] } } },
-          { accountHead: { parentAccountHead: { code: { in: [...TREASURY_MAJOR_ACCOUNT_CODES] } } } }
+          { accountHead: { code: { in: [...TREASURY_ACCOUNT_CODES] } } },
+          { accountHead: { parentAccountHead: { code: { in: [...TREASURY_GROUP_CODES] } } } }
         ]
       },
       include: {
@@ -470,14 +681,14 @@ async function buildTreasurySnapshot(shopId: string, asOf: Date) {
 function treasuryAccountDisplayLabel(head?: {
   code?: string | null;
   name?: string | null;
-  parentAccountHead?: { code?: string | null } | null;
+  parentAccountHead?: { code?: string | null; name?: string | null } | null;
 } | null) {
   if (!head) {
     return 'treasury account';
   }
 
-  if (head.parentAccountHead?.code) {
-    return `${head.parentAccountHead.code} / ${head.code} - ${head.name}`;
+  if (head.parentAccountHead?.name) {
+    return `${head.parentAccountHead.name} / ${head.code} - ${head.name}`;
   }
 
   return `${head.code} - ${head.name}`;
@@ -573,8 +784,8 @@ async function buildTreasuryReconciliation(shopId: string, asOf: Date) {
         shopId,
         transactionDate: { lte: asOf },
         OR: [
-          { accountHead: { code: { in: [...TREASURY_GROUP_CODES] } } },
-          { accountHead: { parentAccountHead: { code: { in: [...TREASURY_MAJOR_ACCOUNT_CODES] } } } }
+          { accountHead: { code: { in: [...TREASURY_ACCOUNT_CODES] } } },
+          { accountHead: { parentAccountHead: { code: { in: [...TREASURY_GROUP_CODES] } } } }
         ]
       },
       include: {
@@ -753,58 +964,6 @@ async function buildTreasuryReconciliation(shopId: string, asOf: Date) {
     summary,
     rows
   };
-}
-
-async function createFinancialEntryForAccountHead(
-  tx: Prisma.TransactionClient,
-  input: {
-    shopId: string;
-    accountHeadId: string;
-    source: FinancialSource;
-    sourceRefId?: string;
-    description: string;
-    direction: FinancialDirection;
-    amount: number;
-    createdById?: string;
-  }
-) {
-  const latest = await tx.financialTransaction.findFirst({
-    where: { transactionNo: { startsWith: 'TRX-' } },
-    select: { transactionNo: true },
-    orderBy: { transactionNo: 'desc' }
-  });
-
-  for (let attempt = 0; attempt < MAX_VOUCHER_RETRIES; attempt += 1) {
-    const transactionNo = nextCodeFromLatest('TRX', latest?.transactionNo, attempt);
-
-    try {
-      return await tx.financialTransaction.create({
-        data: {
-          shopId: input.shopId,
-          transactionNo,
-          transactionDate: new Date(),
-          accountHeadId: input.accountHeadId,
-          source: input.source,
-          sourceRefId: input.sourceRefId,
-          description: input.description,
-          direction: input.direction,
-          amount: input.amount,
-          createdById: input.createdById
-        }
-      });
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002' &&
-        attempt < MAX_VOUCHER_RETRIES - 1
-      ) {
-        continue;
-      }
-      throw error;
-    }
-  }
-
-  throw new HttpError(500, 'Failed to generate financial transaction number');
 }
 
 async function createTreasuryMovementRecord(
@@ -1076,7 +1235,11 @@ async function buildDailyClosingPayload(shopId: string, openingOverride?: number
     todaySupplierPayments,
     todayClosings,
     previousClosing,
-    treasurySnapshot
+    treasurySnapshot,
+    unbilledServiceJobs,
+    givenNotBilledPartLines,
+    pendingPurchaseReturns,
+    pendingSaleReturns
   ] =
     await Promise.all([
       prisma.sale.findMany({
@@ -1177,7 +1340,81 @@ async function buildDailyClosingPayload(shopId: string, openingOverride?: number
         },
         orderBy: [{ closingDate: 'desc' }, { createdAt: 'desc' }]
       }),
-      buildTreasurySnapshot(shopId, end)
+      buildTreasurySnapshot(shopId, end),
+      prisma.serviceJob.findMany({
+        where: {
+          shopId,
+          saleId: null,
+          status: ServiceJobStatus.WAITING_BILL
+        },
+        select: {
+          id: true,
+          jobNo: true,
+          grandTotal: true,
+          customer: {
+            select: {
+              businessName: true,
+              fullName: true
+            }
+          }
+        },
+        orderBy: [{ updatedAt: 'desc' }],
+        take: 12
+      }),
+      prisma.serviceJobItem.findMany({
+        where: {
+          itemType: 'PART',
+          fulfillmentStatus: ServiceJobItemFulfillmentStatus.GIVEN,
+          serviceJob: {
+            shopId,
+            saleId: null
+          }
+        },
+        select: {
+          id: true,
+          description: true,
+          quantity: true,
+          serviceJob: {
+            select: {
+              id: true,
+              jobNo: true
+            }
+          }
+        },
+        orderBy: [{ createdAt: 'desc' }],
+        take: 20
+      }),
+      prisma.purchaseReturnRequest.findMany({
+        where: {
+          status: PurchaseReturnRequestStatus.REQUESTED,
+          purchaseOrder: { shopId }
+        },
+        select: {
+          id: true,
+          purchaseOrderId: true,
+          orderNo: true,
+          ahlOrderNo: true
+        },
+        orderBy: [{ requestedAt: 'desc' }],
+        take: 12
+      }),
+      prisma.saleReturnRequest.findMany({
+        where: {
+          status: SaleReturnRequestStatus.REQUESTED,
+          sale: { shopId }
+        },
+        select: {
+          id: true,
+          sale: {
+            select: {
+              id: true,
+              invoiceNo: true
+            }
+          }
+        },
+        orderBy: [{ requestedAt: 'desc' }],
+        take: 12
+      })
     ]);
 
   const incomeByMethod = {
@@ -1253,6 +1490,111 @@ async function buildDailyClosingPayload(shopId: string, openingOverride?: number
   const rejectedCount = todayClosings.filter((closing) => closing.approvalStatus === 'REJECTED').length;
   const serviceInvoiceCount = todaySales.filter((sale) => Boolean(sale.serviceJobId)).length;
   const counterSaleInvoiceCount = Math.max(todaySales.length - serviceInvoiceCount, 0);
+  const openCreditSales = todaySales.filter((sale) => Number(sale.dueTotal ?? 0) > 0.009);
+  const givenNotBilledPartsQty = roundMoney(
+    givenNotBilledPartLines.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0)
+  );
+  const unresolvedReturnCount = pendingPurchaseReturns.length + pendingSaleReturns.length;
+  const dependencyItems: Array<{
+    key: string;
+    severity: 'BLOCKER' | 'WARNING';
+    title: string;
+    count: number;
+    amount?: number;
+    qty?: number;
+    description: string;
+    refs: string[];
+    openRoute?: string;
+    actionLabel?: string;
+  }> = [];
+
+  if (unbilledServiceJobs.length > 0) {
+    const firstJob = unbilledServiceJobs[0] ?? null;
+    dependencyItems.push({
+      key: 'UNBILLED_SERVICE_JOBS',
+      severity: 'BLOCKER',
+      title: 'Unbilled service jobs',
+      count: unbilledServiceJobs.length,
+      amount: roundMoney(unbilledServiceJobs.reduce((sum, job) => sum + Number(job.grandTotal ?? 0), 0)),
+      description: 'Jobs are already in waiting-bill state and should be billed or intentionally held before day close.',
+      refs: unbilledServiceJobs.slice(0, 5).map((job) => job.jobNo),
+      openRoute: firstJob ? `/services?jobId=${firstJob.id}` : '/services',
+      actionLabel: 'Open Service Billing'
+    });
+  }
+
+  if (givenNotBilledPartLines.length > 0) {
+    const firstLine = givenNotBilledPartLines[0] ?? null;
+    dependencyItems.push({
+      key: 'GIVEN_NOT_BILLED_PARTS',
+      severity: 'BLOCKER',
+      title: 'Given but not billed parts',
+      count: givenNotBilledPartLines.length,
+      qty: givenNotBilledPartsQty,
+      description: 'Parts have already been given from Parts Desk but the related jobs are still not billed.',
+      refs: Array.from(new Set(givenNotBilledPartLines.map((item) => item.serviceJob.jobNo))).slice(0, 5),
+      openRoute: firstLine ? `/services?jobId=${firstLine.serviceJob.id}` : '/services',
+      actionLabel: 'Open Parts Billing'
+    });
+  }
+
+  if (openCreditSales.length > 0) {
+    const firstSale = openCreditSales[0] ?? null;
+    dependencyItems.push({
+      key: 'OPEN_CREDIT_INVOICES',
+      severity: 'WARNING',
+      title: 'Open credit invoices today',
+      count: openCreditSales.length,
+      amount: roundMoney(openCreditSales.reduce((sum, sale) => sum + Number(sale.dueTotal ?? 0), 0)),
+      description: 'These invoices are confirmed today but still carry due amounts that need receipt follow-up.',
+      refs: openCreditSales.slice(0, 5).map((sale) => sale.invoiceNo),
+      openRoute: firstSale
+        ? `/sales?invoiceNo=${encodeURIComponent(firstSale.invoiceNo)}&highlightSaleId=${encodeURIComponent(firstSale.id)}`
+        : '/sales',
+      actionLabel: 'Open Sales Receipts'
+    });
+  }
+
+  if (unresolvedReturnCount > 0) {
+    const firstSaleReturn = pendingSaleReturns[0] ?? null;
+    const firstPurchaseReturn = pendingPurchaseReturns[0] ?? null;
+    dependencyItems.push({
+      key: 'UNRESOLVED_RETURNS',
+      severity: 'WARNING',
+      title: 'Unresolved return requests',
+      count: unresolvedReturnCount,
+      description: 'Pending sales or purchase return requests should be reviewed so the closing picture stays clean.',
+      refs: [
+        ...pendingSaleReturns.slice(0, 3).map((request) => request.sale.invoiceNo),
+        ...pendingPurchaseReturns
+          .slice(0, 3)
+          .map((request) => `${request.orderNo}${request.ahlOrderNo ? ` / ${request.ahlOrderNo}` : ''}`)
+      ].slice(0, 5),
+      openRoute: firstSaleReturn
+        ? `/sales?invoiceNo=${encodeURIComponent(firstSaleReturn.sale.invoiceNo)}&highlightSaleId=${encodeURIComponent(firstSaleReturn.sale.id)}`
+        : firstPurchaseReturn
+          ? `/purchases?highlightPurchaseId=${encodeURIComponent(firstPurchaseReturn.purchaseOrderId)}`
+          : '/sales',
+      actionLabel: firstSaleReturn ? 'Open Sales Returns' : 'Open Purchase Returns'
+    });
+  }
+
+  if (pendingApprovalCount > 0) {
+    dependencyItems.push({
+      key: 'TREASURY_HANDOVER_PENDING',
+      severity: 'WARNING',
+      title: 'Treasury handover approvals pending',
+      count: pendingApprovalCount,
+      description: 'Closing entries are saved, but the receipt / handover approval queue still has pending items.',
+      refs: todayClosings
+        .filter((closing) => closing.approvalStatus === 'PENDING')
+        .slice(0, 5)
+        .map((closing) => dayjs(closing.updatedAt).format('hh:mm A')),
+      openRoute: '/finance#daily-closing-approval-queue',
+      actionLabel: 'Review Pending Closings'
+    });
+  }
+
   const majorHeadBalances = {
     mmm: roundMoney(treasurySnapshot.groups.mmm),
     mhm: roundMoney(treasurySnapshot.groups.mhm),
@@ -1327,7 +1669,13 @@ async function buildDailyClosingPayload(shopId: string, openingOverride?: number
     entryCountToday: todayClosings.length,
     pendingApprovalCount,
     approvedCount,
-    rejectedCount
+    rejectedCount,
+    dependencyCheck: {
+      blockerCount: dependencyItems.filter((item) => item.severity === 'BLOCKER').length,
+      warningCount: dependencyItems.filter((item) => item.severity === 'WARNING').length,
+      requiresAcknowledgement: dependencyItems.length > 0,
+      items: dependencyItems
+    }
   };
 }
 
@@ -1365,6 +1713,102 @@ function mapPurchasePayable(order: {
     paidAmount: settlement.paidAmount,
     payableAmount: settlement.payableAmount,
     supplierCreditAmount: settlement.supplierCreditAmount,
+    supplier: order.supplier
+  };
+}
+
+function isAhlPurchaseOrder(order: {
+  ahlOrderNo?: string | null;
+  supplier: {
+    code?: string | null;
+    name?: string | null;
+  };
+}) {
+  const ahlOrderNo = String(order.ahlOrderNo ?? '').trim();
+  if (ahlOrderNo) {
+    return true;
+  }
+
+  const supplierCode = String(order.supplier.code ?? '').trim().toLowerCase();
+  const supplierName = String(order.supplier.name ?? '').trim().toLowerCase();
+  return (
+    supplierName.includes('atlas honda') ||
+    supplierCode === '105234' ||
+    supplierCode === '105948'
+  );
+}
+
+function mapVendorPositionRow(order: {
+  id: string;
+  orderNo: string;
+  status: PurchaseOrderStatus;
+  orderDate: Date;
+  submittedAt: Date | null;
+  ahlOrderNo: string | null;
+  paymentMethod: string | null;
+  paymentStatus: PurchasePaymentStatus;
+  totalAmount: Prisma.Decimal | number;
+  returnedAmount: Prisma.Decimal | number;
+  prepaymentAmount: Prisma.Decimal | number;
+  supplier: {
+    code: string;
+    name: string;
+  };
+  items: Array<{
+    quantity: number;
+    receivedQty: number;
+    returnedQty: number;
+  }>;
+  deliveries: Array<{
+    doNo: string;
+    receivedAt: Date;
+  }>;
+}) {
+  const settlement = calculatePurchaseSettlement(order.totalAmount, order.returnedAmount, order.prepaymentAmount);
+  const orderedQty = order.items.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0);
+  const receivedQty = order.items.reduce((sum, item) => sum + Number(item.receivedQty ?? 0), 0);
+  const returnedQty = order.items.reduce((sum, item) => sum + Number(item.returnedQty ?? 0), 0);
+  const pendingQty = Math.max(orderedQty - receivedQty, 0);
+  const netReceivedQty = Math.max(receivedQty - returnedQty, 0);
+  const sortedDeliveries = [...order.deliveries].sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime());
+  const latestDelivery = sortedDeliveries[0] ?? null;
+
+  let receiveStatus: 'NOT_RECEIVED' | 'PARTIAL' | 'RECEIVED' | 'RETURNED' = 'NOT_RECEIVED';
+  if (netReceivedQty <= 0 && returnedQty > 0) {
+    receiveStatus = 'RETURNED';
+  } else if (receivedQty <= 0) {
+    receiveStatus = 'NOT_RECEIVED';
+  } else if (pendingQty > 0) {
+    receiveStatus = 'PARTIAL';
+  } else {
+    receiveStatus = 'RECEIVED';
+  }
+
+  return {
+    id: order.id,
+    orderNo: order.orderNo,
+    status: order.status,
+    orderDate: order.orderDate,
+    submittedAt: order.submittedAt,
+    ahlOrderNo: order.ahlOrderNo,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    totalAmount: settlement.totalAmount,
+    returnedAmount: settlement.returnedAmount,
+    netAmount: settlement.netAmount,
+    paidAmount: settlement.paidAmount,
+    payableAmount: settlement.payableAmount,
+    supplierCreditAmount: settlement.supplierCreditAmount,
+    orderedQty,
+    receivedQty,
+    returnedQty,
+    netReceivedQty,
+    pendingQty,
+    deliveryCount: order.deliveries.length,
+    lastDoNo: latestDelivery?.doNo ?? null,
+    lastReceivedAt: latestDelivery?.receivedAt ?? null,
+    receiveStatus,
+    isAhl: isAhlPurchaseOrder(order),
     supplier: order.supplier
   };
 }
@@ -1804,72 +2248,274 @@ async function getCustomerLedgerDetail(shopId: string, customerId: string) {
   };
 }
 
-function renderPrintPage(title: string, body: string) {
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${title}</title>
-    <style>
-      @page { size: A4; margin: 12mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 760px; margin: 0 auto; position: relative; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
-      .title { font-size: 22px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .meta { width: 100%; border-collapse: collapse; margin: 12px 0; }
-      .meta td { padding: 6px 8px; border: 1px solid #ddd; font-size: 13px; }
-      .status-banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; }
-      .status-banner--warning { background: #fff7e6; border: 1px solid #ffd591; color: #ad6800; }
-      .status-banner--muted { background: #fafafa; border: 1px solid #d9d9d9; color: #595959; }
-      .watermark { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 0; }
-      .watermark span { transform: rotate(-24deg); font-size: 82px; font-weight: 800; letter-spacing: 6px; opacity: 0.08; color: #cf1322; border: 5px solid rgba(207, 19, 34, 0.18); padding: 12px 20px; border-radius: 18px; }
-      .sheet > * { position: relative; z-index: 1; }
-      .print-note { margin-top: 16px; font-size: 11px; color: #666; }
-      @media print { .print-note { display: none; } }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">${body}</div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 160);
-      });
-    </script>
-  </body>
-</html>`;
-}
-
 export const financeRouter = Router();
 financeRouter.use(authRequired);
 
+function assertFinanceCapability(
+  req: Request,
+  key: string,
+  message = 'This finance action is not allowed for the current control profile.'
+) {
+  if (req.user?.roles.includes('System Admin')) {
+    return;
+  }
+
+  if (hasFinanceAccess(req.user?.financeAccess, key)) {
+    return;
+  }
+
+  throw new HttpError(403, message);
+}
+
+function assertFinanceCapabilityAny(
+  req: Request,
+  keys: string[],
+  message = 'This finance action is not allowed for the current control profile.'
+) {
+  if (req.user?.roles.includes('System Admin')) {
+    return;
+  }
+
+  if (keys.some((key) => hasFinanceAccess(req.user?.financeAccess, key))) {
+    return;
+  }
+
+  throw new HttpError(403, message);
+}
+
+function voucherCancellationApprovalKeyForType(voucherType: VoucherCancellationType) {
+  switch (voucherType) {
+    case VoucherCancellationType.CUSTOMER_PAYMENT:
+      return 'voucher-cancellation-customer-payment';
+    case VoucherCancellationType.CUSTOMER_ADVANCE:
+      return 'voucher-cancellation-customer-advance';
+    case VoucherCancellationType.SUPPLIER_PAYMENT:
+      return 'voucher-cancellation-supplier-payment';
+    default:
+      return 'voucher-cancellation';
+  }
+}
+
+function assertVoucherCancellationReviewAccess(req: Request, voucherType: VoucherCancellationType) {
+  if (req.user?.roles.includes('System Admin')) {
+    return;
+  }
+
+  if (hasApprovalAccess(req.user?.approvalAccess, 'voucher-cancellation')) {
+    return;
+  }
+
+  const specificKey = voucherCancellationApprovalKeyForType(voucherType);
+  if (hasApprovalAccess(req.user?.approvalAccess, specificKey)) {
+    return;
+  }
+
+  throw new HttpError(
+    403,
+    `Voucher cancellation approval is restricted to approvers with ${specificKey.replaceAll('-', ' ')} queue access.`
+  );
+}
+
+function renderFinanceA4StatusNotice(status?: { kind: 'warning' | 'muted'; text: string } | null): string {
+  if (!status) {
+    return '';
+  }
+
+  return `<div class="erp-a4-status erp-a4-status--${status.kind}">${escapeHtml(status.text)}</div>`;
+}
+
+function renderFinanceA4Watermark(text?: string | null): string {
+  if (!text) {
+    return '';
+  }
+
+  return `<div class="erp-a4-watermark"><span>${escapeHtml(text)}</span></div>`;
+}
+
 financeRouter.get(
   '/account-heads',
+  validateQuery(accountHeadListQuerySchema),
   asyncHandler(async (req, res) => {
-    const shopId = req.query.shopId as string;
+    const { shopId, lookup } = req.query as z.infer<typeof accountHeadListQuerySchema>;
     assertShopAccess(req, shopId);
 
-    await Promise.all(
-      ['CASH', 'CASH_ADMIN', 'MMM', 'MHM', 'TREASURY_ADJUSTMENT'].map((code) =>
-        ensureSystemAccountHead(prisma, shopId, code)
-      )
-    );
+    const heads = await loadStructuredAccountHeads(shopId);
 
-    const heads = await prisma.accountHead.findMany({
-      where: { shopId },
-      include: {
-        parentAccountHead: {
+    res.json(
+      lookup
+        ? heads.map((head) => ({
+            id: head.id,
+            code: head.code,
+            name: head.name,
+            type: head.type,
+            parentAccountHeadId: head.parentAccountHeadId,
+            hierarchy: head.hierarchy,
+            postingAllowed: head.postingAllowed
+          }))
+        : heads
+    );
+  })
+);
+
+financeRouter.get(
+  '/system-account-mappings',
+  requireRole(['System Admin'], 'Finance setup mappings are restricted to System Admin'),
+  asyncHandler(async (_req, res) => {
+    res.json(SYSTEM_ACCOUNT_MAPPINGS);
+  })
+);
+
+financeRouter.get(
+  '/integrity-monitor',
+  requireRole(['System Admin'], 'Finance integrity monitor is restricted to System Admin'),
+  validateQuery(financeIntegrityQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, days } = req.query as z.infer<typeof financeIntegrityQuerySchema>;
+    assertShopAccess(req, shopId);
+
+    const rangeStart = dayjs().subtract(days - 1, 'day').startOf('day').toDate();
+    const rows = await prisma.financialTransaction.findMany({
+      where: {
+        shopId,
+        transactionDate: { gte: rangeStart }
+      },
+      orderBy: [{ transactionDate: 'desc' }, { createdAt: 'desc' }],
+      select: {
+        id: true,
+        transactionNo: true,
+        transactionDate: true,
+        postingGroupId: true,
+        source: true,
+        sourceRefId: true,
+        direction: true,
+        amount: true,
+        description: true,
+        accountHead: {
           select: {
-            id: true,
             code: true,
             name: true
           }
+        },
+        createdBy: {
+          select: {
+            username: true,
+            fullName: true
+          }
         }
       },
-      orderBy: [{ parentAccountHeadId: 'asc' }, { code: 'asc' }]
+      take: 4000
     });
-    res.json(heads);
+
+    const grouped = new Map<
+      string,
+      Array<{
+        id: string;
+        transactionNo: string;
+        transactionDate: Date;
+        source: FinancialSource;
+        sourceRefId: string | null;
+        direction: FinancialDirection;
+        amount: Prisma.Decimal;
+        description: string;
+        accountHead: { code: string; name: string };
+        createdBy: { username: string | null; fullName: string | null } | null;
+      }>
+    >();
+    const ungroupedRows: typeof rows = [];
+
+    for (const row of rows) {
+      if (!row.postingGroupId) {
+        ungroupedRows.push(row);
+        continue;
+      }
+      const bucket = grouped.get(row.postingGroupId) ?? [];
+      bucket.push(row);
+      grouped.set(row.postingGroupId, bucket);
+    }
+
+    const problemGroups = Array.from(grouped.entries())
+      .map(([postingGroupId, entries]) => {
+        const debitTotal = entries
+          .filter((entry) => entry.direction === FinancialDirection.DEBIT)
+          .reduce((sum, entry) => sum + Number(entry.amount ?? 0), 0);
+        const creditTotal = entries
+          .filter((entry) => entry.direction === FinancialDirection.CREDIT)
+          .reduce((sum, entry) => sum + Number(entry.amount ?? 0), 0);
+        const sourceSet = new Set(entries.map((entry) => entry.source));
+        const referenceSet = new Set(entries.map((entry) => entry.sourceRefId ?? 'NONE'));
+        const issueFlags: string[] = [];
+
+        if (entries.length < 2) {
+          issueFlags.push('SINGLE_LINE');
+        }
+        if (debitTotal <= 0 || creditTotal <= 0) {
+          issueFlags.push('ONE_SIDED');
+        }
+        if (Math.abs(debitTotal - creditTotal) > 0.005) {
+          issueFlags.push('UNBALANCED');
+        }
+        if (sourceSet.size > 1 || referenceSet.size > 1) {
+          issueFlags.push('MIXED_REFERENCE');
+        }
+
+        return {
+          postingGroupId,
+          transactionDate: entries[0]?.transactionDate ?? null,
+          source: entries[0]?.source ?? null,
+          sourceRefId: entries[0]?.sourceRefId ?? null,
+          debitTotal,
+          creditTotal,
+          lineCount: entries.length,
+          issueFlags,
+          rows: entries.map((entry) => ({
+            id: entry.id,
+            transactionNo: entry.transactionNo,
+            direction: entry.direction,
+            amount: Number(entry.amount ?? 0),
+            description: entry.description,
+            accountHead: entry.accountHead,
+            createdBy: entry.createdBy
+          }))
+        };
+      })
+      .filter((group) => group.issueFlags.length > 0)
+      .sort((left, right) => {
+        const leftTime = left.transactionDate ? new Date(left.transactionDate).getTime() : 0;
+        const rightTime = right.transactionDate ? new Date(right.transactionDate).getTime() : 0;
+        return rightTime - leftTime;
+      });
+
+    const balancedGroupCount = grouped.size - problemGroups.length;
+
+    res.json({
+      summary: {
+        days,
+        rangeStart,
+        transactionCount: rows.length,
+        groupedTransactionCount: rows.length - ungroupedRows.length,
+        ungroupedTransactionCount: ungroupedRows.length,
+        postingGroupCount: grouped.size,
+        balancedGroupCount,
+        problemGroupCount: problemGroups.length,
+        singleLineGroupCount: problemGroups.filter((group) => group.issueFlags.includes('SINGLE_LINE')).length,
+        oneSidedGroupCount: problemGroups.filter((group) => group.issueFlags.includes('ONE_SIDED')).length,
+        unbalancedGroupCount: problemGroups.filter((group) => group.issueFlags.includes('UNBALANCED')).length,
+        mixedReferenceGroupCount: problemGroups.filter((group) => group.issueFlags.includes('MIXED_REFERENCE')).length
+      },
+      ungroupedRows: ungroupedRows.slice(0, 20).map((row) => ({
+        id: row.id,
+        transactionNo: row.transactionNo,
+        transactionDate: row.transactionDate,
+        source: row.source,
+        sourceRefId: row.sourceRefId,
+        direction: row.direction,
+        amount: Number(row.amount ?? 0),
+        description: row.description,
+        accountHead: row.accountHead,
+        createdBy: row.createdBy
+      })),
+      problemGroups: problemGroups.slice(0, 20)
+    });
   })
 );
 
@@ -1881,33 +2527,18 @@ financeRouter.get(
     await assertMainStoreFinanceAccess(req);
 
     const mainShop = await getMainStoreShop(prisma);
-
-    await Promise.all(
-      ['CASH', 'CASH_ADMIN', 'MMM', 'MHM', 'TREASURY_ADJUSTMENT'].map((code) =>
-        ensureSystemAccountHead(prisma, shopId, code)
-      )
+    const headsPromise = loadStructuredAccountHeads(shopId);
+    const treasurySnapshotPromise = ensureIndustryChartOfAccounts(prisma, mainShop.id).then(() =>
+      buildTreasurySnapshot(mainShop.id, new Date())
     );
-    await Promise.all(['CASH', 'CASH_ADMIN', 'TREASURY_ADJUSTMENT'].map((code) => ensureSystemAccountHead(prisma, mainShop.id, code)));
 
     const [shop, heads, treasurySnapshot] = await Promise.all([
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
         select: { id: true, code: true, name: true }
       }),
-      prisma.accountHead.findMany({
-        where: { shopId },
-        include: {
-          parentAccountHead: {
-            select: {
-              id: true,
-              code: true,
-              name: true
-            }
-          }
-        },
-        orderBy: [{ parentAccountHeadId: 'asc' }, { code: 'asc' }]
-      }),
-      buildTreasurySnapshot(mainShop.id, new Date())
+      headsPromise,
+      treasurySnapshotPromise
     ]);
 
     res.json({
@@ -1927,11 +2558,9 @@ financeRouter.get(
   asyncHandler(async (req, res) => {
     const { shopId } = req.query as z.infer<typeof expenseContextQuerySchema>;
     await assertMainStoreFinanceAccess(req);
-
-    await Promise.all(
-      ['CASH', 'CASH_ADMIN', 'MMM', 'MHM', 'TREASURY_ADJUSTMENT'].map((code) =>
-        ensureSystemAccountHead(prisma, shopId, code)
-      )
+    const headsPromise = loadStructuredAccountHeads(shopId);
+    const treasurySnapshotPromise = ensureIndustryChartOfAccounts(prisma, shopId).then(() =>
+      buildTreasurySnapshot(shopId, new Date())
     );
 
     const [shop, heads, treasurySnapshot, orders] = await Promise.all([
@@ -1939,20 +2568,8 @@ financeRouter.get(
         where: { id: shopId },
         select: { id: true, code: true, name: true }
       }),
-      prisma.accountHead.findMany({
-        where: { shopId },
-        include: {
-          parentAccountHead: {
-            select: {
-              id: true,
-              code: true,
-              name: true
-            }
-          }
-        },
-        orderBy: [{ parentAccountHeadId: 'asc' }, { code: 'asc' }]
-      }),
-      buildTreasurySnapshot(shopId, new Date()),
+      headsPromise,
+      treasurySnapshotPromise,
       prisma.purchaseOrder.findMany({
         where: {
           shopId,
@@ -2007,6 +2624,7 @@ financeRouter.put(
   requireRole(['System Admin'], 'Manual voucher book assignment is restricted to System Admin'),
   validateBody(manualVoucherAssignmentSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-setup-manual-voucher-books', 'Manual voucher book assignment is not allowed for this control profile.');
     const moduleKey = String(req.params.moduleKey || '').trim().toLowerCase();
     assertShopAccess(req, req.body.shopId);
 
@@ -2117,30 +2735,42 @@ financeRouter.post(
   requireRole(['System Admin'], 'Account head creation requires System Admin approval'),
   validateBody(accountHeadSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-setup-account-heads', 'Account head creation is not allowed for this control profile.');
     await assertMainStoreFinanceAccess(req);
 
     const normalizedCode = req.body.code.trim().toUpperCase();
     const normalizedName = req.body.name.trim();
     let parentAccountHeadId: string | null = req.body.parentAccountHeadId ?? null;
 
-    if (parentAccountHeadId) {
-      if (req.user?.roles.includes('System Admin') !== true) {
-        throw new HttpError(403, 'Only System Admin can create subaccounts under MMM or MHM.');
-      }
+    await ensureIndustryChartOfAccounts(prisma, req.body.shopId);
 
-      const parent = await prisma.accountHead.findFirst({
-        where: {
-          id: parentAccountHeadId,
-          shopId: req.body.shopId
+    const existingHeads = buildStructuredAccountHeadRows(
+      await prisma.accountHead.findMany({
+        where: { shopId: req.body.shopId },
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          type: true,
+          isSystem: true,
+          parentAccountHeadId: true
         }
-      });
+      })
+    );
+
+    if (parentAccountHeadId) {
+      const parent = existingHeads.find((head) => head.id === parentAccountHeadId) ?? null;
 
       if (!parent) {
         throw new HttpError(404, 'Selected parent account head was not found in this shop.');
       }
 
-      if (!['MMM', 'MHM'].includes(parent.code)) {
-        throw new HttpError(400, 'Subaccounts can currently be created only under MMM or MHM.');
+      if (parent.hierarchy.level >= 4) {
+        throw new HttpError(400, 'Chart of Accounts supports up to 4 levels only.');
+      }
+
+      if (parent.type !== req.body.type) {
+        throw new HttpError(400, 'Child account head type must match the selected parent head type.');
       }
     }
 
@@ -2155,7 +2785,7 @@ financeRouter.post(
         code: normalizedCode,
         name: normalizedName,
         type: req.body.type,
-        isSystem: req.body.isSystem
+        isSystem: false
       }
     });
     res.status(201).json(head);
@@ -2165,12 +2795,22 @@ financeRouter.post(
 financeRouter.get(
   '/transactions',
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-ledgers-view', 'Ledger visibility is not allowed for this control profile.');
     const shopId = req.query.shopId as string;
     assertShopAccess(req, shopId);
 
     const txns = await prisma.financialTransaction.findMany({
       where: { shopId },
-      include: { accountHead: true },
+      include: {
+        accountHead: true,
+        createdBy: {
+          select: {
+            id: true,
+            username: true,
+            fullName: true
+          }
+        }
+      },
       orderBy: { transactionDate: 'desc' }
     });
 
@@ -2182,6 +2822,7 @@ financeRouter.get(
   '/customer-ledgers',
   validateQuery(customerLedgerListQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-ledgers-view', 'Customer ledger visibility is not allowed for this control profile.');
     const { shopId, q } = req.query as z.infer<typeof customerLedgerListQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2194,6 +2835,7 @@ financeRouter.get(
   '/customer-ledgers/:customerId',
   validateQuery(customerLedgerDetailQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-ledgers-view', 'Customer ledger visibility is not allowed for this control profile.');
     const { shopId } = req.query as z.infer<typeof customerLedgerDetailQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2206,6 +2848,7 @@ financeRouter.get(
   '/customer-ledgers-summary/print',
   validateQuery(customerLedgerListQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-ledgers-view', 'Customer ledger printing is not allowed for this control profile.');
     const { shopId, q } = req.query as z.infer<typeof customerLedgerListQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2213,7 +2856,15 @@ financeRouter.get(
       getCustomerLedgerRows(shopId, q),
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
-        select: { code: true, name: true }
+        select: {
+          code: true,
+          name: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       })
     ]);
 
@@ -2234,52 +2885,88 @@ financeRouter.get(
             .map(
               (row) => `
         <tr>
-          <td>${row.code}</td>
-          <td>${row.businessName || row.fullName}</td>
-          <td>${row.lastActivityDate ? dayjs(row.lastActivityDate).format('DD MMM YYYY') : '-'}</td>
+          <td>${escapeHtml(row.code)}</td>
+          <td>${escapeHtml(row.businessName || row.fullName)}</td>
+          <td>${escapeHtml(row.lastActivityDate ? dayjs(row.lastActivityDate).format('DD MMM YYYY') : '-')}</td>
           <td style="text-align:right;">${Number(row.openingBalance ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(row.debitTotal ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(row.creditTotal ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(row.closingBalance ?? 0).toFixed(2)}</td>
-          <td>${row.balanceSide ?? '-'}</td>
+          <td>${escapeHtml(row.balanceSide ?? '-')}</td>
         </tr>`
             )
             .join('')
         : '<tr><td colspan="8">No credit-ledger customers found for the current filter.</td></tr>';
 
-    const body = `
-      <div class="head">
-        <h1 class="title">Customer Ledger Summary</h1>
-        <div class="muted">${shop.code} - ${shop.name}</div>
-      </div>
-      <table class="meta">
-        <tr><td><strong>Printed At</strong></td><td>${dayjs().format('DD MMM YYYY, hh:mm:ss A')}</td><td><strong>Filter</strong></td><td>${q?.trim() || 'All credit customers'}</td></tr>
-      </table>
-      <table class="meta">
-        <tr>
-          <td><strong>Code</strong></td>
-          <td><strong>Customer</strong></td>
-          <td><strong>Last Date</strong></td>
-          <td><strong>Opening</strong></td>
-          <td><strong>Debit</strong></td>
-          <td><strong>Credit</strong></td>
-          <td><strong>Closing</strong></td>
-          <td><strong>Side</strong></td>
-        </tr>
-        ${rowHtml}
-        <tr>
-          <td colspan="4"><strong>Total</strong></td>
-          <td style="text-align:right;"><strong>${totals.debit.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${totals.credit.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${totals.closing.toFixed(2)}</strong></td>
-          <td><strong>${describeLedgerBalance(totals.closing)}</strong></td>
-        </tr>
-      </table>
-      <div class="print-note">Opening is 0 for this all-time summary. Debit represents invoiced amount, credit represents received amount plus advance receipts.</div>
-    `;
+    const body = [
+      renderA4Panel(
+        'Scope & Filter',
+        renderA4MetaTable([
+          [
+            { label: 'Shop', value: `${shop.code} - ${shop.name}` },
+            { label: 'Filter', value: q?.trim() || 'All credit customers' }
+          ],
+          [
+            { label: 'Customers', value: String(creditRows.length) },
+            { label: 'Balance Side', value: describeLedgerBalance(totals.closing) }
+          ]
+        ])
+      ),
+      renderA4Panel(
+        'Credit Ledger Customers',
+        `
+          <table class="erp-a4-data-table">
+            <thead>
+              <tr>
+                <th>Code</th>
+                <th>Customer</th>
+                <th>Last Date</th>
+                <th class="num">Opening</th>
+                <th class="num">Debit</th>
+                <th class="num">Credit</th>
+                <th class="num">Closing</th>
+                <th>Side</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowHtml}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="4">Total</td>
+                <td class="num">${totals.debit.toFixed(2)}</td>
+                <td class="num">${totals.credit.toFixed(2)}</td>
+                <td class="num">${totals.closing.toFixed(2)}</td>
+                <td>${escapeHtml(describeLedgerBalance(totals.closing))}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <div class="erp-a4-note">Opening is 0 for this all-time summary. Debit represents invoiced amount, credit represents received amount plus advance receipts.</div>
+        `
+      )
+    ].join('');
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(renderPrintPage(`Customer Ledger Summary ${shop.code}`, body));
+    res.send(
+      renderA4ReportDocument({
+        documentTitle: 'Customer Ledger Summary',
+        documentRef: shop.code,
+        heroEyebrow: 'Finance Report',
+        heroBadge: 'Credit Ledger',
+        brand: buildA4PrintBrandProfile(shop, shop.name),
+        summaryCards: [
+          { label: 'Customers', value: String(creditRows.length) },
+          { label: 'Debit', value: totals.debit.toFixed(2) },
+          { label: 'Credit', value: totals.credit.toFixed(2) },
+          {
+            label: 'Closing Receivable',
+            value: totals.closing.toFixed(2),
+            tone: totals.closing > 0 ? 'warning' : 'success'
+          }
+        ],
+        bodyHtml: body
+      })
+    );
   })
 );
 
@@ -2287,6 +2974,7 @@ financeRouter.get(
   '/customer-ledgers/:customerId/print',
   validateQuery(customerLedgerDetailQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-ledgers-view', 'Customer ledger printing is not allowed for this control profile.');
     const { shopId } = req.query as z.infer<typeof customerLedgerDetailQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2294,7 +2982,15 @@ financeRouter.get(
       getCustomerLedgerDetail(shopId, req.params.customerId),
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
-        select: { code: true, name: true }
+        select: {
+          code: true,
+          name: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       })
     ]);
 
@@ -2304,51 +3000,83 @@ financeRouter.get(
             .map(
               (entry) => `
         <tr>
-          <td>${dayjs(entry.entryDate).format('DD MMM YYYY')}</td>
-          <td>${entry.refNo}</td>
-          <td>${entry.particulars}</td>
+          <td>${escapeHtml(dayjs(entry.entryDate).format('DD MMM YYYY'))}</td>
+          <td>${escapeHtml(entry.refNo)}</td>
+          <td>${escapeHtml(entry.particulars)}</td>
           <td style="text-align:right;">${Number(entry.openingBalance ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(entry.debit ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(entry.credit ?? 0).toFixed(2)}</td>
           <td style="text-align:right;">${Number(entry.closingBalance ?? 0).toFixed(2)}</td>
-          <td>${entry.balanceSide}</td>
+          <td>${escapeHtml(entry.balanceSide)}</td>
         </tr>`
             )
             .join('')
         : '<tr><td colspan="8">No ledger transactions found.</td></tr>';
 
-    const body = `
-      <div class="head">
-        <h1 class="title">Customer Ledger</h1>
-        <div class="muted">${shop.code} - ${shop.name}</div>
-      </div>
-      <table class="meta">
-        <tr><td><strong>Customer Code</strong></td><td>${detail.customer.code}</td><td><strong>Business Name</strong></td><td>${detail.customer.businessName || detail.customer.fullName}</td></tr>
-        <tr><td><strong>Contact</strong></td><td>${detail.customer?.fullName || '-'}</td><td><strong>Phone</strong></td><td>${detail.customer?.phone || '-'}</td></tr>
-        <tr><td><strong>Region</strong></td><td>${detail.customer.region || '-'}</td><td><strong>Sales Manager</strong></td><td>${detail.customer.salesManagerName || '-'}</td></tr>
-      </table>
-      <table class="meta">
-        <tr><td><strong>Opening</strong></td><td>${Number(detail.summary.openingBalance ?? 0).toFixed(2)}</td><td><strong>Debit</strong></td><td>${Number(detail.summary.debitTotal ?? 0).toFixed(2)}</td></tr>
-        <tr><td><strong>Credit</strong></td><td>${Number(detail.summary.creditTotal ?? 0).toFixed(2)}</td><td><strong>Closing</strong></td><td>${Number(detail.summary.closingBalance ?? 0).toFixed(2)} ${detail.summary.balanceSide}</td></tr>
-      </table>
-      <table class="meta">
-        <tr>
-          <td><strong>Date</strong></td>
-          <td><strong>Ref</strong></td>
-          <td><strong>Particulars</strong></td>
-          <td><strong>Opening</strong></td>
-          <td><strong>Debit</strong></td>
-          <td><strong>Credit</strong></td>
-          <td><strong>Closing</strong></td>
-          <td><strong>Side</strong></td>
-        </tr>
-        ${rowsHtml}
-      </table>
-      <div class="print-note">Debit represents billed amount. Credit represents received amount plus advance receipts. Closing shows the running receivable balance.</div>
-    `;
+    const body = [
+      renderA4Panel(
+        'Customer Profile',
+        renderA4MetaTable([
+          [
+            { label: 'Customer Code', value: detail.customer.code },
+            { label: 'Business Name', value: detail.customer.businessName || detail.customer.fullName }
+          ],
+          [
+            { label: 'Contact', value: detail.customer.fullName || '-' },
+            { label: 'Phone', value: detail.customer.phone || '-' }
+          ],
+          [
+            { label: 'Region', value: detail.customer.region || '-' },
+            { label: 'Sales Manager', value: detail.customer.salesManagerName || '-' }
+          ]
+        ])
+      ),
+      renderA4Panel(
+        'Ledger Entries',
+        `
+          <table class="erp-a4-data-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Ref</th>
+                <th>Particulars</th>
+                <th class="num">Opening</th>
+                <th class="num">Debit</th>
+                <th class="num">Credit</th>
+                <th class="num">Closing</th>
+                <th>Side</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml}
+            </tbody>
+          </table>
+          <div class="erp-a4-note">Debit represents billed amount. Credit represents received amount plus advance receipts. Closing shows the running receivable balance.</div>
+        `
+      )
+    ].join('');
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(renderPrintPage(`Customer Ledger ${detail.customer.code}`, body));
+    res.send(
+      renderA4ReportDocument({
+        documentTitle: 'Customer Ledger',
+        documentRef: detail.customer.code,
+        heroEyebrow: 'Finance Report',
+        heroBadge: 'Customer Ledger',
+        brand: buildA4PrintBrandProfile(shop, shop.name),
+        summaryCards: [
+          { label: 'Opening', value: Number(detail.summary.openingBalance ?? 0).toFixed(2) },
+          { label: 'Debit', value: Number(detail.summary.debitTotal ?? 0).toFixed(2) },
+          { label: 'Credit', value: Number(detail.summary.creditTotal ?? 0).toFixed(2) },
+          {
+            label: 'Closing',
+            value: `${Number(detail.summary.closingBalance ?? 0).toFixed(2)} ${detail.summary.balanceSide}`,
+            tone: Number(detail.summary.closingBalance ?? 0) > 0 ? 'warning' : 'success'
+          }
+        ],
+        bodyHtml: body
+      })
+    );
   })
 );
 
@@ -2356,6 +3084,11 @@ financeRouter.get(
   '/credit-sales',
   validateQuery(creditSalesQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-customer-payment', 'finance-ledgers-view'],
+      'Credit invoice visibility is not allowed for this control profile.'
+    );
     const { shopId, includeSettled } = req.query as z.infer<typeof creditSalesQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2382,6 +3115,11 @@ financeRouter.get(
   '/payables',
   validateQuery(payableOrdersQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-supplier-payment', 'finance-ledgers-view'],
+      'Supplier payable visibility is not allowed for this control profile.'
+    );
     const { shopId, includeSettled } = req.query as z.infer<typeof payableOrdersQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2412,8 +3150,122 @@ financeRouter.get(
 );
 
 financeRouter.get(
+  '/vendor-positions',
+  validateQuery(vendorPositionQuerySchema),
+  asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-supplier-payment', 'finance-ledgers-view'],
+      'Vendor position visibility is not allowed for this control profile.'
+    );
+    const { shopId, includeSettled } = req.query as z.infer<typeof vendorPositionQuerySchema>;
+    assertShopAccess(req, shopId);
+
+    const orders = await prisma.purchaseOrder.findMany({
+      where: {
+        shopId,
+        status: {
+          in: [
+            PurchaseOrderStatus.SUBMITTED,
+            PurchaseOrderStatus.ORDERED,
+            PurchaseOrderStatus.PARTIALLY_RECEIVED,
+            PurchaseOrderStatus.RECEIVED
+          ]
+        }
+      },
+      include: {
+        supplier: true,
+        items: {
+          select: {
+            quantity: true,
+            receivedQty: true,
+            returnedQty: true
+          }
+        },
+        deliveries: {
+          select: {
+            doNo: true,
+            receivedAt: true
+          },
+          orderBy: { receivedAt: 'desc' }
+        }
+      },
+      orderBy: [{ submittedAt: 'desc' }, { orderDate: 'desc' }]
+    });
+
+    const rows = orders
+      .map(mapVendorPositionRow)
+      .filter((row) =>
+        includeSettled
+          ? true
+          : row.payableAmount > 0 || row.supplierCreditAmount > 0 || row.pendingQty > 0 || row.returnedAmount > 0
+      );
+
+    const summary = rows.reduce(
+      (aggregate, row) => {
+        aggregate.orderCount += 1;
+        aggregate.totalAmount = roundMoney(aggregate.totalAmount + Number(row.totalAmount ?? 0));
+        aggregate.returnedAmount = roundMoney(aggregate.returnedAmount + Number(row.returnedAmount ?? 0));
+        aggregate.netAmount = roundMoney(aggregate.netAmount + Number(row.netAmount ?? 0));
+        aggregate.paidAmount = roundMoney(aggregate.paidAmount + Number(row.paidAmount ?? 0));
+        aggregate.payableAmount = roundMoney(aggregate.payableAmount + Number(row.payableAmount ?? 0));
+        aggregate.supplierCreditAmount = roundMoney(
+          aggregate.supplierCreditAmount + Number(row.supplierCreditAmount ?? 0)
+        );
+        aggregate.orderedQty = roundMoney(aggregate.orderedQty + Number(row.orderedQty ?? 0));
+        aggregate.receivedQty = roundMoney(aggregate.receivedQty + Number(row.receivedQty ?? 0));
+        aggregate.returnedQty = roundMoney(aggregate.returnedQty + Number(row.returnedQty ?? 0));
+        aggregate.netReceivedQty = roundMoney(aggregate.netReceivedQty + Number(row.netReceivedQty ?? 0));
+        aggregate.pendingQty = roundMoney(aggregate.pendingQty + Number(row.pendingQty ?? 0));
+        if (row.pendingQty > 0) {
+          aggregate.pendingReceiptOrders += 1;
+        }
+        if (row.payableAmount > 0) {
+          aggregate.payableOrders += 1;
+        }
+        if (row.supplierCreditAmount > 0) {
+          aggregate.creditOrders += 1;
+        }
+        if (row.isAhl) {
+          aggregate.ahlOrders += 1;
+        }
+        return aggregate;
+      },
+      {
+        orderCount: 0,
+        ahlOrders: 0,
+        payableOrders: 0,
+        creditOrders: 0,
+        pendingReceiptOrders: 0,
+        totalAmount: 0,
+        returnedAmount: 0,
+        netAmount: 0,
+        paidAmount: 0,
+        payableAmount: 0,
+        supplierCreditAmount: 0,
+        orderedQty: 0,
+        receivedQty: 0,
+        returnedQty: 0,
+        netReceivedQty: 0,
+        pendingQty: 0
+      }
+    );
+
+    res.json({
+      summary,
+      rows
+    });
+  })
+);
+
+financeRouter.get(
   '/sale-payments',
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-customer-payment', 'finance-ledgers-view'],
+      'Customer payment voucher visibility is not allowed for this control profile.'
+    );
     const shopId = req.query.shopId as string;
     assertShopAccess(req, shopId);
 
@@ -2451,6 +3303,11 @@ financeRouter.get(
 financeRouter.get(
   '/purchase-payments',
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-supplier-payment', 'finance-ledgers-view'],
+      'Supplier payment voucher visibility is not allowed for this control profile.'
+    );
     const shopId = req.query.shopId as string;
     assertShopAccess(req, shopId);
 
@@ -2500,6 +3357,11 @@ financeRouter.get(
   '/treasury-balances',
   validateQuery(treasuryMovementQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury visibility is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof treasuryMovementQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2516,6 +3378,11 @@ financeRouter.get(
   '/treasury-balances/print',
   validateQuery(treasuryMovementQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury printing is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof treasuryMovementQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2523,7 +3390,15 @@ financeRouter.get(
       buildTreasurySnapshot(shopId, new Date()),
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
-        select: { code: true, name: true }
+        select: {
+          code: true,
+          name: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       })
     ]);
 
@@ -2531,42 +3406,74 @@ financeRouter.get(
       .map(
         (account) => `
         <tr>
-          <td>${account.parentAccountHead?.code ? `${account.parentAccountHead.code} / ${account.code}` : account.code}</td>
-          <td>${account.name}</td>
-          <td>${account.groupCode === 'CASH' ? 'Cash Drawer' : account.groupCode ?? '-'}</td>
+          <td>${escapeHtml(account.parentAccountHead?.code ? `${account.parentAccountHead.code} / ${account.code}` : account.code)}</td>
+          <td>${escapeHtml(account.name)}</td>
+          <td>${escapeHtml(account.groupCode === 'CASH' ? 'Cash Drawer' : account.groupCode ?? '-')}</td>
           <td style="text-align:right;">${Number(account.balance ?? 0).toFixed(2)}</td>
         </tr>`
       )
       .join('');
 
-    const body = `
-      <div class="head">
-        <h1 class="title">Treasury Balance Sheet</h1>
-        <div class="muted">${shop.code} - ${shop.name}</div>
-      </div>
-      <table class="meta">
-        <tr><td><strong>As Of</strong></td><td>${dayjs().format('DD MMM YYYY, hh:mm:ss A')}</td><td><strong>Total Tracked Treasury</strong></td><td>${snapshot.groups.totalTracked.toFixed(2)}</td></tr>
-        <tr><td><strong>Cash Drawer</strong></td><td>${snapshot.groups.cashDrawer.toFixed(2)}</td><td><strong>Cash Admin</strong></td><td>${snapshot.groups.cashAdmin.toFixed(2)}</td></tr>
-        <tr><td><strong>MMM Group</strong></td><td>${snapshot.groups.mmm.toFixed(2)}</td><td><strong>MHM Group</strong></td><td>${snapshot.groups.mhm.toFixed(2)}</td></tr>
-        <tr><td><strong>Major Head Total</strong></td><td>${snapshot.groups.totalMajor.toFixed(2)}</td><td><strong>Printed By</strong></td><td>${req.user?.username ?? 'System'}</td></tr>
-      </table>
-      <table class="meta">
-        <tr>
-          <td><strong>Account</strong></td>
-          <td><strong>Name</strong></td>
-          <td><strong>Group</strong></td>
-          <td><strong>Available Balance</strong></td>
-        </tr>
-        ${accountRows}
-      </table>
-      <table class="meta" style="margin-top: 20px;">
-        <tr><td><strong>Prepared By</strong></td><td style="height: 48px;"></td><td><strong>Verified By</strong></td><td></td></tr>
-      </table>
-      <div class="print-note">Use this balance sheet for treasury handover and reconciliation support.</div>
-    `;
+    const body = [
+      renderA4Panel(
+        'Treasury Overview',
+        renderA4MetaTable([
+          [
+            { label: 'As Of', value: dayjs().format('DD MMM YYYY, hh:mm:ss A') },
+            { label: 'Printed By', value: req.user?.username ?? 'System' }
+          ],
+          [
+            { label: 'Cash Drawer', value: snapshot.groups.cashDrawer.toFixed(2), numeric: true },
+            { label: 'Cash Admin', value: snapshot.groups.cashAdmin.toFixed(2), numeric: true }
+          ],
+          [
+            { label: 'MMM Group', value: snapshot.groups.mmm.toFixed(2), numeric: true },
+            { label: 'MHM Group', value: snapshot.groups.mhm.toFixed(2), numeric: true }
+          ]
+        ])
+      ),
+      renderA4Panel(
+        'Tracked Treasury Accounts',
+        `
+          <table class="erp-a4-data-table">
+            <thead>
+              <tr>
+                <th>Account</th>
+                <th>Name</th>
+                <th>Group</th>
+                <th class="num">Available Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${accountRows}
+            </tbody>
+          </table>
+          <div class="erp-a4-note">Use this balance sheet for treasury handover and reconciliation support.</div>
+        `
+      ),
+      renderA4Panel(
+        'Signoff',
+        renderA4MetaTable([[{ label: 'Prepared By', value: ' ' }, { label: 'Verified By', value: ' ' }]])
+      )
+    ].join('');
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(renderPrintPage(`Treasury Balance Sheet ${shop.code}`, body));
+    res.send(
+      renderA4ReportDocument({
+        documentTitle: 'Treasury Balance Sheet',
+        documentRef: shop.code,
+        heroEyebrow: 'Finance Report',
+        heroBadge: 'Balance Sheet',
+        brand: buildA4PrintBrandProfile(shop, shop.name),
+        summaryCards: [
+          { label: 'Tracked Treasury', value: snapshot.groups.totalTracked.toFixed(2) },
+          { label: 'Cash Drawer', value: snapshot.groups.cashDrawer.toFixed(2) },
+          { label: 'Cash Admin', value: snapshot.groups.cashAdmin.toFixed(2) },
+          { label: 'Major Head Total', value: snapshot.groups.totalMajor.toFixed(2), tone: 'muted' }
+        ],
+        bodyHtml: body
+      })
+    );
   })
 );
 
@@ -2574,6 +3481,11 @@ financeRouter.get(
   '/treasury-reconciliation',
   validateQuery(treasuryMovementQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury reconciliation visibility is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof treasuryMovementQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2586,6 +3498,11 @@ financeRouter.get(
   '/treasury-reconciliation/print',
   validateQuery(treasuryMovementQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury reconciliation printing is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof treasuryMovementQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2593,7 +3510,15 @@ financeRouter.get(
       buildTreasuryReconciliation(shopId, new Date()),
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
-        select: { code: true, name: true }
+        select: {
+          code: true,
+          name: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       })
     ]);
 
@@ -2603,8 +3528,8 @@ financeRouter.get(
             .map(
               (row) => `
         <tr>
-          <td>${row.parentAccountHead?.code ? `${row.parentAccountHead.code} / ${row.code}` : row.code}</td>
-          <td>${row.name}</td>
+          <td>${escapeHtml(row.parentAccountHead?.code ? `${row.parentAccountHead.code} / ${row.code}` : row.code)}</td>
+          <td>${escapeHtml(row.name)}</td>
           <td style="text-align:right;">${row.closingAllocation.toFixed(2)}</td>
           <td style="text-align:right;">${row.operatingIn.toFixed(2)}</td>
           <td style="text-align:right;">${row.directReceive.toFixed(2)}</td>
@@ -2620,47 +3545,81 @@ financeRouter.get(
         : '<tr><td colspan="11">No treasury reconciliation rows found.</td></tr>';
 
     const summary = reconciliation.summary;
-    const body = `
-      <div class="head">
-        <h1 class="title">Treasury Reconciliation Report</h1>
-        <div class="muted">${shop.code} - ${shop.name}</div>
-      </div>
-      <table class="meta">
-        <tr><td><strong>As Of</strong></td><td>${dayjs(reconciliation.asOf).format('DD MMM YYYY, hh:mm:ss A')}</td><td><strong>Printed By</strong></td><td>${req.user?.username ?? 'System'}</td></tr>
-      </table>
-      <table class="meta">
-        <tr>
-          <td><strong>Account</strong></td>
-          <td><strong>Name</strong></td>
-          <td><strong>Closing Alloc.</strong></td>
-          <td><strong>Operating In</strong></td>
-          <td><strong>Direct Receive</strong></td>
-          <td><strong>Transfer In</strong></td>
-          <td><strong>Transfer Out</strong></td>
-          <td><strong>Supplier Pay</strong></td>
-          <td><strong>Expense</strong></td>
-          <td><strong>Other Out</strong></td>
-          <td><strong>Balance</strong></td>
-        </tr>
-        ${rowsHtml}
-        <tr>
-          <td colspan="2"><strong>Total</strong></td>
-          <td style="text-align:right;"><strong>${summary.closingAllocation.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.operatingIn.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.directReceive.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.transferIn.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.transferOut.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.supplierPayments.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.expenses.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.otherOut.toFixed(2)}</strong></td>
-          <td style="text-align:right;"><strong>${summary.balance.toFixed(2)}</strong></td>
-        </tr>
-      </table>
-      <div class="print-note">Closing allocation shows day-end handover assigned into Cash Admin, MMM, or MHM. Operating in captures tracked receipts posted directly to treasury accounts, such as cash collections into the drawer.</div>
-    `;
+    const body = [
+      renderA4Panel(
+        'Reconciliation Overview',
+        renderA4MetaTable([
+          [
+            { label: 'As Of', value: dayjs(reconciliation.asOf).format('DD MMM YYYY, hh:mm:ss A') },
+            { label: 'Printed By', value: req.user?.username ?? 'System' }
+          ],
+          [
+            { label: 'Rows', value: String(reconciliation.rows.length) },
+            { label: 'Net Balance', value: summary.balance.toFixed(2), numeric: true }
+          ]
+        ])
+      ),
+      renderA4Panel(
+        'Treasury Reconciliation Lines',
+        `
+          <table class="erp-a4-data-table">
+            <thead>
+              <tr>
+                <th>Account</th>
+                <th>Name</th>
+                <th class="num">Closing Alloc.</th>
+                <th class="num">Operating In</th>
+                <th class="num">Direct Receive</th>
+                <th class="num">Transfer In</th>
+                <th class="num">Transfer Out</th>
+                <th class="num">Supplier Pay</th>
+                <th class="num">Expense</th>
+                <th class="num">Other Out</th>
+                <th class="num">Balance</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml}
+            </tbody>
+            <tfoot>
+              <tr>
+                <td colspan="2">Total</td>
+                <td class="num">${summary.closingAllocation.toFixed(2)}</td>
+                <td class="num">${summary.operatingIn.toFixed(2)}</td>
+                <td class="num">${summary.directReceive.toFixed(2)}</td>
+                <td class="num">${summary.transferIn.toFixed(2)}</td>
+                <td class="num">${summary.transferOut.toFixed(2)}</td>
+                <td class="num">${summary.supplierPayments.toFixed(2)}</td>
+                <td class="num">${summary.expenses.toFixed(2)}</td>
+                <td class="num">${summary.otherOut.toFixed(2)}</td>
+                <td class="num">${summary.balance.toFixed(2)}</td>
+              </tr>
+            </tfoot>
+          </table>
+          <div class="erp-a4-note">Closing allocation shows day-end handover assigned into Cash Admin, MMM, or MHM. Operating in captures tracked receipts posted directly to treasury accounts, such as cash collections into the drawer.</div>
+        `
+      )
+    ].join('');
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(renderPrintPage(`Treasury Reconciliation ${shop.code}`, body));
+    res.send(
+      renderA4ReportDocument({
+        documentTitle: 'Treasury Reconciliation Report',
+        documentRef: shop.code,
+        pageSize: 'A4 landscape',
+        heroEyebrow: 'Finance Report',
+        heroBadge: 'Reconciliation',
+        brand: buildA4PrintBrandProfile(shop, shop.name),
+        summaryCards: [
+          { label: 'Closing Allocation', value: summary.closingAllocation.toFixed(2), tone: 'muted' },
+          { label: 'Operating In', value: summary.operatingIn.toFixed(2) },
+          { label: 'Supplier Pay', value: summary.supplierPayments.toFixed(2), tone: 'warning' },
+          { label: 'Expenses', value: summary.expenses.toFixed(2), tone: 'warning' },
+          { label: 'Net Balance', value: summary.balance.toFixed(2), tone: 'success' }
+        ],
+        bodyHtml: body
+      })
+    );
   })
 );
 
@@ -2668,6 +3627,11 @@ financeRouter.get(
   '/treasury-movements',
   validateQuery(treasuryMovementQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury movement visibility is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof treasuryMovementQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -2702,11 +3666,24 @@ financeRouter.get(
 financeRouter.get(
   '/treasury-movements/:id/print',
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-treasury', 'finance-closing-workspace', 'finance-ledgers-view'],
+      'Treasury voucher printing is not allowed for this control profile.'
+    );
     const movement = await prisma.treasuryMovement.findUniqueOrThrow({
       where: { id: req.params.id },
       include: {
         shop: {
-          select: { code: true, name: true }
+          select: {
+            code: true,
+            name: true,
+            receiptHeaderTitle: true,
+            receiptHeaderSubtitle: true,
+            receiptFooterLine1: true,
+            receiptFooterLine2: true,
+            receiptFooterLine3: true
+          }
         },
         fromAccountHead: {
           include: {
@@ -2755,32 +3732,53 @@ financeRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: movement.movementType === TreasuryMovementType.TRANSFER ? 'TREASURY TRANSFER' : 'TREASURY RECEIVE',
-      brand: buildBrandProfile(movement.shop),
-      metaLines: [
-        `Voucher: ${movement.movementNo}`,
-        `Date: ${dayjs(movement.movementDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Movement: ${movement.movementType}`,
-        `Amount: ${formatMoney(movement.amount)}`,
-        `From: ${
-          movement.fromAccountHead
-            ? `${movement.fromAccountHead.parentAccountHead?.code ? `${movement.fromAccountHead.parentAccountHead.code} / ` : ''}${movement.fromAccountHead.code} - ${movement.fromAccountHead.name}`
-            : '-'
-        }`,
-        `To: ${
-          movement.toAccountHead.parentAccountHead?.code ? `${movement.toAccountHead.parentAccountHead.code} / ` : ''
-        }${movement.toAccountHead.code} - ${movement.toAccountHead.name}`,
-        `Prepared By: ${movement.createdBy?.fullName ?? movement.createdBy?.username ?? '-'}`
+    const html = renderA4ReportDocument({
+      documentTitle: movementTitle,
+      documentRef: movement.movementNo,
+      heroEyebrow: 'Treasury Voucher',
+      heroBadge: movement.movementType.replaceAll('_', ' '),
+      brand: buildA4PrintBrandProfile(movement.shop, movement.shop.name),
+      summaryCards: [
+        { label: 'Voucher Amount', value: formatMoney(movement.amount), tone: 'success' },
+        { label: 'Movement Type', value: movement.movementType.replaceAll('_', ' ') },
+        { label: 'Prepared By', value: movement.createdBy?.fullName ?? movement.createdBy?.username ?? '-' }
       ],
-      summaryLines: [{ label: 'Voucher Amount', value: Number(movement.amount ?? 0), emphasize: true }],
-      notes: [
-        movement.notes?.trim() ? `Notes: ${movement.notes.trim()}` : 'Notes: -',
-        movementTitle
-      ],
-      qrValue,
-      qrCaption: 'Internal Voucher Tracking',
-      trackingCode
+      bodyHtml: [
+        renderA4Panel(
+          'Voucher Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Voucher No', value: movement.movementNo },
+              { label: 'Date', value: dayjs(movement.movementDate).format('DD-MMM-YYYY hh:mm A') }
+            ],
+            [
+              { label: 'Movement', value: movement.movementType.replaceAll('_', ' ') },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              {
+                label: 'From Account',
+                value: movement.fromAccountHead
+                  ? `${movement.fromAccountHead.parentAccountHead?.code ? `${movement.fromAccountHead.parentAccountHead.code} / ` : ''}${movement.fromAccountHead.code} - ${movement.fromAccountHead.name}`
+                  : '-'
+              },
+              {
+                label: 'To Account',
+                value: `${movement.toAccountHead.parentAccountHead?.code ? `${movement.toAccountHead.parentAccountHead.code} / ` : ''}${movement.toAccountHead.code} - ${movement.toAccountHead.name}`
+              }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Posting Notes',
+          renderA4MetaTable([
+            [
+              { label: 'Notes', value: movement.notes?.trim() || '-' },
+              { label: 'Voucher Purpose', value: movementTitle }
+            ]
+          ])
+        )
+      ].join('')
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -2793,6 +3791,7 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(treasuryMovementSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-desk-treasury', 'Treasury movement desk is not allowed for this control profile.');
     await assertMainStoreFinanceAccess(req);
 
     if (req.body.movementType === TreasuryMovementType.RECEIVE && req.user?.roles.includes('System Admin') !== true) {
@@ -2801,6 +3800,11 @@ financeRouter.post(
 
     const amount = roundMoney(Number(req.body.amount ?? 0));
     const postedAt = new Date();
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: postedAt,
+      actionLabel: 'treasury movements'
+    });
 
     const movement = await prisma.$transaction(async (tx) => {
       const toAccountHead = await findTreasuryAccountHead(tx, req.body.shopId, req.body.toAccountHeadId);
@@ -2819,27 +3823,32 @@ financeRouter.post(
       });
 
       if (req.body.movementType === TreasuryMovementType.RECEIVE) {
-        await createFinancialEntryForAccountHead(tx, {
-          shopId: req.body.shopId,
-          accountHeadId: toAccountHead.id,
-          source: FinancialSource.TREASURY,
-          sourceRefId: createdMovement.id,
-          description: `Treasury receive ${createdMovement.movementNo} into ${toAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
-          direction: FinancialDirection.DEBIT,
-          amount,
-          createdById: req.user?.id
-        });
-
-        await createFinancialEntry(tx, {
-          shopId: req.body.shopId,
-          accountHeadCode: 'TREASURY_ADJUSTMENT',
-          source: FinancialSource.TREASURY,
-          sourceRefId: createdMovement.id,
-          description: `Treasury receive balancing entry ${createdMovement.movementNo}`,
-          direction: FinancialDirection.CREDIT,
-          amount,
-          createdById: req.user?.id
-        });
+        await createBalancedFinancialEntries(
+          tx,
+          [
+            {
+              shopId: req.body.shopId,
+              accountHeadId: toAccountHead.id,
+              source: FinancialSource.TREASURY,
+              sourceRefId: createdMovement.id,
+              description: `Treasury receive ${createdMovement.movementNo} into ${toAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
+              direction: FinancialDirection.DEBIT,
+              amount,
+              createdById: req.user?.id
+            },
+            {
+              shopId: req.body.shopId,
+              accountHeadCode: 'TREASURY_ADJUSTMENT',
+              source: FinancialSource.TREASURY,
+              sourceRefId: createdMovement.id,
+              description: `Treasury receive balancing entry ${createdMovement.movementNo}`,
+              direction: FinancialDirection.CREDIT,
+              amount,
+              createdById: req.user?.id
+            }
+          ],
+          { label: `Treasury receive ${createdMovement.movementNo}` }
+        );
       } else {
         if (!fromAccountHead) {
           throw new HttpError(400, 'From account is required for treasury transfers.');
@@ -2847,27 +3856,32 @@ financeRouter.post(
 
         await assertTreasuryAccountHasAvailableBalance(tx, fromAccountHead, amount, postedAt);
 
-        await createFinancialEntryForAccountHead(tx, {
-          shopId: req.body.shopId,
-          accountHeadId: fromAccountHead.id,
-          source: FinancialSource.TREASURY,
-          sourceRefId: createdMovement.id,
-          description: `Treasury transfer ${createdMovement.movementNo} from ${fromAccountHead.code} to ${toAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
-          direction: FinancialDirection.CREDIT,
-          amount,
-          createdById: req.user?.id
-        });
-
-        await createFinancialEntryForAccountHead(tx, {
-          shopId: req.body.shopId,
-          accountHeadId: toAccountHead.id,
-          source: FinancialSource.TREASURY,
-          sourceRefId: createdMovement.id,
-          description: `Treasury transfer ${createdMovement.movementNo} into ${toAccountHead.code} from ${fromAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
-          direction: FinancialDirection.DEBIT,
-          amount,
-          createdById: req.user?.id
-        });
+        await createBalancedFinancialEntries(
+          tx,
+          [
+            {
+              shopId: req.body.shopId,
+              accountHeadId: fromAccountHead.id,
+              source: FinancialSource.TREASURY,
+              sourceRefId: createdMovement.id,
+              description: `Treasury transfer ${createdMovement.movementNo} from ${fromAccountHead.code} to ${toAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
+              direction: FinancialDirection.CREDIT,
+              amount,
+              createdById: req.user?.id
+            },
+            {
+              shopId: req.body.shopId,
+              accountHeadId: toAccountHead.id,
+              source: FinancialSource.TREASURY,
+              sourceRefId: createdMovement.id,
+              description: `Treasury transfer ${createdMovement.movementNo} into ${toAccountHead.code} from ${fromAccountHead.code}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
+              direction: FinancialDirection.DEBIT,
+              amount,
+              createdById: req.user?.id
+            }
+          ],
+          { label: `Treasury transfer ${createdMovement.movementNo}` }
+        );
       }
 
       await audit(tx, {
@@ -2897,6 +3911,7 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(salePaymentSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-desk-customer-payment', 'Customer payment posting is not allowed for this control profile.');
     assertShopAccess(req, req.body.shopId);
 
     const sale = await prisma.sale.findUnique({
@@ -2915,6 +3930,11 @@ financeRouter.post(
     const amount = Number(req.body.amount);
     const paymentMethod = normalizeSalePaymentMethod(req.body.paymentMethod) ?? 'CASH';
     const currentDue = Number(sale.dueTotal);
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: new Date(),
+      actionLabel: 'customer payment vouchers'
+    });
 
     if (currentDue <= 0) {
       throw new HttpError(409, `Invoice ${sale.invoiceNo} has no outstanding due`);
@@ -2991,27 +4011,32 @@ financeRouter.post(
         }
       });
 
-      await createFinancialEntry(tx, {
-        shopId: sale.shopId,
-        accountHeadCode: getSalePaymentAccountHeadCode(paymentMethod),
-        source: FinancialSource.SALE,
-        sourceRefId: createdPayment.id,
-        description: `Customer payment voucher ${createdPayment.voucherNo} for ${sale.invoiceNo}`,
-        direction: FinancialDirection.DEBIT,
-        amount,
-        createdById: req.user?.id
-      });
-
-      await createFinancialEntry(tx, {
-        shopId: sale.shopId,
-        accountHeadCode: 'RECEIVABLE',
-        source: FinancialSource.SALE,
-        sourceRefId: createdPayment.id,
-        description: `Receivable settled by ${createdPayment.voucherNo} for ${sale.invoiceNo}`,
-        direction: FinancialDirection.CREDIT,
-        amount,
-        createdById: req.user?.id
-      });
+      await createBalancedFinancialEntries(
+        tx,
+        [
+          {
+            shopId: sale.shopId,
+            accountHeadCode: getSalePaymentAccountHeadCode(paymentMethod),
+            source: FinancialSource.SALE,
+            sourceRefId: createdPayment.id,
+            description: `Customer payment voucher ${createdPayment.voucherNo} for ${sale.invoiceNo}`,
+            direction: FinancialDirection.DEBIT,
+            amount,
+            createdById: req.user?.id
+          },
+          {
+            shopId: sale.shopId,
+            accountHeadCode: 'RECEIVABLE',
+            source: FinancialSource.SALE,
+            sourceRefId: createdPayment.id,
+            description: `Receivable settled by ${createdPayment.voucherNo} for ${sale.invoiceNo}`,
+            direction: FinancialDirection.CREDIT,
+            amount,
+            createdById: req.user?.id
+          }
+        ],
+        { label: `Customer payment voucher ${createdPayment.voucherNo}` }
+      );
 
       await audit(tx, {
         shopId: sale.shopId,
@@ -3049,6 +4074,11 @@ financeRouter.get(
   '/customer-advances',
   validateQuery(customerLedgerListQuerySchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapabilityAny(
+      req,
+      ['finance-desk-customer-advance', 'finance-ledgers-view'],
+      'Customer advance visibility is not allowed for this control profile.'
+    );
     const { shopId } = req.query as z.infer<typeof customerLedgerListQuerySchema>;
     assertShopAccess(req, shopId);
 
@@ -3097,9 +4127,23 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(customerAdvanceSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-desk-customer-advance', 'Customer advance posting is not allowed for this control profile.');
     await assertMainStoreFinanceAccess(req);
 
     const paymentMethod = normalizeSalePaymentMethod(req.body.paymentMethod) ?? 'CASH';
+    const mainShop = await getMainStoreShop(prisma);
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: new Date(),
+      actionLabel: 'customer advance receipts'
+    });
+    if (mainShop.id !== req.body.shopId) {
+      await assertFinancialPeriodOpen(prisma, {
+        shopId: mainShop.id,
+        actionDate: new Date(),
+        actionLabel: 'customer advance funding entries'
+      });
+    }
 
     const advance = await prisma.$transaction(async (tx) => {
       const mainShop = await getMainStoreShop(tx);
@@ -3193,27 +4237,32 @@ financeRouter.post(
         throw new HttpError(500, 'Failed to generate advance receipt number');
       }
 
-      await createFinancialEntryForAccountHead(tx, {
-        shopId: mainShop.id,
-        accountHeadId: receivedIntoHead.id,
-        source: FinancialSource.CUSTOMER_ADVANCE,
-        sourceRefId: createdAdvance.id,
-        description: `Customer advance ${createdAdvance.receiptNo} received for ${customer.businessName || customer.fullName}`,
-        direction: FinancialDirection.DEBIT,
-        amount: Number(req.body.amount ?? 0),
-        createdById: req.user?.id
-      });
-
-      await createFinancialEntryForAccountHead(tx, {
-        shopId: req.body.shopId,
-        accountHeadId: advanceLiabilityHead.id,
-        source: FinancialSource.CUSTOMER_ADVANCE,
-        sourceRefId: createdAdvance.id,
-        description: `Customer advance liability ${createdAdvance.receiptNo} for ${customer.businessName || customer.fullName}`,
-        direction: FinancialDirection.CREDIT,
-        amount: Number(req.body.amount ?? 0),
-        createdById: req.user?.id
-      });
+      await createBalancedFinancialEntries(
+        tx,
+        [
+          {
+            shopId: mainShop.id,
+            accountHeadId: receivedIntoHead.id,
+            source: FinancialSource.CUSTOMER_ADVANCE,
+            sourceRefId: createdAdvance.id,
+            description: `Customer advance ${createdAdvance.receiptNo} received for ${customer.businessName || customer.fullName}`,
+            direction: FinancialDirection.DEBIT,
+            amount: Number(req.body.amount ?? 0),
+            createdById: req.user?.id
+          },
+          {
+            shopId: req.body.shopId,
+            accountHeadId: advanceLiabilityHead.id,
+            source: FinancialSource.CUSTOMER_ADVANCE,
+            sourceRefId: createdAdvance.id,
+            description: `Customer advance liability ${createdAdvance.receiptNo} for ${customer.businessName || customer.fullName}`,
+            direction: FinancialDirection.CREDIT,
+            amount: Number(req.body.amount ?? 0),
+            createdById: req.user?.id
+          }
+        ],
+        { label: `Customer advance receipt ${createdAdvance.receiptNo}` }
+      );
 
       await advanceManualVoucherSequence(tx, {
         shopId: req.body.shopId,
@@ -3252,6 +4301,7 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(purchasePaymentSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-desk-supplier-payment', 'Supplier payment posting is not allowed for this control profile.');
     await assertMainStoreFinanceAccess(req);
 
     const order = await prisma.purchaseOrder.findUnique({
@@ -3294,6 +4344,11 @@ financeRouter.post(
 
     const amount = Number(req.body.amount);
     const paymentDate = new Date();
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: paymentDate,
+      actionLabel: 'supplier payment vouchers'
+    });
 
     const payment = await prisma.$transaction(async (tx) => {
       const currentOrder = await tx.purchaseOrder.findUnique({
@@ -3351,32 +4406,38 @@ financeRouter.post(
       const payerGroupCode = resolveTreasuryGroupCode(payerAccountHead);
       await assertTreasuryAccountHasAvailableBalance(tx, payerAccountHead, amount, paymentDate);
 
-      const voucher = await createFinancialEntryForAccountHead(tx, {
-        shopId: currentOrder.shopId,
-        accountHeadId: payerAccountHead.id,
-        source: FinancialSource.PURCHASE,
-        sourceRefId: currentOrder.id,
-        description: `Supplier payment voucher ${currentOrder.orderNo} | AHL ${currentOrder.ahlOrderNo ?? '-'} | Supplier ${currentOrder.supplier.name} | Paid By ${payerAccountHead.code} | Amount ${amount.toFixed(2)}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
-        direction: FinancialDirection.CREDIT,
-        amount,
-        createdById: req.user?.id
-      });
+      const paymentPosting = await createBalancedFinancialEntries(
+        tx,
+        [
+          {
+            shopId: currentOrder.shopId,
+            accountHeadId: payerAccountHead.id,
+            source: FinancialSource.PURCHASE,
+            sourceRefId: currentOrder.id,
+            description: `Supplier payment voucher ${currentOrder.orderNo} | AHL ${currentOrder.ahlOrderNo ?? '-'} | Supplier ${currentOrder.supplier.name} | Paid By ${payerAccountHead.code} | Amount ${amount.toFixed(2)}${req.body.notes ? ` | ${req.body.notes}` : ''}`,
+            direction: FinancialDirection.CREDIT,
+            amount,
+            createdById: req.user?.id
+          },
+          {
+            shopId: currentOrder.shopId,
+            accountHeadCode: 'PAYABLE',
+            source: FinancialSource.PURCHASE,
+            sourceRefId: currentOrder.id,
+            description: `Accounts payable settled for ${currentOrder.orderNo}`,
+            direction: FinancialDirection.DEBIT,
+            amount,
+            createdById: req.user?.id
+          }
+        ],
+        { label: `Supplier payment voucher ${currentOrder.orderNo}` }
+      );
+      const voucher = paymentPosting.entries.find(
+        (entry) => entry && entry.direction === FinancialDirection.CREDIT && entry.accountHeadId === payerAccountHead.id
+      );
 
       if (!voucher) {
         throw new HttpError(500, 'Failed to create supplier payment voucher');
-      }
-
-      if (amount > 0) {
-        await createFinancialEntry(tx, {
-          shopId: currentOrder.shopId,
-          accountHeadCode: 'PAYABLE',
-          source: FinancialSource.PURCHASE,
-          sourceRefId: currentOrder.id,
-          description: `Accounts payable settled by ${voucher.transactionNo} for ${currentOrder.orderNo}`,
-          direction: FinancialDirection.DEBIT,
-          amount,
-          createdById: req.user?.id
-        });
       }
 
       await tx.purchaseOrder.update({
@@ -3453,6 +4514,11 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(voucherCancellationRequestSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(
+      req,
+      'finance-voucher-cancellation-request',
+      'Voucher cancellation requests are not allowed for this control profile.'
+    );
     const { voucherType, voucherId, reason } = req.body as z.infer<typeof voucherCancellationRequestSchema>;
 
     if (voucherType === VoucherCancellationType.CUSTOMER_PAYMENT) {
@@ -3576,10 +4642,7 @@ financeRouter.post(
         }
 
         const isTreasuryVoucher =
-          TREASURY_GROUP_CODES.includes(voucher.accountHead.code as (typeof TREASURY_GROUP_CODES)[number]) ||
-          TREASURY_MAJOR_ACCOUNT_CODES.includes(
-            voucher.accountHead.parentAccountHead?.code as (typeof TREASURY_MAJOR_ACCOUNT_CODES)[number]
-          );
+          resolveTreasuryGroupCode(voucher.accountHead) !== null;
 
         if (!isTreasuryVoucher) {
           throw new HttpError(400, 'Only supplier payment treasury vouchers can be cancelled from Finance.');
@@ -3637,7 +4700,7 @@ financeRouter.post(
 
 financeRouter.post(
   '/voucher-cancellation-requests/:id/review',
-  requireRole(['System Admin'], 'Voucher cancellation approval is restricted to System Admin'),
+  requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(voucherCancellationReviewSchema),
   asyncHandler(async (req, res) => {
     const existingRequest = await prisma.voucherCancellationRequest.findUnique({
@@ -3648,8 +4711,14 @@ financeRouter.post(
       throw new HttpError(404, 'Voucher cancellation request was not found.');
     }
 
+    assertVoucherCancellationReviewAccess(req, existingRequest.voucherType);
+
     if (existingRequest.status !== VoucherCancellationStatus.REQUESTED) {
       throw new HttpError(409, 'Only pending voucher cancellation requests can be reviewed.');
+    }
+
+    if (existingRequest.requestedById && existingRequest.requestedById === req.user?.id) {
+      throw new HttpError(409, 'You cannot review or approve your own voucher cancellation request.');
     }
 
     const reviewed = await prisma.$transaction(async (tx) => {
@@ -3681,27 +4750,32 @@ financeRouter.post(
             }
           });
 
-          await createFinancialEntry(tx, {
-            shopId: payment.sale.shopId,
-            accountHeadCode: getSalePaymentAccountHeadCode(paymentMethod),
-            source: FinancialSource.SALE,
-            sourceRefId: payment.id,
-            description: `Cancellation reversal for ${payment.voucherNo} on ${payment.sale.invoiceNo}`,
-            direction: FinancialDirection.CREDIT,
-            amount,
-            createdById: req.user?.id
-          });
-
-          await createFinancialEntry(tx, {
-            shopId: payment.sale.shopId,
-            accountHeadCode: 'RECEIVABLE',
-            source: FinancialSource.SALE,
-            sourceRefId: payment.id,
-            description: `Receivable restored by cancellation ${payment.voucherNo} for ${payment.sale.invoiceNo}`,
-            direction: FinancialDirection.DEBIT,
-            amount,
-            createdById: req.user?.id
-          });
+          await createBalancedFinancialEntries(
+            tx,
+            [
+              {
+                shopId: payment.sale.shopId,
+                accountHeadCode: getSalePaymentAccountHeadCode(paymentMethod),
+                source: FinancialSource.SALE,
+                sourceRefId: payment.id,
+                description: `Cancellation reversal for ${payment.voucherNo} on ${payment.sale.invoiceNo}`,
+                direction: FinancialDirection.CREDIT,
+                amount,
+                createdById: req.user?.id
+              },
+              {
+                shopId: payment.sale.shopId,
+                accountHeadCode: 'RECEIVABLE',
+                source: FinancialSource.SALE,
+                sourceRefId: payment.id,
+                description: `Receivable restored by cancellation ${payment.voucherNo} for ${payment.sale.invoiceNo}`,
+                direction: FinancialDirection.DEBIT,
+                amount,
+                createdById: req.user?.id
+              }
+            ],
+            { label: `Customer payment cancellation ${payment.voucherNo}` }
+          );
         } else if (existingRequest.voucherType === VoucherCancellationType.CUSTOMER_ADVANCE) {
           const advance = await tx.customerAdvancePayment.findUnique({
             where: { id: existingRequest.voucherId },
@@ -3727,27 +4801,32 @@ financeRouter.post(
 
           const amount = Number(advance.amount ?? 0);
 
-          await createFinancialEntryForAccountHead(tx, {
-            shopId: mainShop.id,
-            accountHeadId: advance.receivedIntoAccountHeadId,
-            source: FinancialSource.CUSTOMER_ADVANCE,
-            sourceRefId: advance.id,
-            description: `Cancellation reversal for advance ${advance.receiptNo} from ${advance.customer.businessName?.trim() || advance.customer.fullName}`,
-            direction: FinancialDirection.CREDIT,
-            amount,
-            createdById: req.user?.id
-          });
-
-          await createFinancialEntryForAccountHead(tx, {
-            shopId: advance.shopId,
-            accountHeadId: advanceLiabilityHead.id,
-            source: FinancialSource.CUSTOMER_ADVANCE,
-            sourceRefId: advance.id,
-            description: `Customer advance liability reversed by cancellation ${advance.receiptNo}`,
-            direction: FinancialDirection.DEBIT,
-            amount,
-            createdById: req.user?.id
-          });
+          await createBalancedFinancialEntries(
+            tx,
+            [
+              {
+                shopId: mainShop.id,
+                accountHeadId: advance.receivedIntoAccountHeadId,
+                source: FinancialSource.CUSTOMER_ADVANCE,
+                sourceRefId: advance.id,
+                description: `Cancellation reversal for advance ${advance.receiptNo} from ${advance.customer.businessName?.trim() || advance.customer.fullName}`,
+                direction: FinancialDirection.CREDIT,
+                amount,
+                createdById: req.user?.id
+              },
+              {
+                shopId: advance.shopId,
+                accountHeadId: advanceLiabilityHead.id,
+                source: FinancialSource.CUSTOMER_ADVANCE,
+                sourceRefId: advance.id,
+                description: `Customer advance liability reversed by cancellation ${advance.receiptNo}`,
+                direction: FinancialDirection.DEBIT,
+                amount,
+                createdById: req.user?.id
+              }
+            ],
+            { label: `Customer advance cancellation ${advance.receiptNo}` }
+          );
         } else {
           const voucher = await tx.financialTransaction.findUnique({
             where: { id: existingRequest.voucherId },
@@ -3791,27 +4870,32 @@ financeRouter.post(
             settlementAfterCancellation.paidAmount
           );
 
-          await createFinancialEntryForAccountHead(tx, {
-            shopId: order.shopId,
-            accountHeadId: voucher.accountHeadId,
-            source: FinancialSource.PURCHASE,
-            sourceRefId: order.id,
-            description: `Cancellation reversal for supplier payment ${voucher.transactionNo} on ${order.orderNo}`,
-            direction: reverseDirection(voucher.direction),
-            amount,
-            createdById: req.user?.id
-          });
-
-          await createFinancialEntry(tx, {
-            shopId: order.shopId,
-            accountHeadCode: 'PAYABLE',
-            source: FinancialSource.PURCHASE,
-            sourceRefId: order.id,
-            description: `Accounts payable restored by cancellation ${voucher.transactionNo} for ${order.orderNo}`,
-            direction: FinancialDirection.CREDIT,
-            amount,
-            createdById: req.user?.id
-          });
+          await createBalancedFinancialEntries(
+            tx,
+            [
+              {
+                shopId: order.shopId,
+                accountHeadId: voucher.accountHeadId,
+                source: FinancialSource.PURCHASE,
+                sourceRefId: order.id,
+                description: `Cancellation reversal for supplier payment ${voucher.transactionNo} on ${order.orderNo}`,
+                direction: reverseDirection(voucher.direction),
+                amount,
+                createdById: req.user?.id
+              },
+              {
+                shopId: order.shopId,
+                accountHeadCode: 'PAYABLE',
+                source: FinancialSource.PURCHASE,
+                sourceRefId: order.id,
+                description: `Accounts payable restored by cancellation ${voucher.transactionNo} for ${order.orderNo}`,
+                direction: FinancialDirection.CREDIT,
+                amount,
+                createdById: req.user?.id
+              }
+            ],
+            { label: `Supplier payment cancellation ${voucher.transactionNo}` }
+          );
 
           await tx.purchaseOrder.update({
             where: { id: order.id },
@@ -3860,6 +4944,189 @@ financeRouter.post(
     });
 
     res.json(reviewed);
+  })
+);
+
+financeRouter.get(
+  '/period-locks',
+  validateQuery(periodLockListQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, months } = req.query as z.infer<typeof periodLockListQuerySchema>;
+    assertShopAccess(req, shopId);
+
+    const currentMonth = normalizeFinancialPeriodMonth(new Date());
+    const monthList = listRecentFinancialPeriodMonths(currentMonth, months);
+    const oldestMonth = monthList[monthList.length - 1];
+
+    const locks = await prisma.financialPeriodLock.findMany({
+      where: {
+        shopId,
+        periodMonth: {
+          gte: oldestMonth,
+          lte: currentMonth
+        }
+      },
+      include: {
+        lockedBy: {
+          select: { username: true, fullName: true }
+        },
+        reopenedBy: {
+          select: { username: true, fullName: true }
+        }
+      },
+      orderBy: { periodMonth: 'desc' }
+    });
+
+    const lockMap = new Map(locks.map((lock) => [normalizeFinancialPeriodMonth(lock.periodMonth).toISOString(), lock]));
+    const rows = monthList.map((periodMonth) =>
+      mapFinancialPeriodLockRow(periodMonth, lockMap.get(periodMonth.toISOString()) ?? null, currentMonth)
+    );
+
+    res.json({
+      currentMonth: dayjs(currentMonth).format('YYYY-MM'),
+      currentLabel: formatFinancialPeriodLabel(currentMonth),
+      currentStatus:
+        lockMap.get(currentMonth.toISOString())?.status ?? FinancialPeriodLockStatus.OPEN,
+      rows
+    });
+  })
+);
+
+financeRouter.post(
+  '/period-locks/lock',
+  requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
+  validateBody(periodLockMutationSchema),
+  asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-period-lock-manage', 'Period lock management is not allowed for this control profile.');
+    const { shopId } = req.body as z.infer<typeof periodLockMutationSchema>;
+    assertShopAccess(req, shopId);
+
+    const periodMonth = normalizeFinancialPeriodMonth(req.body.periodMonth);
+    if (isFutureFinancialPeriodMonth(periodMonth)) {
+      throw new HttpError(400, 'Future financial periods cannot be locked yet.');
+    }
+
+    const locked = await prisma.$transaction(async (tx) => {
+      const row = await tx.financialPeriodLock.upsert({
+        where: {
+          shopId_periodMonth: {
+            shopId,
+            periodMonth
+          }
+        },
+        create: {
+          shopId,
+          periodMonth,
+          status: FinancialPeriodLockStatus.LOCKED,
+          notes: req.body.reason,
+          lockedAt: new Date(),
+          lockedById: req.user?.id,
+          lockedReason: req.body.reason
+        },
+        update: {
+          status: FinancialPeriodLockStatus.LOCKED,
+          notes: req.body.reason,
+          lockedAt: new Date(),
+          lockedById: req.user?.id,
+          lockedReason: req.body.reason,
+          reopenedAt: null,
+          reopenedById: null,
+          reopenReason: null
+        },
+        include: {
+          lockedBy: {
+            select: { username: true, fullName: true }
+          },
+          reopenedBy: {
+            select: { username: true, fullName: true }
+          }
+        }
+      });
+
+      await audit(tx, {
+        shopId,
+        userId: req.user?.id,
+        action: 'LOCK',
+        entity: 'FinancialPeriodLock',
+        entityId: row.id,
+        details: {
+          periodMonth: periodMonth.toISOString(),
+          periodLabel: formatFinancialPeriodLabel(periodMonth),
+          reason: req.body.reason
+        }
+      });
+
+      return row;
+    });
+
+    res.json(mapFinancialPeriodLockRow(periodMonth, locked));
+  })
+);
+
+financeRouter.post(
+  '/period-locks/reopen',
+  requireRole(['System Admin'], 'Only System Admin can reopen a locked financial period.'),
+  validateBody(periodLockMutationSchema),
+  asyncHandler(async (req, res) => {
+    const { shopId } = req.body as z.infer<typeof periodLockMutationSchema>;
+    assertShopAccess(req, shopId);
+
+    const periodMonth = normalizeFinancialPeriodMonth(req.body.periodMonth);
+    const reopened = await prisma.$transaction(async (tx) => {
+      const existing = await tx.financialPeriodLock.findUnique({
+        where: {
+          shopId_periodMonth: {
+            shopId,
+            periodMonth
+          }
+        }
+      });
+
+      if (!existing || existing.status !== FinancialPeriodLockStatus.LOCKED) {
+        throw new HttpError(409, `${formatFinancialPeriodLabel(periodMonth)} is not locked right now.`);
+      }
+
+      const row = await tx.financialPeriodLock.update({
+        where: {
+          shopId_periodMonth: {
+            shopId,
+            periodMonth
+          }
+        },
+        data: {
+          status: FinancialPeriodLockStatus.OPEN,
+          notes: req.body.reason,
+          reopenedAt: new Date(),
+          reopenedById: req.user?.id,
+          reopenReason: req.body.reason
+        },
+        include: {
+          lockedBy: {
+            select: { username: true, fullName: true }
+          },
+          reopenedBy: {
+            select: { username: true, fullName: true }
+          }
+        }
+      });
+
+      await audit(tx, {
+        shopId,
+        userId: req.user?.id,
+        action: 'REOPEN',
+        entity: 'FinancialPeriodLock',
+        entityId: row.id,
+        details: {
+          periodMonth: periodMonth.toISOString(),
+          periodLabel: formatFinancialPeriodLabel(periodMonth),
+          reason: req.body.reason
+        }
+      });
+
+      return row;
+    });
+
+    res.json(mapFinancialPeriodLockRow(periodMonth, reopened));
   })
 );
 
@@ -3914,6 +5181,7 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(dailyClosingSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-closing-create', 'Daily closing creation is not allowed for this control profile.');
     assertShopAccess(req, req.body.shopId);
 
     const requestedOpeningAmount = roundMoney(Number(req.body.openingAmount ?? 0));
@@ -3923,6 +5191,11 @@ financeRouter.post(
       req.body.shopId,
       canAdjustOpeningAmount ? requestedOpeningAmount : undefined
     );
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: payload.closingDate,
+      actionLabel: 'daily closing entries'
+    });
     const transferToMMM = roundMoney(Number(req.body.transferToMMM ?? 0));
     const transferToMHM = roundMoney(Number(req.body.transferToMHM ?? 0));
     const transferToCashAdmin = roundMoney(Number(req.body.transferToCashAdmin ?? 0));
@@ -3944,6 +5217,10 @@ financeRouter.post(
         400,
         `MMM + MHM + Cash Admin allocation cannot exceed closing amount (${payload.closingAmount.toFixed(2)}). Keep the balance in petty cash.`
       );
+    }
+
+    if (payload.dependencyCheck?.requiresAcknowledgement && !req.body.dependencyAcknowledged) {
+      throw new HttpError(400, 'Review and acknowledge the current daily closing dependencies before saving this closing entry.');
     }
 
     const saved = await prisma.$transaction(async (tx) => {
@@ -4006,9 +5283,16 @@ financeRouter.post(
 
 financeRouter.post(
   '/daily-closing/:id/review',
-  requireRole(['System Admin'], 'Daily closing review is restricted to System Admin'),
+  requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(dailyClosingReviewSchema),
   asyncHandler(async (req, res) => {
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'daily-closing')
+    ) {
+      throw new HttpError(403, 'Daily closing review is restricted to approvers with daily-closing queue access.');
+    }
+
     assertShopAccess(req, req.body.shopId);
 
     const closing = await prisma.dailyClosing.findUnique({
@@ -4021,6 +5305,10 @@ financeRouter.post(
 
     if (closing.approvalStatus !== 'PENDING') {
       throw new HttpError(409, 'Only pending daily closings can be reviewed.');
+    }
+
+    if (closing.createdById && closing.createdById === req.user?.id) {
+      throw new HttpError(409, 'You cannot review or approve your own daily closing.');
     }
 
     const nextStatus = req.body.decision === 'APPROVE' ? 'APPROVED' : 'REJECTED';
@@ -4070,9 +5358,16 @@ financeRouter.post(
 
 financeRouter.post(
   '/daily-closing/:id/approve',
-  requireRole(['System Admin'], 'Daily closing approval is restricted to System Admin'),
+  requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(dailyClosingApprovalSchema),
   asyncHandler(async (req, res) => {
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'daily-closing')
+    ) {
+      throw new HttpError(403, 'Daily closing approval is restricted to approvers with daily-closing queue access.');
+    }
+
     assertShopAccess(req, req.body.shopId);
 
     const closing = await prisma.dailyClosing.findUnique({
@@ -4085,6 +5380,10 @@ financeRouter.post(
 
     if (closing.approvalStatus !== 'PENDING') {
       throw new HttpError(409, 'Only pending daily closings can be approved.');
+    }
+
+    if (closing.createdById && closing.createdById === req.user?.id) {
+      throw new HttpError(409, 'You cannot approve your own daily closing.');
     }
 
     const approved = await prisma.$transaction(async (tx) => {
@@ -4137,7 +5436,15 @@ financeRouter.get(
       buildDailyClosingPayload(shopId),
       prisma.shop.findUniqueOrThrow({
         where: { id: shopId },
-        select: { name: true, code: true }
+        select: {
+          name: true,
+          code: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true
+        }
       })
     ]);
 
@@ -4159,33 +5466,65 @@ financeRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'DAILY CLOSING',
-      brand: buildBrandProfile(shop),
-      metaLines: [
-        `Closing Date: ${dayjs(payload.closingDate).format('DD-MMM-YYYY')}`,
-        `Saved At: ${payload.savedAt ? dayjs(payload.savedAt).format('DD-MMM-YYYY hh:mm A') : 'Not saved yet'}`,
-        `Status: ${payload.approvalStatus}`,
-        `Saved By: ${payload.createdByName || '-'}`,
-        `Approved By: ${payload.approvedByName || '-'}`
+    const html = renderA4ReportDocument({
+      documentTitle: 'Daily Closing Preview',
+      documentRef: `${shop.code}-${dayjs(payload.closingDate).format('YYYYMMDD')}`,
+      heroEyebrow: 'Finance Closing',
+      heroBadge: payload.approvalStatus.replaceAll('_', ' '),
+      brand: buildA4PrintBrandProfile(shop, shop.name),
+      summaryCards: [
+        { label: 'Opening', value: Number(payload.openingAmount ?? 0).toFixed(2) },
+        { label: 'Income', value: Number(payload.income.total ?? 0).toFixed(2), tone: 'success' },
+        { label: 'Expenses', value: Number(payload.expenseTotal ?? 0).toFixed(2), tone: 'warning' },
+        { label: 'Closing', value: Number(payload.closingAmount ?? 0).toFixed(2) },
+        { label: 'Petty Cash', value: Number(payload.pettyCashBalance ?? 0).toFixed(2), tone: 'muted' },
+        { label: 'Tomorrow Opening', value: Number(payload.tomorrowOpeningAmount ?? 0).toFixed(2) }
       ],
-      summaryLines: [
-        { label: 'Opening', value: payload.openingAmount },
-        { label: 'Income', value: payload.income.total },
-        { label: 'Expenses', value: payload.expenseTotal },
-        { label: 'Closing', value: payload.closingAmount, emphasize: true },
-        { label: 'Petty Cash', value: payload.pettyCashBalance },
-        { label: 'Tomorrow Opening', value: payload.tomorrowOpeningAmount }
-      ],
-      notes: [
-        `Cash ${payload.income.cash.toFixed(2)} | Card ${payload.income.card.toFixed(2)} | Online ${payload.income.onlineTransfer.toFixed(2)}`,
-        `MMM ${payload.transfers.toMMM.toFixed(2)} | MHM ${payload.transfers.toMHM.toFixed(2)} | Cash Admin ${payload.transfers.toCashAdmin.toFixed(2)}`,
-        `Invoices Today: Service ${payload.invoiceCounts.service} | Sales ${payload.invoiceCounts.sale} | Total ${payload.invoiceCounts.total}`,
-        payload.notes?.trim() ? `Notes: ${payload.notes.trim()}` : 'Notes: -'
-      ],
-      qrValue,
-      qrCaption: 'Internal Closing Tracking',
-      trackingCode
+      bodyHtml: [
+        renderA4Panel(
+          'Closing Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Closing Date', value: dayjs(payload.closingDate).format('DD-MMM-YYYY') },
+              { label: 'Saved At', value: payload.savedAt ? dayjs(payload.savedAt).format('DD-MMM-YYYY hh:mm A') : 'Not saved yet' }
+            ],
+            [
+              { label: 'Status', value: payload.approvalStatus.replaceAll('_', ' ') },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              { label: 'Saved By', value: payload.createdByName || '-' },
+              { label: 'Approved By', value: payload.approvedByName || '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Income & Allocation Mix',
+          renderA4MetaTable([
+            [
+              { label: 'Cash Income', value: Number(payload.income.cash ?? 0).toFixed(2), numeric: true },
+              { label: 'Card Income', value: Number(payload.income.card ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'Online Income', value: Number(payload.income.onlineTransfer ?? 0).toFixed(2), numeric: true },
+              { label: 'Expense Total', value: Number(payload.expenseTotal ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'MMM Allocation', value: Number(payload.transfers.toMMM ?? 0).toFixed(2), numeric: true },
+              { label: 'MHM Allocation', value: Number(payload.transfers.toMHM ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'Cash Admin Allocation', value: Number(payload.transfers.toCashAdmin ?? 0).toFixed(2), numeric: true },
+              { label: 'Invoice Count', value: `Service ${payload.invoiceCounts.service} | Sales ${payload.invoiceCounts.sale} | Total ${payload.invoiceCounts.total}` }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Notes',
+          `<div class="erp-a4-note">${escapeHtml(payload.notes?.trim() || 'No notes recorded for this closing preview.')}</div>`
+        )
+      ].join(''),
+      watermarkHtml: renderFinanceA4Watermark(payload.approvalStatus === 'APPROVED' ? 'APPROVED' : null)
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -4203,7 +5542,12 @@ financeRouter.get(
           select: {
             id: true,
             code: true,
-            name: true
+            name: true,
+            receiptHeaderTitle: true,
+            receiptHeaderSubtitle: true,
+            receiptFooterLine1: true,
+            receiptFooterLine2: true,
+            receiptFooterLine3: true
           }
         },
         createdBy: {
@@ -4242,33 +5586,70 @@ financeRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'DAILY CLOSING ENTRY',
-      brand: buildBrandProfile(closing.shop),
-      metaLines: [
-        `Closing Date: ${dayjs(closing.closingDate).format('DD-MMM-YYYY')}`,
-        `Saved At: ${dayjs(closing.updatedAt).format('DD-MMM-YYYY hh:mm A')}`,
-        `Status: ${closing.approvalStatus}`,
-        `Saved By: ${closing.createdBy?.fullName ?? closing.createdBy?.username ?? '-'}`,
-        `Approved By: ${closing.approvedBy?.fullName ?? closing.approvedBy?.username ?? '-'}`
+    const html = renderA4ReportDocument({
+      documentTitle: 'Daily Closing Entry',
+      documentRef: `${closing.shop.code}-${dayjs(closing.closingDate).format('YYYYMMDD')}`,
+      heroEyebrow: 'Finance Closing',
+      heroBadge: closing.approvalStatus.replaceAll('_', ' '),
+      brand: buildA4PrintBrandProfile(closing.shop, closing.shop.name),
+      summaryCards: [
+        { label: 'Opening', value: Number(closing.openingAmount ?? 0).toFixed(2) },
+        { label: 'Income', value: Number(closing.incomeTotal ?? 0).toFixed(2), tone: 'success' },
+        { label: 'Expenses', value: Number(closing.expenseTotal ?? 0).toFixed(2), tone: 'warning' },
+        { label: 'Closing', value: Number(closing.closingAmount ?? 0).toFixed(2) },
+        { label: 'Petty Cash', value: Number(mapped.pettyCashBalance ?? 0).toFixed(2), tone: 'muted' },
+        { label: 'Allocated', value: Number(mapped.allocatedTotal ?? 0).toFixed(2) }
       ],
-      summaryLines: [
-        { label: 'Opening', value: Number(closing.openingAmount ?? 0) },
-        { label: 'Income', value: Number(closing.incomeTotal ?? 0) },
-        { label: 'Expenses', value: Number(closing.expenseTotal ?? 0) },
-        { label: 'Closing', value: Number(closing.closingAmount ?? 0), emphasize: true },
-        { label: 'Petty Cash', value: Number(mapped.pettyCashBalance ?? 0) },
-        { label: 'Allocated', value: Number(mapped.allocatedTotal ?? 0) }
-      ],
-      notes: [
-        `Cash ${Number(closing.cashIncome ?? 0).toFixed(2)} | Card ${Number(closing.cardIncome ?? 0).toFixed(2)} | Online ${Number(closing.onlineTransferIncome ?? 0).toFixed(2)}`,
-        `MMM ${Number(closing.transferToMMM ?? 0).toFixed(2)} | MHM ${Number(closing.transferToMHM ?? 0).toFixed(2)} | Cash Admin ${Number(closing.transferToCashAdmin ?? 0).toFixed(2)}`,
-        closing.notes?.trim() ? `Closing Notes: ${closing.notes.trim()}` : 'Closing Notes: -',
-        closing.reviewNotes?.trim() ? `Review Notes: ${closing.reviewNotes.trim()}` : 'Review Notes: -'
-      ],
-      qrValue,
-      qrCaption: 'Internal Closing Tracking',
-      trackingCode
+      bodyHtml: [
+        renderA4Panel(
+          'Entry Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Closing Date', value: dayjs(closing.closingDate).format('DD-MMM-YYYY') },
+              { label: 'Saved At', value: dayjs(closing.updatedAt).format('DD-MMM-YYYY hh:mm A') }
+            ],
+            [
+              { label: 'Status', value: closing.approvalStatus.replaceAll('_', ' ') },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              { label: 'Saved By', value: closing.createdBy?.fullName ?? closing.createdBy?.username ?? '-' },
+              { label: 'Approved By', value: closing.approvedBy?.fullName ?? closing.approvedBy?.username ?? '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Cash Mix & Allocation',
+          renderA4MetaTable([
+            [
+              { label: 'Cash Income', value: Number(closing.cashIncome ?? 0).toFixed(2), numeric: true },
+              { label: 'Card Income', value: Number(closing.cardIncome ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'Online Income', value: Number(closing.onlineTransferIncome ?? 0).toFixed(2), numeric: true },
+              { label: 'Expense Total', value: Number(closing.expenseTotal ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'MMM Allocation', value: Number(closing.transferToMMM ?? 0).toFixed(2), numeric: true },
+              { label: 'MHM Allocation', value: Number(closing.transferToMHM ?? 0).toFixed(2), numeric: true }
+            ],
+            [
+              { label: 'Cash Admin Allocation', value: Number(closing.transferToCashAdmin ?? 0).toFixed(2), numeric: true },
+              { label: 'Tomorrow Opening', value: Number(mapped.pettyCashBalance ?? 0).toFixed(2), numeric: true }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Closing Notes',
+          renderA4MetaTable([
+            [
+              { label: 'Closing Notes', value: closing.notes?.trim() || '-' },
+              { label: 'Review Notes', value: closing.reviewNotes?.trim() || '-' }
+            ]
+          ])
+        )
+      ].join(''),
+      watermarkHtml: renderFinanceA4Watermark(closing.approvalStatus === 'APPROVED' ? 'APPROVED' : null)
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -4285,7 +5666,12 @@ financeRouter.get(
         shop: {
           select: {
             code: true,
-            name: true
+            name: true,
+            receiptHeaderTitle: true,
+            receiptHeaderSubtitle: true,
+            receiptFooterLine1: true,
+            receiptFooterLine2: true,
+            receiptFooterLine3: true
           }
         },
         customer: {
@@ -4349,32 +5735,56 @@ financeRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'CUSTOMER ADVANCE',
-      brand: buildBrandProfile(advance.shop),
-      metaLines: [
-        `Receipt: ${advance.receiptNo}`,
-        `Date: ${dayjs(advance.paymentDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Customer: ${advance.customer.businessName?.trim() || advance.customer.fullName}`,
-        `Customer Code: ${advance.customer.code}`,
-        `Phone: ${advance.customer.phone || '-'}`,
-        `B# ${advance.manualBookNo} | P# ${advance.manualPageNo}`,
-        `Channel: ${normalizeSalePaymentMethod(advance.paymentMethod) ?? 'Cash'}`,
-        `Received Into: ${advance.receivedIntoAccountHead.code} - ${advance.receivedIntoAccountHead.name}`,
-        `Prepared By: ${advance.createdBy?.fullName ?? advance.createdBy?.username ?? '-'}`
+    const html = renderA4ReportDocument({
+      documentTitle: 'Customer Advance Receipt',
+      documentRef: advance.receiptNo,
+      heroEyebrow: 'Finance Receipt',
+      heroBadge: normalizeSalePaymentMethod(advance.paymentMethod) ?? 'CASH',
+      brand: buildA4PrintBrandProfile(advance.shop, advance.shop.name),
+      statusHtml: renderFinanceA4StatusNotice(statusMarkup),
+      watermarkHtml: renderFinanceA4Watermark(latestCancellation?.status === VoucherCancellationStatus.APPROVED ? 'CANCELLED' : null),
+      summaryCards: [
+        { label: 'Advance Amount', value: formatMoney(advance.amount), tone: 'success' },
+        { label: 'Status', value: latestCancellation?.status ?? 'ACTIVE', tone: latestCancellation?.status ? 'warning' : 'muted' },
+        { label: 'Customer Code', value: advance.customer.code },
+        { label: 'Channel', value: normalizeSalePaymentMethod(advance.paymentMethod) ?? 'Cash' }
       ],
-      summaryLines: [
-        { label: 'Amount', value: formatMoney(advance.amount), emphasize: true },
-        { label: 'Status', value: latestCancellation?.status ?? 'ACTIVE' }
-      ],
-      notes: [
-        advance.notes?.trim() || '',
-        'Customer advance stays as liability until adjusted against future billing.'
-      ].filter(Boolean),
-      qrValue,
-      qrCaption: 'Scan to Verify',
-      trackingCode,
-      statusBanner: statusMarkup
+      bodyHtml: [
+        renderA4Panel(
+          'Receipt Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Receipt No', value: advance.receiptNo },
+              { label: 'Payment Date', value: dayjs(advance.paymentDate).format('DD-MMM-YYYY hh:mm A') }
+            ],
+            [
+              { label: 'Customer', value: advance.customer.businessName?.trim() || advance.customer.fullName },
+              { label: 'Customer Code', value: advance.customer.code }
+            ],
+            [
+              { label: 'Phone', value: advance.customer.phone || '-' },
+              { label: 'Prepared By', value: advance.createdBy?.fullName ?? advance.createdBy?.username ?? '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Collection Detail',
+          renderA4MetaTable([
+            [
+              { label: 'Manual Ref', value: `B# ${advance.manualBookNo} | P# ${advance.manualPageNo}` },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              { label: 'Payment Channel', value: normalizeSalePaymentMethod(advance.paymentMethod) ?? 'Cash' },
+              { label: 'Received Into', value: `${advance.receivedIntoAccountHead.code} - ${advance.receivedIntoAccountHead.name}` }
+            ],
+            [
+              { label: 'Notes', value: advance.notes?.trim() || '-' },
+              { label: 'Treatment', value: 'Customer advance stays as liability until adjusted against future billing.' }
+            ]
+          ])
+        )
+      ].join('')
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -4391,7 +5801,17 @@ financeRouter.get(
         sale: {
           include: {
             customer: true,
-            shop: true
+            shop: {
+              select: {
+                code: true,
+                name: true,
+                receiptHeaderTitle: true,
+                receiptHeaderSubtitle: true,
+                receiptFooterLine1: true,
+                receiptFooterLine2: true,
+                receiptFooterLine3: true
+              }
+            }
           }
         },
         createdBy: {
@@ -4442,30 +5862,52 @@ financeRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'PAYMENT RECEIPT',
-      brand: buildBrandProfile(payment.sale.shop),
-      metaLines: [
-        `Voucher: ${payment.voucherNo}`,
-        `Invoice: ${payment.sale.invoiceNo}`,
-        `Date: ${dayjs(payment.paymentDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Business: ${payment.sale.customer?.businessName?.trim() || payment.sale.customer?.fullName || 'Walk-in Customer'}`,
-        `Phone: ${payment.sale.customer?.phone?.trim() || '-'}`,
-        payment.manualBookNo && payment.manualPageNo ? `B# ${payment.manualBookNo} | P# ${payment.manualPageNo}` : 'B# - | P# -',
-        `Method: ${normalizeSalePaymentMethod(payment.paymentMethod) ?? 'CASH'}`,
-        `Prepared By: ${payment.createdBy?.fullName ?? payment.createdBy?.username ?? '-'}`
-      ],
-      summaryLines: [
-        { label: 'Received', value: formatMoney(payment.amount), emphasize: true },
+    const html = renderA4ReportDocument({
+      documentTitle: 'Customer Payment Receipt',
+      documentRef: payment.voucherNo,
+      heroEyebrow: 'Finance Receipt',
+      heroBadge: normalizeSalePaymentMethod(payment.paymentMethod) ?? 'CASH',
+      brand: buildA4PrintBrandProfile(payment.sale.shop, payment.sale.shop.name),
+      statusHtml: renderFinanceA4StatusNotice(statusMarkup),
+      watermarkHtml: renderFinanceA4Watermark(latestCancellation?.status === VoucherCancellationStatus.APPROVED ? 'CANCELLED' : null),
+      summaryCards: [
+        { label: 'Received', value: formatMoney(payment.amount), tone: 'success' },
         { label: 'Invoice Paid', value: formatMoney(payment.sale.paidTotal) },
-        { label: 'Invoice Due', value: formatMoney(payment.sale.dueTotal) },
-        { label: 'Status', value: latestCancellation?.status ?? 'ACTIVE' }
+        { label: 'Invoice Due', value: formatMoney(payment.sale.dueTotal), tone: Number(payment.sale.dueTotal ?? 0) > 0 ? 'warning' : 'muted' },
+        { label: 'Status', value: latestCancellation?.status ?? 'ACTIVE', tone: latestCancellation?.status ? 'warning' : 'muted' }
       ],
-      notes: [payment.notes?.trim() || ''].filter(Boolean),
-      qrValue,
-      qrCaption: 'Scan to Verify',
-      trackingCode,
-      statusBanner: statusMarkup
+      bodyHtml: [
+        renderA4Panel(
+          'Receipt Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Voucher No', value: payment.voucherNo },
+              { label: 'Invoice No', value: payment.sale.invoiceNo }
+            ],
+            [
+              { label: 'Payment Date', value: dayjs(payment.paymentDate).format('DD-MMM-YYYY hh:mm A') },
+              { label: 'Method', value: normalizeSalePaymentMethod(payment.paymentMethod) ?? 'CASH' }
+            ],
+            [
+              { label: 'Customer', value: payment.sale.customer?.businessName?.trim() || payment.sale.customer?.fullName || 'Walk-in Customer' },
+              { label: 'Phone', value: payment.sale.customer?.phone?.trim() || '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Payment Posting',
+          renderA4MetaTable([
+            [
+              { label: 'Manual Ref', value: payment.manualBookNo && payment.manualPageNo ? `B# ${payment.manualBookNo} | P# ${payment.manualPageNo}` : 'B# - | P# -' },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              { label: 'Prepared By', value: payment.createdBy?.fullName ?? payment.createdBy?.username ?? '-' },
+              { label: 'Notes', value: payment.notes?.trim() || '-' }
+            ]
+          ])
+        )
+      ].join('')
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -4478,8 +5920,22 @@ financeRouter.post(
   requirePermission(PERMISSIONS.ACCOUNTS_MANAGE),
   validateBody(expenseSchema),
   asyncHandler(async (req, res) => {
+    assertFinanceCapability(req, 'finance-desk-expense', 'Expense desk access is not allowed for this control profile.');
     await assertMainStoreFinanceAccess(req);
     const expenseDate = new Date();
+    const mainShop = await getMainStoreShop(prisma);
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: req.body.shopId,
+      actionDate: expenseDate,
+      actionLabel: 'expense entries'
+    });
+    if (mainShop.id !== req.body.shopId) {
+      await assertFinancialPeriodOpen(prisma, {
+        shopId: mainShop.id,
+        actionDate: expenseDate,
+        actionLabel: 'expense funding entries'
+      });
+    }
 
     const expense = await prisma.$transaction(async (tx) => {
       const mainShop = await getMainStoreShop(tx);
@@ -4526,27 +5982,32 @@ financeRouter.post(
         }
       });
 
-      await createFinancialEntryForAccountHead(tx, {
-        shopId: req.body.shopId,
-        accountHeadId: expenseHead.id,
-        source: FinancialSource.EXPENSE,
-        sourceRefId: created.id,
-        description: req.body.description,
-        direction: FinancialDirection.DEBIT,
-        amount: req.body.amount,
-        createdById: req.user?.id
-      });
-
-      await createFinancialEntryForAccountHead(tx, {
-        shopId: mainShop.id,
-        accountHeadId: paidByAccountHead.id,
-        source: FinancialSource.EXPENSE,
-        sourceRefId: created.id,
-        description: `Expense for shop ${req.body.shopId} paid from ${paidByAccountHead.code} | ${req.body.description}`,
-        direction: FinancialDirection.CREDIT,
-        amount: req.body.amount,
-        createdById: req.user?.id
-      });
+      await createBalancedFinancialEntries(
+        tx,
+        [
+          {
+            shopId: req.body.shopId,
+            accountHeadId: expenseHead.id,
+            source: FinancialSource.EXPENSE,
+            sourceRefId: created.id,
+            description: req.body.description,
+            direction: FinancialDirection.DEBIT,
+            amount: req.body.amount,
+            createdById: req.user?.id
+          },
+          {
+            shopId: mainShop.id,
+            accountHeadId: paidByAccountHead.id,
+            source: FinancialSource.EXPENSE,
+            sourceRefId: created.id,
+            description: `Expense for shop ${req.body.shopId} paid from ${paidByAccountHead.code} | ${req.body.description}`,
+            direction: FinancialDirection.CREDIT,
+            amount: req.body.amount,
+            createdById: req.user?.id
+          }
+        ],
+        { label: `Expense voucher ${created.id}` }
+      );
 
       await audit(tx, {
         shopId: req.body.shopId,
@@ -4575,7 +6036,17 @@ financeRouter.get(
     const shopId = req.query.shopId as string;
     assertShopAccess(req, shopId);
 
-    const [incomeCredits, incomeDebits, expenseDebits, expenseCredits, receivables, receivableAccountsCount, payables] =
+    const payableStatuses = [
+      PurchaseOrderStatus.SUBMITTED,
+      PurchaseOrderStatus.ORDERED,
+      PurchaseOrderStatus.PARTIALLY_RECEIVED,
+      PurchaseOrderStatus.RECEIVED
+    ] as const;
+    const payableStatusSql = Prisma.join(
+      payableStatuses.map((status) => Prisma.sql`CAST(${status} AS "PurchaseOrderStatus")`)
+    );
+
+    const [incomeCredits, incomeDebits, expenseDebits, expenseCredits, receivables, receivableAccountsCount, payableSummary] =
       await Promise.all([
       prisma.financialTransaction.aggregate({
         where: {
@@ -4623,23 +6094,27 @@ financeRouter.get(
           dueTotal: { gt: 0 }
         }
       }),
-      prisma.purchaseOrder.findMany({
-        where: {
-          shopId,
-          status: {
-            in: [
-              PurchaseOrderStatus.SUBMITTED,
-              PurchaseOrderStatus.ORDERED,
-              PurchaseOrderStatus.PARTIALLY_RECEIVED,
-              PurchaseOrderStatus.RECEIVED
-            ]
-          }
-        },
-        select: {
-          totalAmount: true,
-          prepaymentAmount: true
-        }
-      })
+      prisma.$queryRaw<Array<{ payableTotal: Prisma.Decimal | number | string | null; payableOrderCount: bigint | number | string | null }>>(
+        Prisma.sql`
+          SELECT
+            COALESCE(
+              SUM(GREATEST(COALESCE("totalAmount", 0) - COALESCE("prepaymentAmount", 0), 0)),
+              0
+            ) AS "payableTotal",
+            COALESCE(
+              SUM(
+                CASE
+                  WHEN COALESCE("totalAmount", 0) - COALESCE("prepaymentAmount", 0) > 0 THEN 1
+                  ELSE 0
+                END
+              ),
+              0
+            ) AS "payableOrderCount"
+          FROM "PurchaseOrder"
+          WHERE "shopId" = ${shopId}
+            AND "status" IN (${payableStatusSql})
+        `
+      )
     ]);
 
     const incomeTotal =
@@ -4647,11 +6122,9 @@ financeRouter.get(
     const expenseTotal =
       Number(expenseDebits._sum.amount ?? 0) - Number(expenseCredits._sum.amount ?? 0);
     const receivableTotal = Number(receivables._sum.dueTotal ?? 0);
-    const payableTotal = payables.reduce((sum, order) => {
-      const totalAmount = Number(order.totalAmount ?? 0);
-      const paidAmount = Number(order.prepaymentAmount ?? 0);
-      return sum + Math.max(totalAmount - paidAmount, 0);
-    }, 0);
+    const payableTotals = payableSummary[0] ?? { payableTotal: 0, payableOrderCount: 0 };
+    const payableTotal = Number(payableTotals.payableTotal ?? 0);
+    const payableOrderCount = Number(payableTotals.payableOrderCount ?? 0);
 
     res.json({
       incomeTotal,
@@ -4660,7 +6133,7 @@ financeRouter.get(
       receivableTotal,
       payableTotal,
       receivableAccountCount: receivableAccountsCount,
-      payableOrderCount: payables.filter((order) => Number(order.totalAmount ?? 0) - Number(order.prepaymentAmount ?? 0) > 0).length
+      payableOrderCount
     });
   })
 );

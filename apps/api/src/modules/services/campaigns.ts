@@ -92,11 +92,7 @@ campaignsRouter.get(
   '/',
   validateQuery(campaignListQuerySchema),
   asyncHandler(async (req, res) => {
-    const { shopId, status, includeAll } = req.query as {
-      shopId: string;
-      status?: CampaignStatus;
-      includeAll?: boolean;
-    };
+    const { shopId, status, includeAll } = req.query as unknown as z.infer<typeof campaignListQuerySchema>;
     assertShopAccess(req, shopId);
 
     // Non-admins only see ACTIVE unless they ask for all (managers see their submissions)

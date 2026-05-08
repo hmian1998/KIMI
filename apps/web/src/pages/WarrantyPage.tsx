@@ -17,9 +17,14 @@ import {
   message
 } from 'antd';
 import dayjs from 'dayjs';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../api/client';
+import { isWarrantyManagerDesignation } from '../constants/hr';
 import { useAuth } from '../context/AuthContext';
+import { openPrintDocument } from '../utils/print';
+import { sortByText } from '../utils/sort';
+import { toUppercaseValue } from '../utils/text';
 
 function formatDateTime(value?: string | null) {
   return value ? dayjs(value).format('DD MMM YYYY, hh:mm A') : '-';
@@ -114,6 +119,7 @@ interface WarrantyFeedback {
 }
 
 export function WarrantyPage() {
+  const location = useLocation();
   const { user, selectedShopId, shops } = useAuth();
   const [warrantyForm] = Form.useForm();
   const [claimForm] = Form.useForm();
@@ -138,12 +144,20 @@ export function WarrantyPage() {
   const [submittingAhl, setSubmittingAhl] = useState(false);
   const [deliveringClaimId, setDeliveringClaimId] = useState<string | null>(null);
   const [ahlReviewTarget, setAhlReviewTarget] = useState<any | null>(null);
+  const [claimDetailTarget, setClaimDetailTarget] = useState<any | null>(null);
   const [reviewingAhl, setReviewingAhl] = useState(false);
   const [pageFeedback, setPageFeedback] = useState<WarrantyFeedback | null>(null);
   const [invoiceDeskFeedback, setInvoiceDeskFeedback] = useState<WarrantyFeedback | null>(null);
   const [manualWarrantyFeedback, setManualWarrantyFeedback] = useState<WarrantyFeedback | null>(null);
   const [ahlReviewFeedback, setAhlReviewFeedback] = useState<WarrantyFeedback | null>(null);
   const [manualWarrantySetupOpen, setManualWarrantySetupOpen] = useState(false);
+  const highlightedClaimId = useMemo(() => new URLSearchParams(location.search).get('highlightClaimId') ?? '', [location.search]);
+  const autoOpenedClaimIdRef = useRef('');
+  useEffect(() => {
+    const nextSearch = new URLSearchParams(location.search).get('q') ?? '';
+    setClaimSearch((current) => (current === nextSearch ? current : nextSearch));
+  }, [location.search]);
+
   const selectedWarrantyServiceJobId = Form.useWatch('serviceJobId', warrantyForm);
   const selectedClaimWarrantyId = Form.useWatch('warrantyId', claimForm);
   const reviewedApprovedQuantity = Form.useWatch('approvedQuantity', ahlReviewForm);
@@ -158,8 +172,53 @@ export function WarrantyPage() {
   const isMainStore = selectedShopCode === 'MAIN';
   const isMhStore = selectedShopCode === 'MH';
   const supportsInvoiceWarrantyDesk = isMainStore || isMhStore;
-  const canReviewAhl = Boolean(user?.roles.includes('System Admin'));
-
+  const canReviewClaims =
+    Boolean(user?.roles.includes('System Admin')) ||
+    Boolean(user?.permissions.includes('warranty.manage') && isWarrantyManagerDesignation(user?.employeeProfile?.designation));
+  const canReviewAhl = canReviewClaims;
+  const customerOptions = useMemo(
+    () =>
+      sortByText(customers, (customer) => `${customer.code} - ${customer.businessName || customer.fullName}`).map((customer) => ({
+        value: customer.id,
+        label: `${customer.code} - ${customer.businessName || customer.fullName}`
+      })),
+    [customers]
+  );
+  const partOptions = useMemo(
+    () =>
+      sortByText(parts, (part) => part.name).map((part) => ({
+        value: part.id,
+        label: `${part.code} - ${part.name}`
+      })),
+    [parts]
+  );
+  const serviceJobOptions = useMemo(
+    () =>
+      sortByText(
+        serviceJobs,
+        (job) => `${job.jobNo} - ${job.vehicleRegistrationNo ?? job.vehicleChassisNo ?? 'No reg no'}`
+      ).map((job) => ({
+        value: job.id,
+        label: `${job.jobNo} - ${job.vehicleRegistrationNo ?? job.vehicleChassisNo ?? 'No reg no'}`
+      })),
+    [serviceJobs]
+  );
+  const warrantyOptions = useMemo(
+    () =>
+      sortByText(
+        warranties,
+        (warranty) =>
+          `${getWarrantyVehiclePrimaryIdentity(warranty)}${
+            getWarrantyVehicleSecondaryIdentity(warranty) ? ` | ${getWarrantyVehicleSecondaryIdentity(warranty)}` : ''
+          } | ${warranty.part?.code ?? 'PRD'} - ${warranty.part?.name ?? 'Part'} | ${warranty.status}`
+      ).map((warranty) => ({
+        value: warranty.id,
+        label: `${getWarrantyVehiclePrimaryIdentity(warranty)}${
+          getWarrantyVehicleSecondaryIdentity(warranty) ? ` | ${getWarrantyVehicleSecondaryIdentity(warranty)}` : ''
+        } | ${warranty.part?.code ?? 'PRD'} - ${warranty.part?.name ?? 'Part'} | ${warranty.status}`
+      })),
+    [warranties]
+  );
   const filteredWarranties = useMemo(() => {
     const searchTerm = warrantySearch.trim().toLowerCase();
     if (!searchTerm) {
@@ -217,6 +276,22 @@ export function WarrantyPage() {
   const reviewableClaims = useMemo(
     () => claims.filter((claim) => ['SUBMITTED', 'RECEIVED'].includes(String(claim.status).toUpperCase())),
     [claims]
+  );
+  const reviewableClaimOptions = useMemo(
+    () =>
+      sortByText(
+        reviewableClaims,
+        (claim) =>
+          `${claim.claimNo} - ${getWarrantyVehiclePrimaryIdentity(claim.warranty)}${
+            getWarrantyClaimAhlId(claim) !== '-' ? ` - AHL ${getWarrantyClaimAhlId(claim)}` : ''
+          } - ${claim.status}`
+      ).map((claim) => ({
+        value: claim.id,
+        label: `${claim.claimNo} - ${getWarrantyVehiclePrimaryIdentity(claim.warranty)}${
+          getWarrantyClaimAhlId(claim) !== '-' ? ` - AHL ${getWarrantyClaimAhlId(claim)}` : ''
+        } - ${claim.status}`
+      })),
+    [reviewableClaims]
   );
 
   const deliveredClaimsReadyForAhl = useMemo(
@@ -310,6 +385,41 @@ export function WarrantyPage() {
     };
   }, [ahlReviewTarget, reviewedApprovedQuantity, reviewedRejectedQuantity]);
 
+  useEffect(() => {
+    if (!selectedShopId || !highlightedClaimId) {
+      return;
+    }
+
+    const autoOpenKey = `${selectedShopId}:${highlightedClaimId}`;
+    if (autoOpenedClaimIdRef.current === autoOpenKey) {
+      return;
+    }
+
+    const match = claims.find((claim) => claim.id === highlightedClaimId);
+    if (!match) {
+      return;
+    }
+
+    autoOpenedClaimIdRef.current = autoOpenKey;
+    setClaimDetailTarget(match);
+  }, [claims, highlightedClaimId, selectedShopId]);
+
+  useEffect(() => {
+    if (!claimDetailTarget) {
+      return;
+    }
+
+    const refreshedClaim = claims.find((claim) => claim.id === claimDetailTarget.id);
+    if (!refreshedClaim) {
+      setClaimDetailTarget(null);
+      return;
+    }
+
+    if (refreshedClaim !== claimDetailTarget) {
+      setClaimDetailTarget(refreshedClaim);
+    }
+  }, [claimDetailTarget, claims]);
+
   const load = async () => {
     if (!selectedShopId) {
       return;
@@ -317,8 +427,8 @@ export function WarrantyPage() {
 
     try {
       const requests = [
-        api.get('/customers', { params: { shopId: selectedShopId } }),
-        api.get('/inventory/parts', { params: { shopId: selectedShopId } }),
+        api.get('/customers', { params: { shopId: selectedShopId, lookup: 'true' } }),
+        api.get('/inventory/parts', { params: { shopId: selectedShopId, lookup: 'true' } }),
         api.get('/warranties', { params: { shopId: selectedShopId } }),
         api.get('/warranties/claims', { params: { shopId: selectedShopId } })
       ];
@@ -564,6 +674,14 @@ export function WarrantyPage() {
     });
   };
 
+  const openClaimDetail = (claim: any) => {
+    setClaimDetailTarget(claim);
+  };
+
+  const printClaim = (claimId: string) => {
+    void openPrintDocument(`/warranties/claims/${claimId}/print`);
+  };
+
   const submitAhlReview = async (values: any) => {
     if (!ahlReviewTarget) {
       return;
@@ -692,17 +810,14 @@ export function WarrantyPage() {
               <Select
                 showSearch
                 optionFilterProp="label"
-                options={customers.map((customer) => ({
-                  value: customer.id,
-                  label: `${customer.code} - ${customer.businessName || customer.fullName}`
-                }))}
+                options={customerOptions}
               />
             </Form.Item>
             <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
               <Select
                 showSearch
                 optionFilterProp="label"
-                options={parts.map((part) => ({ value: part.id, label: `${part.code} - ${part.name}` }))}
+                options={partOptions}
               />
             </Form.Item>
             {selectedShop?.supportsServices ? (
@@ -711,10 +826,7 @@ export function WarrantyPage() {
                   allowClear
                   showSearch
                   optionFilterProp="label"
-                  options={serviceJobs.map((job) => ({
-                    value: job.id,
-                    label: `${job.jobNo} - ${job.vehicleRegistrationNo ?? job.vehicleChassisNo ?? 'No reg no'}`
-                  }))}
+                  options={serviceJobOptions}
                 />
               </Form.Item>
             ) : null}
@@ -724,13 +836,13 @@ export function WarrantyPage() {
             <Form.Item name="months" label="Warranty Months" rules={[{ required: true }]}>
               <InputNumber min={1} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="serialNumber" label="Serial Number">
+            <Form.Item name="serialNumber" label="Serial Number" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
               <Input />
             </Form.Item>
-            <Form.Item name="vehicleChassisNo" label="Chassis Number">
+            <Form.Item name="vehicleChassisNo" label="Chassis Number" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
               <Input />
             </Form.Item>
-            <Form.Item name="vehicleEngineNo" label="Engine Number">
+            <Form.Item name="vehicleEngineNo" label="Engine Number" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
               <Input />
             </Form.Item>
             <Form.Item name="vehiclePurchaseDate" label="Date of Purchase">
@@ -752,7 +864,7 @@ export function WarrantyPage() {
                 <Input
                   placeholder="Enter invoice no"
                   value={invoiceNo}
-                  onChange={(event) => setInvoiceNo(event.target.value)}
+                  onChange={(event) => setInvoiceNo(toUppercaseValue(event.target.value))}
                   style={{ width: 220 }}
                   onPressEnter={() => lookupInvoice()}
                 />
@@ -865,7 +977,7 @@ export function WarrantyPage() {
                               ...current,
                               [row.saleItemId]: {
                                 ...current[row.saleItemId],
-                                issueDescription: event.target.value
+                                issueDescription: toUppercaseValue(event.target.value)
                               }
                             }))
                           }
@@ -885,7 +997,7 @@ export function WarrantyPage() {
                               ...current,
                               [row.saleItemId]: {
                                 ...current[row.saleItemId],
-                                receivedNotes: event.target.value
+                                receivedNotes: toUppercaseValue(event.target.value)
                               }
                             }))
                           }
@@ -929,6 +1041,11 @@ export function WarrantyPage() {
               dataSource={filteredClaims}
               pagination={{ pageSize: 8 }}
               scroll={{ x: 'max-content', y: 440 }}
+              rowClassName={(row) => (row.id === highlightedClaimId ? 'search-highlight-row' : '')}
+              onRow={(row) => ({
+                onClick: () => openClaimDetail(row),
+                style: { cursor: 'pointer' }
+              })}
               columns={[
                 { title: 'Claim No', dataIndex: 'claimNo', width: 120 },
                 { title: 'Invoice', render: (_, row) => row.warranty?.sale?.invoiceNo || '-' },
@@ -949,21 +1066,48 @@ export function WarrantyPage() {
                 { title: 'Delivered', width: 160, render: (_, row) => formatDateTime(row.deliveredAt) },
                 {
                   title: 'Actions',
-                  width: 240,
+                  width: 320,
                   render: (_, row) => (
                     <Space wrap>
+                      <Button
+                        size="small"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openClaimDetail(row);
+                        }}
+                      >
+                        View
+                      </Button>
+                      <Button
+                        size="small"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          printClaim(row.id);
+                        }}
+                      >
+                        Print
+                      </Button>
                       {row.status === 'RECEIVED' ? (
                         <Button
                           size="small"
                           type="primary"
                           loading={deliveringClaimId === row.id}
-                          onClick={() => deliverClaim(row.id)}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            void deliverClaim(row.id);
+                          }}
                         >
                           Deliver
                         </Button>
                       ) : null}
                       {isMainStore && row.status === 'AHL_SUBMITTED' && canReviewAhl ? (
-                        <Button size="small" onClick={() => openAhlReview(row)}>
+                        <Button
+                          size="small"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openAhlReview(row);
+                          }}
+                        >
                           AHL Review
                         </Button>
                       ) : null}
@@ -980,12 +1124,17 @@ export function WarrantyPage() {
                 <Form form={ahlSubmissionForm} layout="vertical" onFinish={submitAhl}>
                   <Row gutter={16}>
                     <Col span={8}>
-                      <Form.Item name="ahlNo" label="AHL ID" rules={[{ required: true }]}>
+                      <Form.Item
+                        name="ahlNo"
+                        label="AHL ID"
+                        rules={[{ required: true }]}
+                        getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                      >
                         <Input placeholder="AHL-#### or vendor ref" />
                       </Form.Item>
                     </Col>
                     <Col span={12}>
-                      <Form.Item name="notes" label="Submission Notes">
+                      <Form.Item name="notes" label="Submission Notes" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
                         <Input placeholder="Optional AHL submission note" />
                       </Form.Item>
                     </Col>
@@ -1168,24 +1317,39 @@ export function WarrantyPage() {
                   <Select
                     showSearch
                     optionFilterProp="label"
-                    options={warranties.map((warranty) => ({
-                      value: warranty.id,
-                      label: `${getWarrantyVehiclePrimaryIdentity(warranty)}${
-                        getWarrantyVehicleSecondaryIdentity(warranty) ? ` | ${getWarrantyVehicleSecondaryIdentity(warranty)}` : ''
-                      } | ${warranty.part?.code ?? 'PRD'} - ${warranty.part?.name ?? 'Part'} | ${warranty.status}`
-                    }))}
+                    options={warrantyOptions}
                   />
                 </Form.Item>
-                <Form.Item name="issueDescription" label="Issue" rules={[{ required: true }]}>
+                <Form.Item
+                  name="issueDescription"
+                  label="Issue"
+                  rules={[{ required: true }]}
+                  getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                >
                   <Input.TextArea rows={4} />
                 </Form.Item>
-                <Form.Item name="ahlReferenceId" label="AHL ID" rules={[{ required: true }]}>
+                <Form.Item
+                  name="ahlReferenceId"
+                  label="AHL ID"
+                  rules={[{ required: true }]}
+                  getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                >
                   <Input placeholder="Required AHL ID / vendor reference" />
                 </Form.Item>
-                <Form.Item name="verifyVehicleChassisNo" label="Verify Chassis Number" extra="Auto-filled from warranty data">
+                <Form.Item
+                  name="verifyVehicleChassisNo"
+                  label="Verify Chassis Number"
+                  extra="Auto-filled from warranty data"
+                  getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                >
                   <Input />
                 </Form.Item>
-                <Form.Item name="verifyVehicleEngineNo" label="Verify Engine Number" extra="Auto-filled from warranty data">
+                <Form.Item
+                  name="verifyVehicleEngineNo"
+                  label="Verify Engine Number"
+                  extra="Auto-filled from warranty data"
+                  getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                >
                   <Input />
                 </Form.Item>
                 <Form.Item name="verifyVehiclePurchaseDate" label="Verify Date of Purchase" extra="Auto-filled from warranty data">
@@ -1197,51 +1361,53 @@ export function WarrantyPage() {
               </Form>
             </Card>
 
-            <Card title="Review Claim" style={{ marginTop: 16 }}>
-              <Form
-                form={reviewForm}
-                layout="vertical"
-                onFinish={async (values) => {
-                  setManualWarrantyFeedback(null);
-                  try {
-                    await api.patch(`/warranties/claims/${values.claimId}/review`, {
-                      status: values.status,
-                      reviewNotes: values.reviewNotes
-                    });
-                    message.success('Claim reviewed');
-                    reviewForm.resetFields();
-                    setManualWarrantyFeedback({ type: 'success', message: 'Warranty claim review saved successfully.' });
-                    load();
-                  } catch (error) {
-                    const detail = getApiErrorMessage(error, 'Failed to review claim');
-                    setManualWarrantyFeedback({ type: 'error', message: detail });
-                    message.error(detail);
-                  }
-                }}
-              >
-                <Form.Item name="claimId" label="Claim" rules={[{ required: true }]}>
-                  <Select
-                    showSearch
-                    optionFilterProp="label"
-                    options={reviewableClaims.map((claim) => ({
-                      value: claim.id,
-                      label: `${claim.claimNo} - ${getWarrantyVehiclePrimaryIdentity(claim.warranty)}${
-                        getWarrantyClaimAhlId(claim) !== '-' ? ` - AHL ${getWarrantyClaimAhlId(claim)}` : ''
-                      } - ${claim.status}`
-                    }))}
-                  />
-                </Form.Item>
-                <Form.Item name="status" label="Decision" rules={[{ required: true }]}>
-                  <Select options={[{ value: 'APPROVED', label: 'APPROVED' }, { value: 'REJECTED', label: 'REJECTED' }]} />
-                </Form.Item>
-                <Form.Item name="reviewNotes" label="Notes" rules={[{ required: true }]}>
-                  <Input.TextArea rows={3} />
-                </Form.Item>
-                <Button htmlType="submit" block>
-                  Save Review
-                </Button>
-              </Form>
-            </Card>
+            {canReviewClaims ? (
+              <Card title="Review Claim" style={{ marginTop: 16 }}>
+                <Form
+                  form={reviewForm}
+                  layout="vertical"
+                  onFinish={async (values) => {
+                    setManualWarrantyFeedback(null);
+                    try {
+                      await api.patch(`/warranties/claims/${values.claimId}/review`, {
+                        status: values.status,
+                        reviewNotes: values.reviewNotes
+                      });
+                      message.success('Claim reviewed');
+                      reviewForm.resetFields();
+                      setManualWarrantyFeedback({ type: 'success', message: 'Warranty claim review saved successfully.' });
+                      load();
+                    } catch (error) {
+                      const detail = getApiErrorMessage(error, 'Failed to review claim');
+                      setManualWarrantyFeedback({ type: 'error', message: detail });
+                      message.error(detail);
+                    }
+                  }}
+                >
+                  <Form.Item name="claimId" label="Claim" rules={[{ required: true }]}>
+                    <Select
+                      showSearch
+                      optionFilterProp="label"
+                      options={reviewableClaimOptions}
+                    />
+                  </Form.Item>
+                  <Form.Item name="status" label="Decision" rules={[{ required: true }]}>
+                    <Select options={[{ value: 'APPROVED', label: 'APPROVED' }, { value: 'REJECTED', label: 'REJECTED' }]} />
+                  </Form.Item>
+                  <Form.Item
+                    name="reviewNotes"
+                    label="Notes"
+                    rules={[{ required: true }]}
+                    getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+                  >
+                    <Input.TextArea rows={3} />
+                  </Form.Item>
+                  <Button htmlType="submit" block>
+                    Save Review
+                  </Button>
+                </Form>
+              </Card>
+            ) : null}
           </Col>
 
           <Col span={16}>
@@ -1303,6 +1469,11 @@ export function WarrantyPage() {
                 virtual
                 dataSource={filteredClaims}
                 scroll={{ x: 'max-content', y: 440 }}
+                rowClassName={(row) => (row.id === highlightedClaimId ? 'search-highlight-row' : '')}
+                onRow={(row) => ({
+                  onClick: () => openClaimDetail(row),
+                  style: { cursor: 'pointer' }
+                })}
                 columns={[
                   { title: 'Claim No', dataIndex: 'claimNo' },
                   {
@@ -1320,13 +1491,203 @@ export function WarrantyPage() {
                   { title: 'AHL ID', render: (_, row) => getWarrantyClaimAhlId(row) },
                   { title: 'Verification', render: (_, row) => (row.verificationPassed ? 'PASSED' : 'NOT REQUIRED/FAILED') },
                   { title: 'Status', render: (_, row) => <Tag color={claimStatusColor(row.status)}>{row.status}</Tag> },
-                  { title: 'Reviewed By', render: (_, row) => row.reviewedBy?.fullName || '-' }
+                  { title: 'Reviewed By', render: (_, row) => row.reviewedBy?.fullName || '-' },
+                  {
+                    title: 'Actions',
+                    width: 180,
+                    render: (_, row) => (
+                    <Space wrap>
+                        <Button
+                          size="small"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openClaimDetail(row);
+                          }}
+                        >
+                          View
+                        </Button>
+                        <Button
+                          size="small"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            printClaim(row.id);
+                          }}
+                        >
+                          Print
+                        </Button>
+                        {row.status === 'SUBMITTED' && canReviewClaims ? (
+                          <Button
+                            size="small"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              reviewForm.setFieldsValue({
+                                claimId: row.id,
+                                status: undefined,
+                                reviewNotes: undefined
+                              });
+                            }}
+                          >
+                            Queue Review
+                          </Button>
+                        ) : null}
+                      </Space>
+                    )
+                  }
                 ]}
               />
             </Card>
           </Col>
         </Row>
       )}
+
+      <Modal
+        open={Boolean(claimDetailTarget)}
+        width={980}
+        title={claimDetailTarget ? `Warranty Claim Detail - ${claimDetailTarget.claimNo}` : 'Warranty Claim Detail'}
+        onCancel={() => setClaimDetailTarget(null)}
+        footer={[
+          claimDetailTarget ? (
+            <Button key="print" onClick={() => printClaim(claimDetailTarget.id)}>
+              Print
+            </Button>
+          ) : null,
+          claimDetailTarget?.status === 'RECEIVED' ? (
+            <Button
+              key="deliver"
+              type="primary"
+              loading={deliveringClaimId === claimDetailTarget.id}
+              onClick={() => void deliverClaim(claimDetailTarget.id)}
+            >
+              Deliver Replacement
+            </Button>
+          ) : null,
+          isMainStore && claimDetailTarget?.status === 'AHL_SUBMITTED' && canReviewAhl ? (
+            <Button key="ahl-review" onClick={() => openAhlReview(claimDetailTarget)}>
+              AHL Review
+            </Button>
+          ) : null,
+          <Button key="close" onClick={() => setClaimDetailTarget(null)}>
+            Close
+          </Button>
+        ]}
+      >
+        {claimDetailTarget ? (
+          <Space direction="vertical" size={16} style={{ width: '100%' }}>
+            <Row gutter={[12, 12]}>
+              <Col xs={24} md={6}>
+                <Card size="small">
+                  <Typography.Text type="secondary">Claim No</Typography.Text>
+                  <div style={{ fontWeight: 700 }}>{claimDetailTarget.claimNo}</div>
+                </Card>
+              </Col>
+              <Col xs={24} md={6}>
+                <Card size="small">
+                  <Typography.Text type="secondary">Status</Typography.Text>
+                  <div>
+                    <Tag color={claimStatusColor(claimDetailTarget.status)}>{claimDetailTarget.status}</Tag>
+                  </div>
+                </Card>
+              </Col>
+              <Col xs={24} md={6}>
+                <Card size="small">
+                  <Typography.Text type="secondary">Claim Qty</Typography.Text>
+                  <div style={{ fontWeight: 700 }}>{Number(claimDetailTarget.quantityClaimed ?? 0).toFixed(0)}</div>
+                </Card>
+              </Col>
+              <Col xs={24} md={6}>
+                <Card size="small">
+                  <Typography.Text type="secondary">AHL ID</Typography.Text>
+                  <div style={{ fontWeight: 700 }}>{getWarrantyClaimAhlId(claimDetailTarget)}</div>
+                </Card>
+              </Col>
+            </Row>
+
+            <Descriptions bordered size="small" column={2}>
+              <Descriptions.Item label="Invoice">{claimDetailTarget.warranty?.sale?.invoiceNo || '-'}</Descriptions.Item>
+              <Descriptions.Item label="Service Job">{claimDetailTarget.warranty?.serviceJob?.jobNo || '-'}</Descriptions.Item>
+              <Descriptions.Item label="Customer">
+                {claimDetailTarget.warranty?.customer?.businessName ||
+                  claimDetailTarget.warranty?.customer?.fullName ||
+                  '-'}
+              </Descriptions.Item>
+              <Descriptions.Item label="Contact">{claimDetailTarget.warranty?.customer?.phone || '-'}</Descriptions.Item>
+              <Descriptions.Item label="Reg Number">{getWarrantyVehiclePrimaryIdentity(claimDetailTarget.warranty)}</Descriptions.Item>
+              <Descriptions.Item label="Vehicle Detail">
+                {getWarrantyVehicleSecondaryIdentity(claimDetailTarget.warranty) || '-'}
+              </Descriptions.Item>
+              <Descriptions.Item label="Part">
+                {`${claimDetailTarget.warranty?.part?.code ?? '-'} - ${claimDetailTarget.warranty?.part?.name ?? '-'}`}
+              </Descriptions.Item>
+              <Descriptions.Item label="Warranty Status">
+                <Tag color={claimStatusColor(claimDetailTarget.warranty?.status)}>
+                  {claimDetailTarget.warranty?.status ?? '-'}
+                </Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="Received At">
+                {formatDateTime(claimDetailTarget.receivedAt || claimDetailTarget.claimDate)}
+              </Descriptions.Item>
+              <Descriptions.Item label="Delivered At">{formatDateTime(claimDetailTarget.deliveredAt)}</Descriptions.Item>
+              <Descriptions.Item label="Verification">
+                {claimDetailTarget.verificationPassed ? 'PASSED' : 'NOT REQUIRED / FAILED'}
+              </Descriptions.Item>
+              <Descriptions.Item label="Reviewed By">
+                {claimDetailTarget.reviewedBy?.fullName || claimDetailTarget.reviewedBy?.username || '-'}
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Card size="small" title="Claim Issue">
+              <Typography.Paragraph style={{ marginBottom: 0 }}>
+                {claimDetailTarget.issueDescription || '-'}
+              </Typography.Paragraph>
+            </Card>
+
+            <Row gutter={[12, 12]}>
+              <Col xs={24} lg={12}>
+                <Card size="small" title="Verification Snapshot">
+                  <Descriptions bordered size="small" column={1}>
+                    <Descriptions.Item label="Chassis">
+                      {claimDetailTarget.verifyVehicleChassisNo ||
+                        claimDetailTarget.warranty?.vehicleChassisNo ||
+                        claimDetailTarget.warranty?.serviceJob?.vehicleChassisNo ||
+                        '-'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Engine">
+                      {claimDetailTarget.verifyVehicleEngineNo ||
+                        claimDetailTarget.warranty?.vehicleEngineNo ||
+                        claimDetailTarget.warranty?.serviceJob?.vehicleEngineNo ||
+                        '-'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Date of Purchase">
+                      {formatDateTime(claimDetailTarget.verifyVehiclePurchaseDate || claimDetailTarget.warranty?.vehiclePurchaseDate)}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Verification Notes">
+                      {claimDetailTarget.verificationNotes || '-'}
+                    </Descriptions.Item>
+                  </Descriptions>
+                </Card>
+              </Col>
+              <Col xs={24} lg={12}>
+                <Card size="small" title="Review & AHL Summary">
+                  <Descriptions bordered size="small" column={1}>
+                    <Descriptions.Item label="Received Notes">{claimDetailTarget.receivedNotes || '-'}</Descriptions.Item>
+                    <Descriptions.Item label="Review Notes">{claimDetailTarget.reviewNotes || '-'}</Descriptions.Item>
+                    <Descriptions.Item label="AHL Review Notes">{claimDetailTarget.ahlReviewNotes || '-'}</Descriptions.Item>
+                    <Descriptions.Item label="Approved Qty">
+                      {claimDetailTarget.ahlApprovedQuantity ?? '-'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Rejected Qty">
+                      {claimDetailTarget.ahlRejectedQuantity ?? '-'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label="Submitted Amount">
+                      {money(claimDetailTarget.ahlSubmittedAmount)}
+                    </Descriptions.Item>
+                  </Descriptions>
+                </Card>
+              </Col>
+            </Row>
+          </Space>
+        ) : null}
+      </Modal>
 
       <Modal
         open={Boolean(ahlReviewTarget)}
@@ -1373,7 +1734,12 @@ export function WarrantyPage() {
             <Form.Item name="rejectedQuantity" label="Rejected Qty" rules={[{ required: true }]}>
               <InputNumber min={0} max={Number(ahlReviewTarget.quantityClaimed ?? 0)} style={{ width: '100%' }} />
             </Form.Item>
-            <Form.Item name="reviewNotes" label="Review Notes" rules={[{ required: true }]}>
+            <Form.Item
+              name="reviewNotes"
+              label="Review Notes"
+              rules={[{ required: true }]}
+              getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}
+            >
               <Input.TextArea rows={4} />
             </Form.Item>
           </Form>

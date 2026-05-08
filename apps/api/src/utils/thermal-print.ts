@@ -35,6 +35,12 @@ export interface ThermalStatusBanner {
   text: string;
 }
 
+export interface ThermalHighlightLine {
+  label: string;
+  value: string | number;
+  emphasize?: boolean;
+}
+
 /** A meta line can be a plain string or an object with optional bold flag */
 export type ThermalMetaLine = string | { text: string; bold?: boolean };
 
@@ -42,12 +48,14 @@ export interface ThermalReceiptInput {
   title: string;
   brand: ThermalBrandProfile;
   metaLines: ThermalMetaLine[];
+  highlightLines?: ThermalHighlightLine[];
   sections?: ThermalSection[];
   summaryLines?: ThermalSummaryLine[];
   notes?: string[];
   qrValue?: string;
   qrCaption?: string;
   trackingCode?: string;
+  fbrPosInvoiceNo?: string;
   statusBanner?: ThermalStatusBanner | null;
 }
 
@@ -126,6 +134,19 @@ export function buildTrackingUrl(req: Request, trackingCode: string): string {
   return baseUrl ? `${baseUrl}/api/prints/track/${encodeURIComponent(trackingCode)}` : '';
 }
 
+function buildFbrPosBadgeDataUrl() {
+  const svg = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="180" height="48" viewBox="0 0 180 48">
+      <rect x="1" y="1" width="178" height="46" rx="10" fill="#F1FFF8" stroke="#0F8A65" stroke-width="2"/>
+      <circle cx="24" cy="24" r="12" fill="#0F8A65"/>
+      <text x="24" y="28" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#ffffff">PK</text>
+      <text x="48" y="21" font-family="Arial, sans-serif" font-size="14" font-weight="700" fill="#0F5132">FBR POS</text>
+      <text x="48" y="35" font-family="Arial, sans-serif" font-size="9" fill="#1F6F54">Verified Invoice</text>
+    </svg>
+  `;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 export async function renderThermalReceiptPage(input: ThermalReceiptInput): Promise<string> {
   const qrDataUrl = input.qrValue
     ? await QRCode.toDataURL(input.qrValue, {
@@ -164,9 +185,8 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
         .map((column) => `<th class="${column.align === 'right' ? 'right' : column.align === 'center' ? 'center' : ''}">${escapeHtml(column.label)}</th>`)
         .join('');
       const rows = section.rows
-        .map(
-          (row) =>
-            `<tr>${row
+        .map((row, rowIndex) => {
+          const dataCells = row
               .map((value, index) => {
                 const column = section.columns[index];
                 const alignClass =
@@ -174,8 +194,13 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
                 const className = [alignClass, column?.bold ? 'emph' : ''].filter(Boolean).join(' ');
                 return `<td class="${className}">${escapeHtml(String(value ?? '-'))}</td>`;
               })
-              .join('')}</tr>`
-        )
+              .join('');
+
+          const leadingSeparator =
+            rowIndex === 0 ? `<tr class="row-separator"><td colspan="${section.columns.length}"></td></tr>` : '';
+
+          return `${leadingSeparator}<tr>${dataCells}</tr><tr class="row-separator"><td colspan="${section.columns.length}"></td></tr>`;
+        })
         .join('');
       return `${header}<table><thead><tr>${columns}</tr></thead><tbody>${rows || `<tr><td colspan="${section.columns.length}">No details</td></tr>`}</tbody></table>`;
     })
@@ -199,10 +224,30 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
     ? `<div class="status-banner status-banner--${input.statusBanner.kind}">${escapeHtml(input.statusBanner.text)}</div>`
     : '';
 
+  const fbrBadgeDataUrl = input.fbrPosInvoiceNo ? buildFbrPosBadgeDataUrl() : '';
+  const qrReferenceValue = input.fbrPosInvoiceNo || input.trackingCode || '';
+  const qrSecondaryValue =
+    input.fbrPosInvoiceNo && input.trackingCode ? `ERP REF: ${input.trackingCode}` : '';
+
   const qrHtml = qrDataUrl
-    ? `<div class="verify"><img src="${qrDataUrl}" alt="Tracking QR" /><div><strong>${escapeHtml(
+    ? `<div class="verify">${
+        fbrBadgeDataUrl ? `<img class="verify-logo" src="${fbrBadgeDataUrl}" alt="FBR POS" />` : ''
+      }<img src="${qrDataUrl}" alt="Tracking QR" /><div><strong>${escapeHtml(
         input.qrCaption || 'Scan to Verify'
-      )}</strong><br/>${escapeHtml(input.trackingCode || '')}</div></div>`
+      )}</strong>${
+        qrReferenceValue ? `<br/>${escapeHtml(qrReferenceValue)}` : ''
+      }${
+        qrSecondaryValue ? `<br/><span class="verify-secondary">${escapeHtml(qrSecondaryValue)}</span>` : ''
+      }</div></div>`
+    : '';
+
+  const highlightHtml = (input.highlightLines ?? []).length
+    ? `<div class="highlight-box">${input.highlightLines
+        .map((line) => {
+          const value = typeof line.value === 'number' ? formatMoney(line.value) : escapeHtml(String(line.value));
+          return `<div class="highlight-row"><span>${escapeHtml(line.label)}</span><span class="${line.emphasize ? 'highlight-value emph' : 'highlight-value'}">${value}</span></div>`;
+        })
+        .join('')}</div>`
     : '';
 
   return `<!doctype html>
@@ -246,6 +291,25 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
         border-top: 1px dashed #333;
         margin: 6px 0;
       }
+      .highlight-box {
+        border: 1px solid #333;
+        background: #f7f7f7;
+        padding: 4px 5px;
+        margin: 6px 0;
+      }
+      .highlight-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 8px;
+        line-height: 1.4;
+      }
+      .highlight-row + .highlight-row {
+        margin-top: 2px;
+      }
+      .highlight-value {
+        text-align: right;
+      }
       .section-title {
         text-align: center;
         font-size: 9px;
@@ -269,6 +333,12 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
       .right { text-align: right; }
       .center { text-align: center; }
       .emph { font-weight: 700; }
+      .row-separator td {
+        padding: 0;
+        height: 2px;
+        line-height: 0;
+        border-top: 1px dashed #999;
+      }
       .verify {
         margin-top: 6px;
         text-align: center;
@@ -279,6 +349,15 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
         height: 72px;
         display: block;
         margin: 0 auto 2px;
+      }
+      .verify-logo {
+        width: 120px !important;
+        height: auto !important;
+        margin-bottom: 4px !important;
+      }
+      .verify-secondary {
+        font-size: 7px;
+        color: #666;
       }
       .status-banner {
         margin: 0 0 6px;
@@ -308,6 +387,7 @@ export async function renderThermalReceiptPage(input: ThermalReceiptInput): Prom
     ${brandLines}
     <h1>${escapeHtml(input.title)}</h1>
     <div class="meta">${metaHtml}</div>
+    ${highlightHtml}
     ${sectionsHtml ? `<div class="line"></div>${sectionsHtml}` : ''}
     ${summaryHtml ? `<div class="line"></div><table>${summaryHtml}</table>` : ''}
     ${qrHtml}

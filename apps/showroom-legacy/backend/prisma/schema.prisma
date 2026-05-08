@@ -1,0 +1,1046 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RecordStatus {
+  DRAFT
+  ACTIVE
+  LOCKED
+  CLOSED
+}
+
+enum BookingType {
+  FULL
+  PARTIAL
+  CREDIT
+}
+
+enum UnitStatus {
+  IN_STOCK
+  RESERVED
+  SOLD
+  RETURNED
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_TRANSFER
+  CARD
+  CHEQUE
+  PAYORDER
+  DD
+  OTHER
+}
+
+enum ReceivableStatus {
+  OPEN
+  OVERDUE
+  SETTLED
+}
+
+enum SalesReturnStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+  COMPLETED
+}
+
+enum DvrsType {
+  NEW
+  TRANSFER
+}
+
+enum CorporateStatus {
+  DRAFT
+  SUBMITTED_TO_AHL
+  APPROVED_BY_AHL
+  DELIVERED_TO_DEALERSHIP
+  DELIVERED_TO_CUSTOMER
+  CLOSED
+}
+
+enum CorporateUnitStatus {
+  DELIVERED_TO_DEALERSHIP
+  ALLOCATED
+  DISPATCHED
+  DELIVERED_TO_CUSTOMER
+}
+
+enum CorporateCreditSource {
+  SHOWROOM
+  ATLAS_HONDA
+  BOTH
+}
+
+enum CorporatePaymentMode {
+  STANDARD
+  APPROVED_CREDIT
+}
+
+enum CorporateInvoiceStatus {
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+}
+
+enum PurchaseStatus {
+  CREATED
+  PAID
+  PARTIALLY_RECEIVED
+  FULLY_RECEIVED
+  CLOSED
+}
+
+enum InstallmentStatus {
+  APPLIED
+  VERIFIED
+  APPROVED
+  ACTIVE
+  CLOSED
+  REJECTED
+}
+
+enum BackupFrequency {
+  DAILY
+  WEEKLY
+}
+
+enum BackupState {
+  IDLE
+  RUNNING
+  SUCCESS
+  FAILED
+  DISABLED
+}
+
+model Role {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  users       User[]
+  createdAt   DateTime @default(now())
+}
+
+model User {
+  id           String      @id @default(cuid())
+  email        String      @unique
+  username     String?     @unique
+  passwordHash String
+  fullName     String
+  roleId       String
+  role         Role        @relation(fields: [roleId], references: [id])
+  active       Boolean     @default(true)
+  featureAccess String[]   @default([])
+  auditLogs    AuditLog[]
+  reminders    ReminderSchedule[] @relation("AssignedStaff")
+  printLogs    PrintLog[]
+  quotations   Quotation[] @relation("QuotationCreatedBy")
+  createdAt    DateTime    @default(now())
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  entityType String
+  entityId   String
+  action     String
+  reason     String?
+  before     Json?
+  after      Json?
+  actorId    String
+  actor      User     @relation(fields: [actorId], references: [id])
+  createdAt  DateTime @default(now())
+}
+
+model MotorcycleModel {
+  id          String   @id @default(cuid())
+  modelCode   String   @unique
+  name        String
+  variant     String?
+  colorOptions String[]
+  salePrice   Decimal
+  costPrice   Decimal
+  active      Boolean  @default(true)
+  notes       String?
+  units       MotorcycleUnit[]
+  plans       InstallmentPlan[]
+  bookingItems BookingItem[]
+  saleItems   SalesInvoiceItem[]
+  corporateSaleItems CorporateSaleItem[]
+  corporateSaleUnits CorporateSaleUnit[]
+  installmentApplications InstallmentApplication[]
+  purchaseOrderItems PurchaseOrderItem[]
+  receivingUnits ReceivingUnit[]
+  dailyVouchers DailyVoucherEntry[]
+  createdAt   DateTime @default(now())
+}
+
+model Customer {
+  id               String   @id @default(cuid())
+  name             String
+  fatherName       String?
+  cnic             String   @unique
+  contactNumber    String
+  permanentAddress String
+  dob              DateTime?
+  customerType     String
+  ntn              String?
+  referenceName    String?
+  referenceContactNumber String?
+  referenceNotes   String?
+  notes            String?
+  bookings         Booking[]
+  salesInvoices    SalesInvoice[]
+  receivables      Receivable[]
+  salesReturnRequests SalesReturnRequest[]
+  secondHandPurchases SecondHandPurchase[]
+  secondHandSales  SecondHandSale[]
+  installmentApplications InstallmentApplication[]
+  dvrsRecords      DVRSRecord[]
+  reminders        ReminderSchedule[]
+  payments         Payment[]
+  quotations       Quotation[]
+  createdAt        DateTime @default(now())
+}
+
+model CorporateAccount {
+  id                    String   @id @default(cuid())
+  companyName           String
+  contactPerson         String
+  cnicOrNtn             String
+  address               String
+  phone                 String
+  agreementNotes        String?
+  approvedCreditEnabled Boolean  @default(false)
+  approvedCreditDays    Int      @default(30)
+  approvedCreditLimit   Decimal  @default(0)
+  creditSource          CorporateCreditSource @default(BOTH)
+  riskNotes             String?
+  reminderLeadDays      Int      @default(7)
+  sales                 CorporateSale[]
+  quotations            Quotation[]
+  invoices              CorporateInvoice[]
+  payments              CorporatePayment[]
+  createdAt             DateTime @default(now())
+}
+
+model Quotation {
+  id                 String           @id @default(cuid())
+  quotationNumber    String           @unique
+  referenceNumber    String?
+  quotationDate      DateTime
+  validUntil         DateTime?
+  corporateAccountId String?
+  corporateAccount   CorporateAccount? @relation(fields: [corporateAccountId], references: [id])
+  customerId         String?
+  customer           Customer?         @relation(fields: [customerId], references: [id])
+  recipientLine1     String
+  recipientLine2     String?
+  recipientLine3     String?
+  recipientLine4     String?
+  recipientCity      String?
+  introText          String?
+  paymentTerms       String?
+  deliveryTerms      String?
+  warrantyTerms      String?
+  taxTerms           String?
+  exemptionNote      String?
+  footerTitle        String?
+  footerSubtitle     String?
+  status             RecordStatus     @default(ACTIVE)
+  createdById        String
+  createdBy          User             @relation("QuotationCreatedBy", fields: [createdById], references: [id])
+  items              QuotationItem[]
+  createdAt          DateTime         @default(now())
+}
+
+model QuotationItem {
+  id            String    @id @default(cuid())
+  quotationId   String
+  quotation     Quotation @relation(fields: [quotationId], references: [id])
+  sortOrder     Int       @default(0)
+  description   String?
+  modelLabel    String
+  colorLabel    String?
+  unitPrice     Decimal
+  salesTax      Decimal
+  nevLevy       Decimal
+  totalPrice    Decimal
+  quantity      Int       @default(0)
+  lineTotal     Decimal
+}
+
+model MotorcycleUnit {
+  id             String    @id @default(cuid())
+  engineNumber   String    @unique
+  chassisNumber  String    @unique
+  modelId        String
+  model          MotorcycleModel @relation(fields: [modelId], references: [id])
+  color          String
+  purchaseSource String?
+  poNumber       String?
+  doNumber       String?
+  receivedDate   DateTime?
+  status         UnitStatus @default(IN_STOCK)
+  bookingId      String?
+  booking        Booking? @relation(fields: [bookingId], references: [id])
+  saleInvoiceId  String?
+  saleInvoice    SalesInvoice? @relation(fields: [saleInvoiceId], references: [id])
+  allocatedInstallmentApplication InstallmentApplication? @relation("AllocatedInstallmentUnit")
+  saleItems      SalesInvoiceItem[]
+  createdAt      DateTime @default(now())
+}
+
+model Booking {
+  id                   String   @id @default(cuid())
+  bookingNumber        String   @unique
+  customerId           String
+  customer             Customer @relation(fields: [customerId], references: [id])
+  bookingType          BookingType
+  expectedDeliveryDate DateTime?
+  expectedDeliveryFrom DateTime?
+  expectedDeliveryTo   DateTime?
+  advanceAmount        Decimal
+  totalAmount          Decimal
+  remainingAmount      Decimal
+  status               RecordStatus @default(ACTIVE)
+  items                BookingItem[]
+  units                MotorcycleUnit[]
+  payments             Payment[]
+  convertedToSaleId    String? @unique
+  convertedToSale      SalesInvoice? @relation("BookingConvertedSale", fields: [convertedToSaleId], references: [id])
+  createdBy            String?
+  createdAt            DateTime @default(now())
+}
+
+model BookingItem {
+  id         String   @id @default(cuid())
+  bookingId  String
+  booking    Booking  @relation(fields: [bookingId], references: [id])
+  modelId    String
+  model      MotorcycleModel @relation(fields: [modelId], references: [id])
+  color      String
+  quantity   Int      @default(1)
+  unitPrice  Decimal
+}
+
+model SalesInvoice {
+  id              String   @id @default(cuid())
+  invoiceNumber   String   @unique
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id])
+  subtotal        Decimal
+  discount        Decimal  @default(0)
+  paidAmount      Decimal  @default(0)
+  remainingAmount Decimal
+  dueDate         DateTime?
+  status          RecordStatus @default(ACTIVE)
+  items           SalesInvoiceItem[]
+  units           MotorcycleUnit[]
+  payments        Payment[]
+  receivable      Receivable?
+  dvrsRecord      DVRSRecord?
+  salesReturnRequest SalesReturnRequest?
+  installmentApplication InstallmentApplication? @relation("InstallmentDeliverySale")
+  convertedFromBookings Booking[] @relation("BookingConvertedSale")
+  registrationDate DateTime?
+  registrationCustomerName String?
+  registrationRelationType String?
+  registrationFatherName String?
+  registrationContactNumber String?
+  registrationCnic String?
+  registrationPostalAddress String?
+  registrationPermanentAddress String?
+  registrationReceivedBy String?
+  registrationRemarks String?
+  registrationInfoCreatedAt DateTime?
+  registrationInfoUpdatedAt DateTime?
+  creditReferenceName String?
+  creditReferenceContactNumber String?
+  creditReferenceNotes String?
+  createdBy       String?
+  createdAt       DateTime @default(now())
+}
+
+model SalesReturnRequest {
+  id                      String   @id @default(cuid())
+  returnNumber            String   @unique
+  salesInvoiceId          String   @unique
+  salesInvoice            SalesInvoice @relation(fields: [salesInvoiceId], references: [id])
+  customerId              String
+  customer                Customer @relation(fields: [customerId], references: [id])
+  unitId                  String?
+  requestReason           String
+  requestNotes            String?
+  requestedRefundAmount   Decimal  @default(0)
+  requestedSettlementMethod PaymentMethod?
+  status                  SalesReturnStatus @default(REQUESTED)
+  requestedBy             String?
+  requestedAt             DateTime @default(now())
+  approvedRefundAmount    Decimal?
+  approvalNotes           String?
+  approvedBy              String?
+  approvedAt              DateTime?
+  rejectionReason         String?
+  rejectedBy              String?
+  rejectedAt              DateTime?
+  settlementMethod        PaymentMethod?
+  settlementAccount       String?
+  settlementNotes         String?
+  completedBy             String?
+  completedAt             DateTime?
+}
+
+model SalesInvoiceItem {
+  id            String   @id @default(cuid())
+  invoiceId     String
+  invoice       SalesInvoice @relation(fields: [invoiceId], references: [id])
+  modelId       String
+  model         MotorcycleModel @relation(fields: [modelId], references: [id])
+  unitId        String?
+  unit          MotorcycleUnit? @relation(fields: [unitId], references: [id])
+  color         String
+  quantity      Int      @default(1)
+  unitPrice     Decimal
+}
+
+model Payment {
+  id                String   @id @default(cuid())
+  transactionId     String   @unique
+  customerId        String
+  customer          Customer  @relation(fields: [customerId], references: [id])
+  amount            Decimal
+  date              DateTime
+  method            PaymentMethod
+  settlementAccount String?
+  referenceNumber   String?
+  bankName          String?
+  notes             String?
+  bookingId         String?
+  booking           Booking? @relation(fields: [bookingId], references: [id])
+  installmentApplicationId String?
+  installmentApplication InstallmentApplication? @relation(fields: [installmentApplicationId], references: [id])
+  salesInvoiceId    String?
+  salesInvoice      SalesInvoice? @relation(fields: [salesInvoiceId], references: [id])
+  dvrsRecordId      String?
+  dvrsRecord        DVRSRecord? @relation(fields: [dvrsRecordId], references: [id])
+  installmentScheduleId String?
+  installmentSchedule InstallmentSchedule? @relation(fields: [installmentScheduleId], references: [id])
+  createdBy         String?
+  createdAt         DateTime @default(now())
+}
+
+model Receivable {
+  id             String   @id @default(cuid())
+  customerId     String
+  customer       Customer @relation(fields: [customerId], references: [id])
+  salesInvoiceId String   @unique
+  salesInvoice   SalesInvoice @relation(fields: [salesInvoiceId], references: [id])
+  totalDue       Decimal
+  dueDate        DateTime
+  status         ReceivableStatus @default(OPEN)
+  reminders      ReminderSchedule[]
+  createdAt      DateTime @default(now())
+}
+
+model ReminderSchedule {
+  id              String   @id @default(cuid())
+  receivableId    String?
+  receivable      Receivable? @relation(fields: [receivableId], references: [id])
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id])
+  dueDate         DateTime
+  status          String
+  lastRemindedAt  DateTime?
+  nextReminderAt  DateTime?
+  assignedStaffId String
+  assignedStaff   User @relation("AssignedStaff", fields: [assignedStaffId], references: [id])
+  createdAt       DateTime @default(now())
+}
+
+model SecondHandVehicle {
+  id            String   @id @default(cuid())
+  model         String
+  year          Int
+  engineNumber  String   @unique
+  chassisNumber String   @unique
+  color         String
+  conditionNotes String?
+  purchases     SecondHandPurchase[]
+  sales         SecondHandSale[]
+}
+
+model SecondHandPurchase {
+  id              String   @id @default(cuid())
+  receiptNumber   String   @unique
+  sellerId        String
+  seller          Customer @relation(fields: [sellerId], references: [id])
+  vehicleId       String
+  vehicle         SecondHandVehicle @relation(fields: [vehicleId], references: [id])
+  purchasePrice   Decimal
+  totalCost       Decimal  @default(0)
+  expenses        SecondHandExpense[]
+  createdBy       String?
+  createdAt       DateTime @default(now())
+}
+
+model SecondHandExpense {
+  id          String   @id @default(cuid())
+  purchaseId  String
+  purchase    SecondHandPurchase @relation(fields: [purchaseId], references: [id])
+  category    String
+  amount      Decimal
+  notes       String?
+}
+
+model SecondHandSale {
+  id              String   @id @default(cuid())
+  invoiceNumber   String   @unique
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id])
+  vehicleId       String
+  vehicle         SecondHandVehicle @relation(fields: [vehicleId], references: [id])
+  saleAmount      Decimal
+  paidAmount      Decimal  @default(0)
+  remainingAmount Decimal  @default(0)
+  createdBy       String?
+  createdAt       DateTime @default(now())
+}
+
+model CorporateSale {
+  id                    String   @id @default(cuid())
+  requestNumber         String   @unique
+  corporateAccountId    String
+  corporateAccount      CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+  poNumber              String
+  poDate                DateTime
+  discount              Decimal  @default(0)
+  status                CorporateStatus @default(DRAFT)
+  paymentMode           CorporatePaymentMode @default(STANDARD)
+  approvedCreditDays    Int?
+  approvedCreditLimit   Decimal?
+  creditSource          CorporateCreditSource?
+  items                 CorporateSaleItem[]
+  deliveryOrders        CorporateDeliveryOrder[]
+  units                 CorporateSaleUnit[]
+  instrument            Instrument?
+  invoices              CorporateInvoice[]
+  payments              CorporatePayment[]
+  closedAt              DateTime?
+  createdBy             String?
+  createdAt             DateTime @default(now())
+}
+
+model CorporateSaleItem {
+  id              String   @id @default(cuid())
+  corporateSaleId String
+  corporateSale   CorporateSale @relation(fields: [corporateSaleId], references: [id])
+  modelId         String
+  model           MotorcycleModel @relation(fields: [modelId], references: [id])
+  quantity        Int
+  units           CorporateSaleUnit[]
+}
+
+model CorporateDeliveryOrder {
+  id              String   @id @default(cuid())
+  corporateSaleId String
+  corporateSale   CorporateSale @relation(fields: [corporateSaleId], references: [id])
+  doNumber        String
+  date            DateTime
+  createdAt       DateTime @default(now())
+  units           CorporateSaleUnit[]
+}
+
+model CorporateSaleUnit {
+  id                    String   @id @default(cuid())
+  corporateSaleId       String
+  corporateSale         CorporateSale @relation(fields: [corporateSaleId], references: [id])
+  corporateSaleItemId   String
+  corporateSaleItem     CorporateSaleItem @relation(fields: [corporateSaleItemId], references: [id])
+  deliveryOrderId       String
+  deliveryOrder         CorporateDeliveryOrder @relation(fields: [deliveryOrderId], references: [id])
+  modelId               String
+  model                 MotorcycleModel @relation(fields: [modelId], references: [id])
+  color                 String?
+  engineNumber          String   @unique
+  chassisNumber         String   @unique
+  status                CorporateUnitStatus @default(DELIVERED_TO_DEALERSHIP)
+  corporateInvoiceId    String?
+  corporateInvoice      CorporateInvoice? @relation(fields: [corporateInvoiceId], references: [id])
+  allocatedAt           DateTime?
+  dispatchedAt          DateTime?
+  deliveredAt           DateTime?
+  dispatchReference     String?
+  notes                 String?
+  createdAt             DateTime @default(now())
+}
+
+model CorporateInvoice {
+  id                String   @id @default(cuid())
+  invoiceNumber     String   @unique
+  corporateSaleId   String
+  corporateSale     CorporateSale @relation(fields: [corporateSaleId], references: [id])
+  corporateAccountId String
+  corporateAccount  CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+  invoiceDate       DateTime
+  dueDate           DateTime
+  grossAmount       Decimal
+  discountAmount    Decimal  @default(0)
+  netAmount         Decimal
+  paidAmount        Decimal  @default(0)
+  outstandingAmount Decimal
+  status            CorporateInvoiceStatus @default(ISSUED)
+  creditDays        Int      @default(30)
+  creditSource      CorporateCreditSource?
+  sharedAt          DateTime?
+  sharedBy          String?
+  shareNotes        String?
+  notes             String?
+  createdBy         String?
+  createdAt         DateTime @default(now())
+  units             CorporateSaleUnit[]
+  payments          CorporatePayment[]
+}
+
+model CorporatePayment {
+  id                String   @id @default(cuid())
+  transactionId     String   @unique
+  corporateAccountId String
+  corporateAccount  CorporateAccount @relation(fields: [corporateAccountId], references: [id])
+  corporateSaleId   String?
+  corporateSale     CorporateSale? @relation(fields: [corporateSaleId], references: [id])
+  corporateInvoiceId String?
+  corporateInvoice  CorporateInvoice? @relation(fields: [corporateInvoiceId], references: [id])
+  amount            Decimal
+  date              DateTime
+  method            PaymentMethod
+  referenceNumber   String?
+  bankName          String?
+  notes             String?
+  createdBy         String?
+  createdAt         DateTime @default(now())
+}
+
+model Instrument {
+  id              String   @id @default(cuid())
+  corporateSaleId String   @unique
+  corporateSale   CorporateSale @relation(fields: [corporateSaleId], references: [id])
+  instrumentType  String
+  instrumentNumber String
+  bankName        String
+  amount          Decimal
+  attachmentKey   String?
+}
+
+model InstallmentPlan {
+  id                     String   @id @default(cuid())
+  modelId                String
+  model                  MotorcycleModel @relation(fields: [modelId], references: [id])
+  planName               String?
+  advanceAmount          Decimal
+  tenureMonths           Int
+  monthlyInstallmentAmount Decimal
+  formFee                Decimal  @default(1500)
+  processingFee          Decimal?
+  lateFee                Decimal?
+  notes                  String?
+  active                 Boolean  @default(true)
+  applications           InstallmentApplication[]
+}
+
+model InstallmentApplication {
+  id                String   @id @default(cuid())
+  applicationNumber String   @unique
+  customerId        String
+  customer          Customer @relation(fields: [customerId], references: [id])
+  modelId           String
+  model             MotorcycleModel @relation(fields: [modelId], references: [id])
+  planId            String
+  plan              InstallmentPlan @relation(fields: [planId], references: [id])
+  advanceAmount     Decimal  @default(0)
+  formFeeAmount     Decimal  @default(1500)
+  cashPrice         Decimal  @default(0)
+  interestAmount    Decimal  @default(0)
+  balanceAmount     Decimal  @default(0)
+  contractTotalAmount Decimal @default(0)
+  monthlyInstallmentAmount Decimal @default(0)
+  tenureMonths      Int      @default(0)
+  allocatedUnitId   String?  @unique
+  allocatedUnit     MotorcycleUnit? @relation("AllocatedInstallmentUnit", fields: [allocatedUnitId], references: [id])
+  salesInvoiceId    String?  @unique
+  salesInvoice      SalesInvoice? @relation("InstallmentDeliverySale", fields: [salesInvoiceId], references: [id])
+  status            InstallmentStatus @default(APPLIED)
+  verifiedAt        DateTime?
+  approvedAt        DateTime?
+  allocatedAt       DateTime?
+  deliveredAt       DateTime?
+  ledgerCreatedAt   DateTime?
+  notes             String?
+  schedules         InstallmentSchedule[]
+  payments          Payment[]
+  ledgerEntries     InstallmentLedgerEntry[]
+  guarantors        Guarantor[]
+  cheques           Cheque[]
+  documents         VerificationDocument[]
+  createdBy         String?
+  createdAt         DateTime @default(now())
+}
+
+model InstallmentSchedule {
+  id                 String   @id @default(cuid())
+  applicationId      String
+  application        InstallmentApplication @relation(fields: [applicationId], references: [id])
+  installmentNo      Int      @default(1)
+  dueDate            DateTime
+  amount             Decimal
+  paidAmount         Decimal  @default(0)
+  status             String
+  paidAt             DateTime?
+  payments           Payment[]
+}
+
+model InstallmentLedgerEntry {
+  id                 String   @id @default(cuid())
+  applicationId      String
+  application        InstallmentApplication @relation(fields: [applicationId], references: [id])
+  entryDate          DateTime @default(now())
+  entryType          String
+  description        String
+  debit              Decimal  @default(0)
+  credit             Decimal  @default(0)
+  balanceAfter       Decimal  @default(0)
+  referenceNumber    String?
+  createdAt          DateTime @default(now())
+}
+
+model Guarantor {
+  id                 String   @id @default(cuid())
+  applicationId      String
+  application        InstallmentApplication @relation(fields: [applicationId], references: [id])
+  name               String
+  fatherName         String?
+  cnic               String
+  contact            String
+  address            String
+  homeAddress        String   @default("")
+  workAddress        String   @default("")
+  relationship       String
+  documentKey        String?
+}
+
+model Cheque {
+  id                 String   @id @default(cuid())
+  applicationId      String
+  application        InstallmentApplication @relation(fields: [applicationId], references: [id])
+  bankName           String
+  chequeNumber       String
+  chequeDate         DateTime
+  amount             Decimal
+  imageKey           String?
+  status             String
+}
+
+model VerificationDocument {
+  id                 String   @id @default(cuid())
+  applicationId      String
+  application        InstallmentApplication @relation(fields: [applicationId], references: [id])
+  documentType       String
+  fileKey            String
+}
+
+model PurchaseOrder {
+  id                String   @id @default(cuid())
+  poNumber          String   @unique
+  date              DateTime
+  totalAmount       Decimal
+  paymentReference  String
+  status            PurchaseStatus @default(CREATED)
+  items             PurchaseOrderItem[]
+  deliveryOrders    DeliveryOrder[]
+  locked            Boolean  @default(false)
+  lockReason        String?
+  fundingType       String   @default("Cash")
+  stcTenureMonths   Int?
+  stcDueDay         Int? @default(15)
+  stcTotalValue     Decimal?
+  stcDownPayment    Decimal?
+  stcMarkupAmount   Decimal?
+  stcAdvancePayable Decimal?
+  stcFinancedPrincipal Decimal?
+  stcMonthlyInstallment Decimal?
+  stcStatus         String?
+  stcEnabledAt      DateTime?
+  stcLockedAt       DateTime?
+  stcLockReason     String?
+  stcSchedules      STCSchedule[]
+  stcPayments       STCPayment[]
+  createdBy         String?
+  createdAt         DateTime @default(now())
+}
+
+model STCSchedule {
+  id              String   @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  installmentNo   Int
+  dueDate         DateTime
+  amount          Decimal
+  paidAmount      Decimal  @default(0)
+  status          String   @default("PENDING")
+  paidAt          DateTime?
+}
+
+model STCPayment {
+  id              String   @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  paymentDate     DateTime
+  amount          Decimal
+  method          String
+  reference       String?
+  notes           String?
+  createdAt       DateTime @default(now())
+}
+
+model STCAuditLog {
+  id              String   @id @default(cuid())
+  purchaseOrderId String?
+  entityType      String
+  entityId        String
+  action          String
+  reason          String?
+  oldValue        Json?
+  newValue        Json?
+  userId          String?
+  createdAt       DateTime @default(now())
+}
+
+model PurchaseOrderItem {
+  id              String   @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  modelId         String
+  model           MotorcycleModel @relation(fields: [modelId], references: [id])
+  quantity        Int
+  receivedQty     Int @default(0)
+}
+
+model DeliveryOrder {
+  id              String   @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id])
+  doNumber        String
+  date            DateTime
+  confirmed       Boolean  @default(false)
+  locked          Boolean  @default(false)
+  receivingUnits  ReceivingUnit[]
+  createdBy       String?
+  createdAt       DateTime @default(now())
+}
+
+model ReceivingUnit {
+  id              String   @id @default(cuid())
+  deliveryOrderId String
+  deliveryOrder   DeliveryOrder @relation(fields: [deliveryOrderId], references: [id])
+  modelId         String
+  model           MotorcycleModel @relation(fields: [modelId], references: [id])
+  color           String
+  engineNumber    String
+  chassisNumber   String
+}
+
+model DVRSChargeMaster {
+  id           String   @id @default(cuid())
+  chargeType   DvrsType
+  component    String
+  amount       Decimal
+}
+
+model DVRSRecord {
+  id               String   @id @default(cuid())
+  dvrsNumber       String   @unique
+  type             DvrsType
+  customerId       String
+  customer         Customer @relation(fields: [customerId], references: [id])
+  salesInvoiceId   String? @unique
+  salesInvoice     SalesInvoice? @relation(fields: [salesInvoiceId], references: [id])
+  model            String
+  engineNumber     String?
+  chassisNumber    String?
+  assignedNumber   String?
+  assignedAt       DateTime?
+  totalCharges     Decimal
+  paidAmount       Decimal  @default(0)
+  remainingAmount  Decimal
+  status           RecordStatus @default(DRAFT)
+  charges          DVRSCharge[]
+  movements        DVRSFileMovement[]
+  payments         Payment[]
+  vendorPayables   DVRSVendorPayable[]
+  createdBy        String?
+  createdAt        DateTime @default(now())
+}
+
+model DVRSCharge {
+  id            String   @id @default(cuid())
+  dvrsRecordId  String
+  dvrsRecord    DVRSRecord @relation(fields: [dvrsRecordId], references: [id])
+  component     String
+  amount        Decimal
+}
+
+model DVRSFileMovement {
+  id            String   @id @default(cuid())
+  dvrsRecordId  String
+  dvrsRecord    DVRSRecord @relation(fields: [dvrsRecordId], references: [id])
+  movedAt       DateTime
+  receiverName  String
+  receiverCnic  String?
+  signatureKey  String?
+}
+
+model PrintLog {
+  id            String   @id @default(cuid())
+  entityType    String
+  entityId      String
+  printedAt     DateTime @default(now())
+  printedById   String
+  printedBy     User @relation(fields: [printedById], references: [id])
+  unlockReason  String?
+}
+
+model PrintTemplate {
+  id           String   @id @default(cuid())
+  templateKey  String   @unique
+  name         String
+  entityTypes  String[] @default([])
+  pageSize     String   @default("A4")
+  canvasWidth  Int?
+  canvasHeight Int?
+  active       Boolean  @default(true)
+  config       Json
+  createdBy    String?
+  updatedBy    String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model ExpenseEntry {
+  id         String   @id @default(cuid())
+  department String
+  category   String
+  amount     Decimal
+  paymentMethod PaymentMethod @default(CASH)
+  settlementAccount String?
+  date       DateTime
+  notes      String?
+  createdBy  String?
+  createdAt  DateTime @default(now())
+}
+
+model DVRSVendorPayable {
+  id           String   @id @default(cuid())
+  dvrsRecordId String
+  dvrsRecord   DVRSRecord @relation(fields: [dvrsRecordId], references: [id])
+  vendor       String
+  costAmount   Decimal
+  paidAmount   Decimal  @default(0)
+  paymentMethod PaymentMethod @default(CASH)
+  settlementAccount String?
+  date         DateTime
+  notes        String?
+  createdAt    DateTime @default(now())
+}
+
+model DailyBook {
+  id                   String   @id @default(cuid())
+  businessDate         DateTime @unique
+  status               String   @default("WORKING")
+  notes                String?
+  openingCash          Decimal  @default(0)
+  openingAdminCash     Decimal  @default(0)
+  openingMMM           Decimal  @default(0)
+  openingSMH           Decimal  @default(0)
+  openingAtlas         Decimal  @default(0)
+  openingCreditAdvance Decimal  @default(0)
+  openingWorkshop      Decimal  @default(0)
+  openingDVRS          Decimal  @default(0)
+  transferToMMM        Decimal  @default(0)
+  transferToAdminCash  Decimal  @default(0)
+  transferNotes        String?
+  transferPostedBy     String?
+  transferPostedAt     DateTime?
+  vouchers             DailyVoucherEntry[]
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model DailyVoucherEntry {
+  id              String   @id @default(cuid())
+  voucherNumber   String   @unique
+  dayBookId       String
+  dayBook         DailyBook @relation(fields: [dayBookId], references: [id], onDelete: Cascade)
+  section         String
+  entryType       String
+  account         String
+  counterparty    String?
+  category        String?
+  description     String
+  amountIn        Decimal  @default(0)
+  amountOut       Decimal  @default(0)
+  quantity        Int?
+  modelId         String?
+  model           MotorcycleModel? @relation(fields: [modelId], references: [id])
+  paymentMethod   PaymentMethod?
+  referenceNumber String?
+  notes           String?
+  createdAt       DateTime @default(now())
+}
+
+model SystemBackupConfig {
+  id             String          @id @default(cuid())
+  key            String          @unique @default("primary")
+  enabled        Boolean         @default(false)
+  frequency      BackupFrequency @default(DAILY)
+  dayOfWeek      Int?            @default(0)
+  timeOfDay      String          @default("23:00")
+  includeUploads Boolean         @default(true)
+  retentionCount Int             @default(3)
+  storagePath    String?
+  mirrorEnabled  Boolean         @default(false)
+  mirrorPath     String?
+  encryptionEnabled Boolean      @default(false)
+  encryptionSecretEnc String?
+  nextRunAt      DateTime?
+  lastRunAt      DateTime?
+  lastSuccessAt  DateTime?
+  lastState      BackupState     @default(IDLE)
+  lastError      String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  archives       SystemBackupArchive[]
+}
+
+model SystemBackupArchive {
+  id             String            @id @default(cuid())
+  configId       String?
+  config         SystemBackupConfig? @relation(fields: [configId], references: [id])
+  fileName       String
+  filePath       String
+  mirrorFilePath String?
+  fileSizeBytes  Int
+  checksumSha256 String?
+  includesUploads Boolean         @default(true)
+  encrypted      Boolean          @default(false)
+  triggerSource  String
+  createdById    String?
+  state          BackupState      @default(SUCCESS)
+  startedAt      DateTime         @default(now())
+  completedAt    DateTime?
+  createdAt      DateTime         @default(now())
+}

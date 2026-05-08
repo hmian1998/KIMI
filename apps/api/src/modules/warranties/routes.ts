@@ -8,18 +8,28 @@ import {
   WarrantyStatus
 } from '@prisma/client';
 import dayjs from 'dayjs';
-import { Router } from 'express';
+import { type Request, Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
-import { assertShopAccess, authRequired, requirePermission, requireRole } from '../../middleware/auth.js';
+import { assertShopAccess, authRequired, requirePermission } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
+import { isWarrantyManagerDesignation } from '../../constants/hr.js';
+import {
+  buildA4PrintBrandProfile,
+  renderA4MetaTable,
+  renderA4Panel,
+  renderA4ReportDocument
+} from '../../utils/a4-print.js';
 import { audit } from '../../utils/audit.js';
+import { isValidCnic } from '../../utils/cnic.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
 import { HttpError } from '../../utils/errors.js';
-import { createFinancialEntry } from '../../utils/financial.js';
+import { createBalancedFinancialEntries } from '../../utils/financial.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
 import { sendSMS } from '../../utils/sms.js';
+import { buildTrackingCode, buildTrackingUrl, createPrintLog, escapeHtml, formatMoney } from '../../utils/thermal-print.js';
+import { normalizeUppercaseText } from '../../utils/text-normalization.js';
 
 const warrantyListQuerySchema = z.object({
   shopId: z.string().uuid(),
@@ -49,21 +59,21 @@ const warrantySchema = z.object({
   saleItemId: z.string().uuid().optional(),
   partId: z.string().uuid().optional(),
   serviceJobId: z.string().uuid().optional(),
-  serialNumber: z.string().optional(),
-  vehicleChassisNo: z.string().max(50).optional(),
-  vehicleEngineNo: z.string().max(50).optional(),
+  serialNumber: z.string().trim().max(120).transform(normalizeUppercaseText).optional(),
+  vehicleChassisNo: z.string().trim().max(50).transform(normalizeVehicleField).optional(),
+  vehicleEngineNo: z.string().trim().max(50).transform(normalizeVehicleField).optional(),
   vehiclePurchaseDate: notFutureDate('Vehicle purchase date').optional(),
   startDate: notFutureDate('Start date'),
   months: z.coerce.number().int().min(1),
-  notes: z.string().optional()
+  notes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
 });
 
 const claimSchema = z.object({
   warrantyId: z.string().uuid(),
-  ahlReferenceId: z.string().trim().min(2).max(50),
-  issueDescription: z.string().min(5),
-  verifyVehicleChassisNo: z.string().max(50).optional(),
-  verifyVehicleEngineNo: z.string().max(50).optional(),
+  ahlReferenceId: z.string().trim().min(2).max(50).transform(normalizeAhlReferenceId),
+  issueDescription: z.string().trim().min(5).transform(normalizeUppercaseText),
+  verifyVehicleChassisNo: z.string().trim().max(50).transform(normalizeVehicleField).optional(),
+  verifyVehicleEngineNo: z.string().trim().max(50).transform(normalizeVehicleField).optional(),
   verifyVehiclePurchaseDate: notFutureDate('Verified purchase date').optional()
 });
 
@@ -72,41 +82,56 @@ const receiveInvoiceClaimSchema = z.object({
   saleId: z.string().uuid(),
   items: z
     .array(
-      z.object({
-        saleItemId: z.string().uuid(),
-        quantityClaimed: z.coerce.number().int().min(1),
-        issueDescription: z.string().min(5),
-        receivedNotes: z.string().max(500).optional()
-      })
+        z.object({
+          saleItemId: z.string().uuid(),
+          quantityClaimed: z.coerce.number().int().min(1),
+          issueDescription: z.string().trim().min(5).transform(normalizeUppercaseText),
+          receivedNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
+        })
     )
     .min(1)
 });
 
 const deliverClaimSchema = z.object({
-  deliveredNotes: z.string().max(500).optional()
+  deliveredNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
 });
 
 const ahlSubmissionSchema = z.object({
   shopId: z.string().uuid(),
-  ahlNo: z.string().trim().min(2).max(50),
+  ahlNo: z.string().trim().min(2).max(50).transform(normalizeAhlReferenceId),
   claimIds: z.array(z.string().uuid()).min(1),
-  notes: z.string().max(500).optional()
+  notes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
 });
 
 const ahlClaimReviewSchema = z.object({
   approvedQuantity: z.coerce.number().int().min(0),
   rejectedQuantity: z.coerce.number().int().min(0),
-  reviewNotes: z.string().min(3)
+  reviewNotes: z.string().trim().min(3).transform(normalizeUppercaseText)
 });
 
 const reviewSchema = z.object({
   status: z.enum(['APPROVED', 'REJECTED']),
-  reviewNotes: z.string().min(3)
+  reviewNotes: z.string().trim().min(3).transform(normalizeUppercaseText)
 });
 
 const MAX_CODE_RETRIES = 12;
 
 type DB = Prisma.TransactionClient;
+
+function assertWarrantyReviewAccess(req: Request, shopId: string) {
+  assertShopAccess(req, shopId);
+
+  const isSystemAdmin = req.user?.roles.includes('System Admin') === true;
+  const isWarrantyManagerReviewer = isWarrantyManagerDesignation(req.user?.employeeProfile?.designation);
+  const hasWarrantyPermission =
+    isSystemAdmin || req.user?.permissions.includes(PERMISSIONS.WARRANTY_MANAGE) === true;
+
+  if (hasWarrantyPermission && (isSystemAdmin || isWarrantyManagerReviewer)) {
+    return;
+  }
+
+  throw new HttpError(403, 'Warranty reviews require a Warranty Manager or System Admin login.');
+}
 
 function normalizeVehicleField(value?: string | null): string {
   return (value ?? '').trim().toUpperCase();
@@ -118,6 +143,57 @@ function normalizeAhlReferenceId(value?: string | null): string {
 
 function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function formatPrintDate(value?: Date | string | null) {
+  return value ? dayjs(value).format('DD MMM YYYY') : '-';
+}
+
+function formatPrintDateTime(value?: Date | string | null) {
+  return value ? dayjs(value).format('DD MMM YYYY, hh:mm A') : '-';
+}
+
+function formatActorLabel(actor?: { fullName?: string | null; username?: string | null } | null) {
+  return actor?.fullName?.trim() || actor?.username?.trim() || '-';
+}
+
+function getWarrantyVehiclePrimaryIdentity(warranty?: {
+  serviceJob?: { vehicleRegistrationNo?: string | null; vehicleChassisNo?: string | null; vehicleEngineNo?: string | null } | null;
+  vehicleChassisNo?: string | null;
+  vehicleEngineNo?: string | null;
+  sale?: { invoiceNo?: string | null } | null;
+} | null) {
+  return (
+    warranty?.serviceJob?.vehicleRegistrationNo?.trim() ||
+    warranty?.vehicleChassisNo?.trim() ||
+    warranty?.serviceJob?.vehicleChassisNo?.trim() ||
+    warranty?.vehicleEngineNo?.trim() ||
+    warranty?.serviceJob?.vehicleEngineNo?.trim() ||
+    warranty?.sale?.invoiceNo?.trim() ||
+    '-'
+  );
+}
+
+function getWarrantyVehicleSecondaryIdentity(warranty?: {
+  serviceJob?: { vehicleChassisNo?: string | null; vehicleEngineNo?: string | null } | null;
+  vehicleChassisNo?: string | null;
+  vehicleEngineNo?: string | null;
+} | null) {
+  const primary = getWarrantyVehiclePrimaryIdentity(warranty);
+  const values = [
+    warranty?.vehicleChassisNo?.trim(),
+    warranty?.serviceJob?.vehicleChassisNo?.trim(),
+    warranty?.vehicleEngineNo?.trim(),
+    warranty?.serviceJob?.vehicleEngineNo?.trim()
+  ].filter((value): value is string => Boolean(value) && value !== primary);
+
+  return values.length ? Array.from(new Set(values)).join(' | ') : '-';
+}
+
+function renderNarrativeValue(value?: string | null) {
+  return value?.trim()
+    ? `<div class="erp-a4-note">${escapeHtml(value.trim())}</div>`
+    : '<div class="erp-a4-note">-</div>';
 }
 
 function isClaimNoUniqueError(error: unknown): boolean {
@@ -387,6 +463,25 @@ warrantiesRouter.post(
   validateBody(warrantySchema),
   asyncHandler(async (req, res) => {
     assertShopAccess(req, req.body.shopId);
+
+    const [shop, customer] = await Promise.all([
+      prisma.shop.findUnique({
+        where: { id: req.body.shopId },
+        select: { supportsServices: true }
+      }),
+      prisma.customer.findUnique({
+        where: { id: req.body.customerId },
+        select: { cnic: true }
+      })
+    ]);
+
+    if (!shop) {
+      throw new HttpError(404, 'Shop not found');
+    }
+
+    if (shop.supportsServices && !isValidCnic(customer?.cnic)) {
+      throw new HttpError(400, 'Warranty and Free Service require customer CNIC in 00000-0000000-0 format');
+    }
 
     if (req.body.partId) {
       const part = await prisma.part.findUnique({
@@ -1099,16 +1194,32 @@ warrantiesRouter.post(
         });
       }
 
-      await createFinancialEntry(tx, {
-        shopId,
-        accountHeadCode: 'RECEIVABLE',
-        source: FinancialSource.WARRANTY,
-        sourceRefId: createdSubmission.id,
-        description: `AHL warranty receivable ${createdSubmission.ahlNo}`,
-        direction: FinancialDirection.DEBIT,
-        amount: receivableAmount,
-        createdById: req.user?.id
-      });
+      await createBalancedFinancialEntries(
+        tx,
+        [
+          {
+            shopId,
+            accountHeadCode: 'RECEIVABLE',
+            source: FinancialSource.WARRANTY,
+            sourceRefId: createdSubmission.id,
+            description: `AHL warranty receivable ${createdSubmission.ahlNo}`,
+            direction: FinancialDirection.DEBIT,
+            amount: receivableAmount,
+            createdById: req.user?.id
+          },
+          {
+            shopId,
+            accountHeadCode: 'WARRANTY_RECOVERY',
+            source: FinancialSource.WARRANTY,
+            sourceRefId: createdSubmission.id,
+            description: `Warranty recovery booked ${createdSubmission.ahlNo}`,
+            direction: FinancialDirection.CREDIT,
+            amount: receivableAmount,
+            createdById: req.user?.id
+          }
+        ],
+        { label: `Warranty submission ${createdSubmission.ahlNo}` }
+      );
 
       await audit(tx, {
         shopId,
@@ -1147,7 +1258,6 @@ warrantiesRouter.post(
 
 warrantiesRouter.patch(
   '/ahl-submissions/:submissionId/claims/:claimId/review',
-  requireRole(['System Admin'], 'AHL warranty adjustments require System Admin approval'),
   requirePermission(PERMISSIONS.WARRANTY_MANAGE),
   validateBody(ahlClaimReviewSchema),
   asyncHandler(async (req, res) => {
@@ -1169,7 +1279,7 @@ warrantiesRouter.patch(
         throw new HttpError(404, 'AHL-linked claim not found');
       }
 
-      assertShopAccess(req, claim.warranty.shopId);
+      assertWarrantyReviewAccess(req, claim.warranty.shopId);
 
       const pendingAhlReviewStatuses = new Set<WarrantyClaimStatus>([
         WarrantyClaimStatus.AHL_SUBMITTED,
@@ -1194,16 +1304,32 @@ warrantiesRouter.patch(
       const rejectedAmount = roundMoney(rejectedQuantity * unitCost);
 
       if (rejectedAmount > 0) {
-        await createFinancialEntry(tx, {
-          shopId: claim.warranty.shopId,
-          accountHeadCode: 'RECEIVABLE',
-          source: FinancialSource.WARRANTY,
-          sourceRefId: claim.ahlSubmission.id,
-          description: `AHL rejection adjustment ${claim.ahlSubmission.ahlNo} / ${claim.claimNo}`,
-          direction: FinancialDirection.CREDIT,
-          amount: rejectedAmount,
-          createdById: req.user?.id
-        });
+        await createBalancedFinancialEntries(
+          tx,
+          [
+            {
+              shopId: claim.warranty.shopId,
+              accountHeadCode: 'RECEIVABLE',
+              source: FinancialSource.WARRANTY,
+              sourceRefId: claim.ahlSubmission.id,
+              description: `AHL rejection adjustment ${claim.ahlSubmission.ahlNo} / ${claim.claimNo}`,
+              direction: FinancialDirection.CREDIT,
+              amount: rejectedAmount,
+              createdById: req.user?.id
+            },
+            {
+              shopId: claim.warranty.shopId,
+              accountHeadCode: 'WARRANTY_RECOVERY',
+              source: FinancialSource.WARRANTY,
+              sourceRefId: claim.ahlSubmission.id,
+              description: `Warranty recovery reversal ${claim.ahlSubmission.ahlNo} / ${claim.claimNo}`,
+              direction: FinancialDirection.DEBIT,
+              amount: rejectedAmount,
+              createdById: req.user?.id
+            }
+          ],
+          { label: `Warranty rejection ${claim.ahlSubmission.ahlNo}` }
+        );
       }
 
       const nextStatus = WarrantyClaimStatus.CLOSED;
@@ -1317,7 +1443,7 @@ warrantiesRouter.patch(
       throw new HttpError(404, 'Claim not found');
     }
 
-    assertShopAccess(req, claim.warranty.shopId);
+    assertWarrantyReviewAccess(req, claim.warranty.shopId);
 
     const reviewableStatuses = new Set<WarrantyClaimStatus>([
       WarrantyClaimStatus.SUBMITTED,
@@ -1348,5 +1474,280 @@ warrantiesRouter.patch(
     });
 
     res.json(updated);
+  })
+);
+
+warrantiesRouter.get(
+  '/claims/:id/print',
+  asyncHandler(async (req, res) => {
+    const claim = await prisma.warrantyClaim.findUnique({
+      where: { id: req.params.id },
+      include: {
+        warranty: {
+          include: {
+            customer: true,
+            part: true,
+            sale: true,
+            saleItem: true,
+            serviceJob: true,
+            shop: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                receiptHeaderTitle: true,
+                receiptHeaderSubtitle: true,
+                receiptFooterLine1: true,
+                receiptFooterLine2: true,
+                receiptFooterLine3: true,
+                printLogoDataUrl: true
+              }
+            }
+          }
+        },
+        ahlSubmission: true,
+        createdBy: {
+          select: {
+            id: true,
+            username: true,
+            fullName: true
+          }
+        },
+        reviewedBy: {
+          select: {
+            id: true,
+            username: true,
+            fullName: true
+          }
+        }
+      }
+    });
+
+    if (!claim) {
+      throw new HttpError(404, 'Warranty claim not found');
+    }
+
+    assertShopAccess(req, claim.warranty.shopId);
+
+    const trackingCode = buildTrackingCode(claim.warranty.shop.code, 'WARRANTY-CLAIM', claim.claimNo);
+    const qrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
+
+    await createPrintLog(prisma, {
+      shopId: claim.warranty.shopId,
+      sourceType: 'WARRANTY_CLAIM',
+      sourceId: claim.id,
+      documentRef: claim.claimNo,
+      trackingCode,
+      qrValue,
+      printedById: req.user?.id,
+      payloadSnapshot: {
+        claimNo: claim.claimNo,
+        status: claim.status,
+        ahlNo: claim.ahlSubmission?.ahlNo ?? claim.ahlReferenceId ?? null,
+        invoiceNo: claim.warranty.sale?.invoiceNo ?? null,
+        serviceJobNo: claim.warranty.serviceJob?.jobNo ?? null,
+        customer:
+          claim.warranty.customer.businessName ||
+          claim.warranty.customer.fullName ||
+          null
+      }
+    });
+
+    const unitCost = roundMoney(Number(claim.ahlUnitCost ?? claim.warranty.part?.purchasePrice ?? 0));
+    const approvedQuantity = Number(claim.ahlApprovedQuantity ?? 0);
+    const rejectedQuantity = Number(claim.ahlRejectedQuantity ?? 0);
+    const submittedAmount = roundMoney(Number(claim.ahlSubmittedAmount ?? unitCost * Number(claim.quantityClaimed ?? 0)));
+    const rejectedAmount = roundMoney(rejectedQuantity * unitCost);
+    const netReceivableAmount = Math.max(roundMoney(submittedAmount - rejectedAmount), 0);
+    const customerName =
+      claim.warranty.customer.businessName ||
+      claim.warranty.customer.fullName ||
+      '-';
+    const warrantyProvider = claim.warranty.warrantyProvider?.trim() || '-';
+    const statusHtml =
+      claim.ahlSubmissionId || claim.ahlSubmittedAt
+        ? ''
+        : '<div class="erp-a4-status erp-a4-status--muted">This claim is still in internal processing. AHL receivable figures remain provisional until the claim is submitted to AHL.</div>';
+    const watermarkHtml =
+      claim.status === WarrantyClaimStatus.REJECTED
+        ? '<div class="erp-a4-watermark"><span>REJECTED</span></div>'
+        : '';
+
+    const html = renderA4ReportDocument({
+      documentTitle: 'Warranty Claim Sheet',
+      documentRef: claim.claimNo,
+      heroEyebrow: 'Warranty Operations',
+      heroBadge: claim.status.replaceAll('_', ' '),
+      statusHtml,
+      watermarkHtml,
+      brand: buildA4PrintBrandProfile(claim.warranty.shop, claim.warranty.shop.name),
+      summaryCards: [
+        { label: 'Claim Qty', value: String(Number(claim.quantityClaimed ?? 0)) },
+        { label: 'Approved Qty', value: String(approvedQuantity), tone: approvedQuantity > 0 ? 'success' : 'muted' },
+        { label: 'Rejected Qty', value: String(rejectedQuantity), tone: rejectedQuantity > 0 ? 'warning' : 'muted' },
+        { label: 'Submitted Amount', value: formatMoney(submittedAmount) },
+        { label: 'Unit Cost', value: formatMoney(unitCost), tone: 'muted' },
+        { label: 'Net Receivable', value: formatMoney(netReceivableAmount), tone: netReceivableAmount > 0 ? 'success' : 'warning' }
+      ],
+      bodyHtml: [
+        renderA4Panel(
+          'Claim Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Claim No', value: claim.claimNo },
+              { label: 'Claim Date', value: formatPrintDateTime(claim.claimDate) }
+            ],
+            [
+              { label: 'Status', value: claim.status.replaceAll('_', ' ') },
+              { label: 'Tracking Code', value: trackingCode }
+            ],
+            [
+              { label: 'Invoice No', value: claim.warranty.sale?.invoiceNo ?? '-' },
+              { label: 'Service Job', value: claim.warranty.serviceJob?.jobNo ?? '-' }
+            ],
+            [
+              { label: 'AHL ID', value: claim.ahlSubmission?.ahlNo ?? claim.ahlReferenceId ?? '-' },
+              { label: 'AHL Batch Status', value: claim.ahlSubmission?.status?.replaceAll('_', ' ') ?? '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Customer & Vehicle',
+          renderA4MetaTable([
+            [
+              { label: 'Customer', value: customerName },
+              { label: 'Contact', value: claim.warranty.customer.phone ?? '-' }
+            ],
+            [
+              { label: 'CNIC', value: claim.warranty.customer.cnic ?? '-' },
+              { label: 'Claim Owner Shop', value: `${claim.warranty.shop.code} - ${claim.warranty.shop.name}` }
+            ],
+            [
+              { label: 'Primary Identity', value: getWarrantyVehiclePrimaryIdentity(claim.warranty) },
+              { label: 'Vehicle Detail', value: getWarrantyVehicleSecondaryIdentity(claim.warranty) }
+            ],
+            [
+              { label: 'Vehicle Purchase Date', value: formatPrintDate(claim.warranty.vehiclePurchaseDate) },
+              { label: 'Serial Number', value: claim.warranty.serialNumber ?? '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Part & Warranty Coverage',
+          renderA4MetaTable([
+            [
+              {
+                label: 'Part',
+                value: `${claim.warranty.part?.code ?? '-'} - ${claim.warranty.part?.name ?? '-'}`
+              },
+              { label: 'Warranty Status', value: claim.warranty.status.replaceAll('_', ' ') }
+            ],
+            [
+              { label: 'Warranty Start', value: formatPrintDate(claim.warranty.startDate) },
+              { label: 'Warranty End', value: formatPrintDate(claim.warranty.endDate) }
+            ],
+            [
+              { label: 'Warranty Provider', value: warrantyProvider },
+              { label: 'Coverage Source', value: claim.warranty.serviceJobId ? 'Service Job Coverage' : claim.warranty.saleId ? 'Invoice Coverage' : 'Manual Warranty' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Verification Snapshot',
+          renderA4MetaTable([
+            [
+              {
+                label: 'Verified Chassis',
+                value:
+                  claim.verifyVehicleChassisNo ||
+                  claim.warranty.vehicleChassisNo ||
+                  claim.warranty.serviceJob?.vehicleChassisNo ||
+                  '-'
+              },
+              {
+                label: 'Verified Engine',
+                value:
+                  claim.verifyVehicleEngineNo ||
+                  claim.warranty.vehicleEngineNo ||
+                  claim.warranty.serviceJob?.vehicleEngineNo ||
+                  '-'
+              }
+            ],
+            [
+              {
+                label: 'Verified Purchase Date',
+                value: formatPrintDate(claim.verifyVehiclePurchaseDate || claim.warranty.vehiclePurchaseDate)
+              },
+              { label: 'Verification Result', value: claim.verificationPassed ? 'Passed' : 'Not Required / Failed' }
+            ],
+            [
+              { label: 'Verification Notes', value: claim.verificationNotes ?? '-' },
+              { label: 'Reviewed By', value: formatActorLabel(claim.reviewedBy) }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Review & AHL Summary',
+          renderA4MetaTable([
+            [
+              { label: 'AHL Submitted At', value: formatPrintDateTime(claim.ahlSubmittedAt || claim.ahlSubmission?.submittedAt) },
+              { label: 'AHL Receivable', value: formatMoney(Number(claim.ahlSubmission?.receivableAmount ?? 0)), numeric: true }
+            ],
+            [
+              { label: 'Submitted Amount', value: formatMoney(submittedAmount), numeric: true },
+              { label: 'Unit Cost', value: formatMoney(unitCost), numeric: true }
+            ],
+            [
+              { label: 'Approved Quantity', value: String(approvedQuantity), numeric: true },
+              { label: 'Rejected Quantity', value: String(rejectedQuantity), numeric: true }
+            ],
+            [
+              { label: 'Rejected Amount', value: formatMoney(rejectedAmount), numeric: true },
+              { label: 'Net Receivable', value: formatMoney(netReceivableAmount), numeric: true }
+            ],
+            [
+              { label: 'Review Notes', value: claim.reviewNotes ?? '-' },
+              { label: 'AHL Review Notes', value: claim.ahlReviewNotes ?? '-' }
+            ]
+          ])
+        ),
+        renderA4Panel(
+          'Claim Narrative & Notes',
+          `
+            <div>
+              <strong>Issue Description</strong>
+              ${renderNarrativeValue(claim.issueDescription)}
+            </div>
+            <div>
+              <strong>Received Notes</strong>
+              ${renderNarrativeValue(claim.receivedNotes)}
+            </div>
+            <div>
+              <strong>Delivered Notes</strong>
+              ${renderNarrativeValue(claim.deliveredNotes)}
+            </div>
+          `
+        ),
+        renderA4Panel(
+          'Processing Timeline',
+          renderA4MetaTable([
+            [
+              { label: 'Created At', value: formatPrintDateTime(claim.createdAt) },
+              { label: 'Created By', value: formatActorLabel(claim.createdBy) }
+            ],
+            [
+              { label: 'Received At', value: formatPrintDateTime(claim.receivedAt) },
+              { label: 'Delivered At', value: formatPrintDateTime(claim.deliveredAt) }
+            ],
+            [
+              { label: 'Reviewed At', value: formatPrintDateTime(claim.reviewedAt) },
+              { label: 'Last Updated', value: formatPrintDateTime(claim.updatedAt) }
+            ]
+          ])
+        )
+      ].join('')
+    });
+
+    res.type('html').send(html);
   })
 );

@@ -21,9 +21,13 @@ import type { MenuProps } from 'antd';
 import dayjs from 'dayjs';
 import { ClockCircleOutlined, InboxOutlined } from '@ant-design/icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { api, getApiErrorMessage } from '../api/client';
+import { formatVehicleModelValue, isDiscontinuedVehicleModel } from '../constants/vehicleModels';
 import { useAuth } from '../context/AuthContext';
 import { openPrintDocument } from '../utils/print';
+import { sortByText } from '../utils/sort';
+import { toUppercaseValue } from '../utils/text';
 import './TransfersPage.css';
 
 interface TransferItemDraft {
@@ -37,6 +41,8 @@ interface InventoryPart {
   code: string;
   name: string;
   purchasePrice?: number | string;
+  salePrice?: number | string;
+  shelf?: string | null;
   stockQuantity?: number | string;
   reservedQuantity?: number | string;
   availableQuantity?: number | string;
@@ -91,6 +97,7 @@ interface TransferShopOption {
   id: string;
   code: string;
   name: string;
+  supportsInterShopTransfers: boolean;
 }
 
 interface DuplicateDemandPrompt {
@@ -115,6 +122,7 @@ function matchesOptionSearch(
 }
 
 export function TransfersPage() {
+  const location = useLocation();
   const { selectedShopId, shops, setSelectedShopId } = useAuth();
   const [form] = Form.useForm();
   const [itemForm] = Form.useForm();
@@ -152,11 +160,20 @@ export function TransfersPage() {
   const [requestFormFeedback, setRequestFormFeedback] = useState<TransferModalFeedback | null>(null);
   const [reviewModalFeedback, setReviewModalFeedback] = useState<TransferModalFeedback | null>(null);
   const [dispatchModalFeedback, setDispatchModalFeedback] = useState<TransferModalFeedback | null>(null);
+  const [expandedTransferRowKeys, setExpandedTransferRowKeys] = useState<string[]>([]);
   const [transferSearch, setTransferSearch] = useState('');
   const [debouncedTransferSearch, setDebouncedTransferSearch] = useState('');
   const [clockTick, setClockTick] = useState(() => Date.now());
   const [duplicateDemandPrompt, setDuplicateDemandPrompt] = useState<DuplicateDemandPrompt | null>(null);
   const [requestCreateOpen, setRequestCreateOpen] = useState(false);
+  const highlightedTransferId = useMemo(() => new URLSearchParams(location.search).get('highlightTransferId') ?? '', [location.search]);
+  const autoExpandedTransferIdRef = useRef('');
+
+  useEffect(() => {
+    const nextSearch = new URLSearchParams(location.search).get('q') ?? '';
+    setTransferSearch((current) => (current === nextSearch ? current : nextSearch));
+  }, [location.search]);
+
   const selectedSupplyingShopId = Form.useWatch('toShopId', form) as string | undefined;
   const requestPartId = Form.useWatch('partId', itemForm) as string | undefined;
   const initialDemandCountRef = useRef<number | null>(null);
@@ -195,8 +212,20 @@ export function TransfersPage() {
     verifyReturnSubmitting;
 
   const requestingShopOptions = useMemo(
-    () => allShops.map((shop) => ({ value: shop.id, label: `${shop.code} - ${shop.name}` })),
+    () =>
+      sortByText(allShops, (shop) => `${shop.code} - ${shop.name}`).map((shop) => ({
+        value: shop.id,
+        label: `${shop.code} - ${shop.name}`,
+        disabled: !shop.supportsInterShopTransfers
+      })),
     [allShops]
+  );
+
+  const selectedShopRecord = useMemo(() => shops.find((shop) => shop.id === selectedShopId) ?? null, [selectedShopId, shops]);
+  const selectedShopSupportsTransfers = selectedShopRecord?.supportsInterShopTransfers !== false;
+  const transferEnabledSupplyingShops = useMemo(
+    () => allShops.filter((shop) => shop.id !== selectedShopId && shop.supportsInterShopTransfers),
+    [allShops, selectedShopId]
   );
 
   const shopLabelById = useMemo(
@@ -233,7 +262,7 @@ export function TransfersPage() {
   );
   const demandablePartOptions = useMemo(
     () =>
-      demandableParts.map((part) => ({
+      sortByText(demandableParts, (part) => part.name).map((part) => ({
         value: part.id,
         label: `${part.code} - ${part.name}`,
         searchText: [
@@ -275,7 +304,7 @@ export function TransfersPage() {
     }
 
     try {
-      const partsRes = await api.get('/inventory/parts', { params: { shopId: selectedShopId } });
+      const partsRes = await api.get('/inventory/parts', { params: { shopId: selectedShopId, lookup: 'true' } });
       setLocalShopParts(partsRes.data);
     } catch (error) {
       const detail = getApiErrorMessage(error, 'Failed to load parts for transfer desk');
@@ -286,7 +315,7 @@ export function TransfersPage() {
 
   const loadDemandableParts = useCallback(
     async (supplyingShopId?: string) => {
-      if (!selectedShopId || !supplyingShopId || supplyingShopId === selectedShopId) {
+      if (!selectedShopId || !selectedShopSupportsTransfers || !supplyingShopId || supplyingShopId === selectedShopId) {
         setDemandableParts([]);
         return;
       }
@@ -305,7 +334,7 @@ export function TransfersPage() {
         message.error(detail);
       }
     },
-    [selectedShopId]
+    [selectedShopId, selectedShopSupportsTransfers]
   );
 
   const loadRequests = useCallback(
@@ -369,12 +398,14 @@ export function TransfersPage() {
       return;
     }
 
-    const mainStore = allShops.find((shop) => shop.code === 'MAIN' && shop.id !== selectedShopId);
-    const fallbackShop = mainStore ?? allShops.find((shop) => shop.id !== selectedShopId);
+    const mainStore = transferEnabledSupplyingShops.find((shop) => shop.code === 'MAIN');
+    const fallbackShop = mainStore ?? transferEnabledSupplyingShops[0];
     if (fallbackShop) {
       form.setFieldsValue({ toShopId: fallbackShop.id });
+      return;
     }
-  }, [allShops, form, selectedShopId]);
+    form.setFieldsValue({ toShopId: undefined });
+  }, [allShops, form, selectedShopId, transferEnabledSupplyingShops]);
 
   useEffect(() => {
     if (!selectedSupplyingShopId) {
@@ -495,6 +526,26 @@ export function TransfersPage() {
     () => requests.filter((row) => ['RECEIVED', 'REJECTED', 'CANCELLED'].includes(row.status)),
     [requests]
   );
+
+  useEffect(() => {
+    if (!selectedShopId || !highlightedTransferId) {
+      return;
+    }
+
+    const autoOpenKey = `${selectedShopId}:${highlightedTransferId}`;
+    if (autoExpandedTransferIdRef.current === autoOpenKey) {
+      return;
+    }
+
+    const match = requests.find((request) => request.id === highlightedTransferId);
+    if (!match) {
+      return;
+    }
+
+    autoExpandedTransferIdRef.current = autoOpenKey;
+    setExpandedTransferRowKeys([match.id]);
+  }, [highlightedTransferId, requests, selectedShopId]);
+
   const transferDeskSummary = useMemo(
     () => ({
       active: activeRequests.length,
@@ -642,6 +693,13 @@ export function TransfersPage() {
   };
 
   const createRequest = async (values: any) => {
+    if (!selectedShopSupportsTransfers) {
+      const detail = `${selectedShopRecord?.code ?? 'This shop'} is not enabled for inter-shop transfers`;
+      setRequestFormFeedback({ type: 'warning', message: detail });
+      message.warning(detail);
+      return;
+    }
+
     if (items.length === 0) {
       const detail = 'Add at least one demand item';
       setRequestFormFeedback({ type: 'error', message: detail });
@@ -669,7 +727,18 @@ export function TransfersPage() {
   };
 
   const canReviewRequest = (row: TransferRequest) => selectedShopId === row.toShopId && row.status === 'REQUESTED';
-  const canDispatchRequest = (row: TransferRequest) => selectedShopId === row.toShopId && row.status === 'APPROVED';
+  const canDispatchRequest = (row: TransferRequest) => {
+    if (selectedShopId !== row.toShopId) return false;
+    if (row.status === 'APPROVED') return true;
+    if (row.status === 'DISPATCHED') {
+      const pendingDispatch = row.items.reduce(
+        (sum, item) => sum + Math.max(0, Number(item.quantityApproved) - Number(item.quantityDispatched)),
+        0
+      );
+      return pendingDispatch > 0;
+    }
+    return false;
+  };
   const canReceiveRequest = (row: TransferRequest) => selectedShopId === row.fromShopId && row.status === 'DISPATCHED';
   const canVerifyReturnRequest = (row: TransferRequest) =>
     selectedShopId === row.toShopId &&
@@ -1257,17 +1326,35 @@ export function TransfersPage() {
 
       return (
         <div className="transfer-part-option">
-          <div className="transfer-part-option__header">
-            <Typography.Text strong className="transfer-part-option__code">
-              {part.code}
-            </Typography.Text>
-            <Typography.Text className="transfer-part-option__name">{part.name}</Typography.Text>
+          <div className="transfer-part-option__main">
+            <div className="transfer-part-option__code">{part.code}</div>
+            <div className="transfer-part-option__name">{part.name}</div>
+            <div className="transfer-part-option__models">
+              {part.applicableModels?.length ? (
+                part.applicableModels.map((model) => (
+                  <span
+                    key={model}
+                    className={`transfer-part-option__model-badge${isDiscontinuedVehicleModel(model) ? ' transfer-part-option__model-badge--discontinued' : ''}`}
+                  >
+                    {formatVehicleModelValue(model)}
+                  </span>
+                ))
+              ) : (
+                <span className="transfer-part-option__model-badge">ALL MODELS</span>
+              )}
+            </div>
+          </div>
+          <div className="transfer-part-option__side">
+            <div className={`transfer-part-option__stockline${Number(part.availableQuantity ?? 0) <= 0 ? ' transfer-part-option__stockline--zero' : ''}`}>Stock {Number(part.availableQuantity ?? 0)}</div>
+            <div className="transfer-part-option__stocksub">Yours {selectedShopStockByCode[part.code] ?? 0}</div>
+            {part.shelf ? <div className="transfer-part-option__shelf">Shelf {part.shelf}</div> : null}
           </div>
           <div className="transfer-part-option__meta">
             <span className="transfer-part-option__pill transfer-part-option__pill--supply">
               Supply Available {Number(part.availableQuantity ?? 0)}
             </span>
             <span className="transfer-part-option__pill">Your Shop Available {selectedShopStockByCode[part.code] ?? 0}</span>
+            <span className="transfer-part-option__pill transfer-part-option__pill--price">Retail {Number(part.salePrice ?? 0).toFixed(2)}</span>
           </div>
         </div>
       );
@@ -1507,9 +1594,18 @@ export function TransfersPage() {
               virtual
               scroll={{ x: 'max-content', y: 520 }}
               rowClassName={(row) =>
-                row.toShopId === selectedShopId && row.status === 'REQUESTED' ? 'transfer-row--attention' : ''
+                [
+                  row.toShopId === selectedShopId && row.status === 'REQUESTED' ? 'transfer-row--attention' : '',
+                  row.id === highlightedTransferId ? 'search-highlight-row' : ''
+                ]
+                  .filter(Boolean)
+                  .join(' ')
               }
-              expandable={{ expandedRowRender: expandedTransferRowRender }}
+              expandable={{
+                expandedRowRender: expandedTransferRowRender,
+                expandedRowKeys: expandedTransferRowKeys,
+                onExpandedRowsChange: (keys) => setExpandedTransferRowKeys(keys.map((key) => String(key)))
+              }}
               columns={transferRequestColumns}
             />
           </Card>
@@ -1521,7 +1617,12 @@ export function TransfersPage() {
               dataSource={completedRequests}
               virtual
               scroll={{ x: 'max-content', y: 420 }}
-              expandable={{ expandedRowRender: expandedTransferRowRender }}
+              rowClassName={(row) => (row.id === highlightedTransferId ? 'search-highlight-row' : '')}
+              expandable={{
+                expandedRowRender: expandedTransferRowRender,
+                expandedRowKeys: expandedTransferRowKeys,
+                onExpandedRowsChange: (keys) => setExpandedTransferRowKeys(keys.map((key) => String(key)))
+              }}
               columns={transferRequestColumns}
             />
           </Card>
@@ -1532,120 +1633,143 @@ export function TransfersPage() {
         open={requestCreateOpen}
         title="Create Internal Demand Request"
         footer={null}
-        width={860}
+        width={1180}
+        className="transfer-request-modal"
         onCancel={() => setRequestCreateOpen(false)}
-        destroyOnClose={false}
+        destroyOnHidden={false}
       >
         <Form form={form} layout="vertical" onFinish={createRequest}>
           {requestFormFeedback ? (
             <Alert style={{ marginBottom: 12 }} type={requestFormFeedback.type} showIcon message={requestFormFeedback.message} />
           ) : null}
-
-          <Form.Item name="fromShopId" label="Requesting Shop" rules={[{ required: true }]}>
-            <Select showSearch optionFilterProp="label" options={requestingShopOptions} disabled />
-          </Form.Item>
-          <Form.Item name="toShopId" label="Supplying Shop" rules={[{ required: true }]}>
-            <Select
-              showSearch
-              optionFilterProp="label"
-              options={requestingShopOptions.filter((shop) => shop.value !== form.getFieldValue('fromShopId'))}
+          {!selectedShopSupportsTransfers ? (
+            <Alert
+              style={{ marginBottom: 12 }}
+              type="warning"
+              showIcon
+              message={`${selectedShopRecord?.code ?? 'This shop'} is excluded from inter-shop transfers in Shop Setup.`}
             />
-          </Form.Item>
+          ) : null}
 
-          <Form.Item name="notes" label="Request Notes">
-            <Input.TextArea rows={3} />
-          </Form.Item>
-
-          <Card size="small" title="Demand Items">
-            <Form form={itemForm} layout="vertical">
-              <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
+          <div className="transfer-request-layout">
+            <Card size="small" title="Request Details" className="transfer-request-panel transfer-request-panel--accent">
+              <Form.Item name="fromShopId" label="Requesting Shop" rules={[{ required: true }]}>
+                <Select showSearch optionFilterProp="label" options={requestingShopOptions} disabled />
+              </Form.Item>
+              <Form.Item name="toShopId" label="Supplying Shop" rules={[{ required: true }]}>
                 <Select
                   showSearch
-                  placeholder="Search Main Store / supplying shop part..."
-                  optionRender={renderDemandablePartOption}
-                  filterOption={(input, option) =>
-                    matchesOptionSearch(option as { searchText?: string; data?: { searchText?: string } } | undefined, input)
-                  }
-                  options={demandablePartOptions}
-                  popupClassName="transfer-part-select-dropdown"
-                  popupMatchSelectWidth={620}
+                  optionFilterProp="label"
+                  options={requestingShopOptions.filter((shop) => shop.value !== form.getFieldValue('fromShopId') && !shop.disabled)}
+                  disabled={!selectedShopSupportsTransfers || transferEnabledSupplyingShops.length === 0}
                 />
               </Form.Item>
-              {selectedDemandPart ? (
-                <div className="transfer-part-selected-card">
-                  <div className="transfer-part-selected-card__title">
-                    <Typography.Text strong>{selectedDemandPart.code}</Typography.Text>
-                    <Typography.Text>{selectedDemandPart.name}</Typography.Text>
+
+              <Form.Item name="notes" label="Request Notes" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
+                <Input.TextArea rows={6} />
+              </Form.Item>
+            </Card>
+
+            <Card size="small" title="Add Demand Item" className="transfer-request-panel">
+              <Form form={itemForm} layout="vertical">
+                <Form.Item name="partId" label="Part" rules={[{ required: true }]}>
+                  <Select
+                    showSearch
+                    placeholder="Search Main Store / supplying shop part..."
+                    optionRender={renderDemandablePartOption}
+                    filterOption={(input, option) =>
+                      matchesOptionSearch(option as { searchText?: string; data?: { searchText?: string } } | undefined, input)
+                    }
+                    options={demandablePartOptions}
+                    popupClassName="transfer-part-select-dropdown"
+                    popupMatchSelectWidth={620}
+                    disabled={!selectedShopSupportsTransfers || !selectedSupplyingShopId}
+                  />
+                </Form.Item>
+                {selectedDemandPart ? (
+                  <div className="transfer-part-selected-card">
+                    <div className="transfer-part-selected-card__title">
+                      <Typography.Text strong>{selectedDemandPart.code}</Typography.Text>
+                      <Typography.Text>{selectedDemandPart.name}</Typography.Text>
+                    </div>
+                    <Space wrap size={8}>
+                      <Tag color="green">Supply Available {Number(selectedDemandPart.availableQuantity ?? 0)}</Tag>
+                      <Tag color="blue">Your Shop Available {selectedShopStockByCode[selectedDemandPart.code] ?? 0}</Tag>
+                    </Space>
                   </div>
-                  <Space wrap size={8}>
-                    <Tag color="green">Supply Available {Number(selectedDemandPart.availableQuantity ?? 0)}</Tag>
-                    <Tag color="blue">Your Shop Available {selectedShopStockByCode[selectedDemandPart.code] ?? 0}</Tag>
-                  </Space>
-                </div>
-              ) : null}
-              <Form.Item name="quantityRequested" label="Demand Qty" rules={[{ required: true }]}>
-                <InputNumber min={1} style={{ width: '100%' }} />
-              </Form.Item>
-              <Form.Item name="notes" label="Item Notes">
-                <Input />
-              </Form.Item>
-              <Button onClick={addItem} block>
-                Add Demand Item
+                ) : null}
+                <Form.Item name="quantityRequested" label="Demand Qty" rules={[{ required: true }]}>
+                  <InputNumber min={1} style={{ width: '100%' }} />
+                </Form.Item>
+                <Form.Item name="notes" label="Item Notes" getValueFromEvent={(event) => toUppercaseValue(event?.target?.value)}>
+                  <Input />
+                </Form.Item>
+                <Button onClick={addItem} block>
+                  Add Demand Item
+                </Button>
+              </Form>
+            </Card>
+          </div>
+
+          <Card size="small" title="Demand Draft Items" className="transfer-request-panel transfer-request-items">
+            <Table
+              size="small"
+              rowKey={(row) => row.partId}
+              pagination={false}
+              dataSource={items}
+              columns={[
+                {
+                  title: 'Part',
+                  render: (_, row) => {
+                    const part = demandablePartById[row.partId];
+                    return part ? `${part.code} - ${part.name}` : row.partId;
+                  }
+                },
+                {
+                  title: 'Current @ Your Shop',
+                  render: (_, row) => {
+                    const part = demandablePartById[row.partId];
+                    if (!part) return '-';
+                    return selectedShopStockByCode[part.code] ?? 0;
+                  }
+                },
+                {
+                  title: 'Available @ Supply',
+                  render: (_, row) => {
+                    const part = demandablePartById[row.partId];
+                    if (!part) return '-';
+                    return Number(part.availableQuantity ?? 0);
+                  }
+                },
+                { title: 'Qty', dataIndex: 'quantityRequested' },
+                {
+                  title: 'Action',
+                  render: (_, row) => (
+                    <Button danger onClick={() => setItems((prev) => prev.filter((item) => item.partId !== row.partId))}>
+                      Remove
+                    </Button>
+                  )
+                }
+              ]}
+            />
+
+            <div className="transfer-request-submit">
+              <Typography.Text type="secondary">
+                Keep request notes on the left, add parts on the right, then submit once the draft list is complete.
+              </Typography.Text>
+              <Button htmlType="submit" type="primary">
+                Create Request
               </Button>
-            </Form>
+            </div>
           </Card>
-
-          <Table
-            style={{ marginTop: 12 }}
-            size="small"
-            rowKey={(row) => row.partId}
-            pagination={false}
-            dataSource={items}
-            columns={[
-              {
-                title: 'Part',
-                render: (_, row) => {
-                  const part = demandablePartById[row.partId];
-                  return part ? `${part.code} - ${part.name}` : row.partId;
-                }
-              },
-              {
-                title: 'Current @ Your Shop',
-                render: (_, row) => {
-                  const part = demandablePartById[row.partId];
-                  if (!part) return '-';
-                  return selectedShopStockByCode[part.code] ?? 0;
-                }
-              },
-              {
-                title: 'Available @ Supply',
-                render: (_, row) => {
-                  const part = demandablePartById[row.partId];
-                  if (!part) return '-';
-                  return Number(part.availableQuantity ?? 0);
-                }
-              },
-              { title: 'Qty', dataIndex: 'quantityRequested' },
-              {
-                title: 'Action',
-                render: (_, row) => (
-                  <Button danger onClick={() => setItems((prev) => prev.filter((item) => item.partId !== row.partId))}>
-                    Remove
-                  </Button>
-                )
-              }
-            ]}
-          />
-
-          <Button style={{ marginTop: 12 }} htmlType="submit" type="primary" block>
-            Create Request
-          </Button>
         </Form>
       </Modal>
 
       <Modal
         open={reviewModalOpen}
         title={reviewTarget ? `Approve Transfer ${reviewTarget.requestNo}` : 'Approve Transfer'}
+        width={1040}
+        className="transfer-action-modal"
         okText="Approve"
         confirmLoading={reviewSubmitting}
         onOk={submitApproveRequest}
@@ -1662,7 +1786,7 @@ export function TransfersPage() {
             {reviewModalFeedback ? (
               <Alert style={{ marginBottom: 12 }} type={reviewModalFeedback.type} showIcon message={reviewModalFeedback.message} />
             ) : null}
-            <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            <Typography.Paragraph type="secondary" className="transfer-action-note">
               Available qty is from current supplying shop inventory. You can approve any quantity up to requested qty.
             </Typography.Paragraph>
             <Table
@@ -1706,8 +1830,8 @@ export function TransfersPage() {
               rows={3}
               value={reviewNotes}
               placeholder="Approval notes"
-              onChange={(event) => setReviewNotes(event.target.value)}
-              style={{ marginTop: 12 }}
+              onChange={(event) => setReviewNotes(toUppercaseValue(event.target.value))}
+              className="transfer-action-notes"
             />
           </>
         ) : null}
@@ -1716,6 +1840,8 @@ export function TransfersPage() {
       <Modal
         open={dispatchModalOpen}
         title={dispatchTarget ? `Dispatch Transfer ${dispatchTarget.requestNo}` : 'Dispatch Transfer'}
+        width={1040}
+        className="transfer-action-modal"
         okText="Dispatch"
         confirmLoading={dispatchSubmitting}
         onOk={submitDispatchRequest}
@@ -1732,7 +1858,7 @@ export function TransfersPage() {
             {dispatchModalFeedback ? (
               <Alert style={{ marginBottom: 12 }} type={dispatchModalFeedback.type} showIcon message={dispatchModalFeedback.message} />
             ) : null}
-            <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
+            <Typography.Paragraph type="secondary" className="transfer-action-note">
               Dispatch any quantity up to approved pending qty and current stock availability.
             </Typography.Paragraph>
             <Table
@@ -1783,8 +1909,8 @@ export function TransfersPage() {
               rows={3}
               value={dispatchNotes}
               placeholder="Dispatch notes"
-              onChange={(event) => setDispatchNotes(event.target.value)}
-              style={{ marginTop: 12 }}
+              onChange={(event) => setDispatchNotes(toUppercaseValue(event.target.value))}
+              className="transfer-action-notes"
             />
           </>
         ) : null}
@@ -1921,7 +2047,7 @@ export function TransfersPage() {
               rows={3}
               value={receiveNotes}
               placeholder="Receiving notes, shortage notes, or return notes"
-              onChange={(event) => setReceiveNotes(event.target.value)}
+              onChange={(event) => setReceiveNotes(toUppercaseValue(event.target.value))}
               className="transfer-receive-modal__notes"
             />
             <Checkbox
@@ -2033,7 +2159,7 @@ export function TransfersPage() {
               rows={3}
               value={verifyReturnNotes}
               placeholder="Supplier verification notes"
-              onChange={(event) => setVerifyReturnNotes(event.target.value)}
+              onChange={(event) => setVerifyReturnNotes(toUppercaseValue(event.target.value))}
               className="transfer-receive-modal__notes"
             />
             <Checkbox

@@ -1,7 +1,9 @@
 import {
+  ApprovalRequestType,
   FinancialDirection,
   FinancialSource,
   InventoryTxnType,
+  PartVendorType,
   Prisma,
   PrismaClient,
   PurchaseCancellationRequestStatus,
@@ -20,9 +22,16 @@ import { assertShopAccess, authRequired, requirePermission } from '../../middlew
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
+import { hasApprovalAccess } from '../../utils/control-suite.js';
 import { HttpError } from '../../utils/errors.js';
-import { createFinancialEntry } from '../../utils/financial.js';
+import {
+  buildInventoryAssetPostingSplit,
+  buildPurchaseExpensePostingSplit,
+  createBalancedFinancialEntries
+} from '../../utils/financial.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
+import { resolvePurchaseSlab } from '../../utils/purchase-slabs.js';
 import { calculatePurchaseSettlement, computePurchasePaymentStatus } from '../../utils/purchase-settlement.js';
 import {
   buildBrandProfile,
@@ -48,10 +57,48 @@ const purchaseDraftSchema = z.object({
     .min(1, 'At least one product line is required')
 });
 
-const purchaseSubmitSchema = z.object({
-  ahlOrderNo: z.string().min(1).max(80),
-  paymentMethod: z.enum(['CASH', 'BANK_TRANSFER', 'CHEQUE', 'CARD', 'ONLINE', 'CREDIT'])
+const lowStockPlanQuerySchema = z.object({
+  shopId: z.string().uuid()
 });
+
+const purchasePartOverlapQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  partId: z.string().uuid(),
+  excludeOrderId: z.string().uuid().optional()
+});
+
+const lowStockOrderCreateSchema = z.object({
+  shopId: z.string().uuid(),
+  atlasSupplierId: z.string().uuid().optional(),
+  items: z
+    .array(
+      z.object({
+        partId: z.string().uuid(),
+        quantity: z.coerce.number().int().min(1),
+        reviewed: z.boolean()
+      })
+    )
+    .min(1, 'At least one low stock line is required')
+});
+
+const PURCHASE_SUBMIT_PAYER_ACCOUNT_CODES = ['MMM', 'MHM', 'CASH_ADMIN', 'CASH'] as const;
+
+const purchaseSubmitSchema = z
+  .object({
+    ahlOrderNo: z.string().min(1).max(80),
+    paymentMethod: z.enum(['CASH', 'BANK_TRANSFER', 'CHEQUE', 'CARD', 'ONLINE', 'CREDIT']),
+    paidAmount: z.coerce.number().min(0).default(0),
+    payerAccountCode: z.enum(PURCHASE_SUBMIT_PAYER_ACCOUNT_CODES).optional()
+  })
+  .superRefine((value, ctx) => {
+    if (Number(value.paidAmount ?? 0) > 0 && !value.payerAccountCode) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['payerAccountCode'],
+        message: 'Select the payment gateway / treasury source for the amount paid now.'
+      });
+    }
+  });
 
 const draftOrderItemSchema = z.object({
   partId: z.string().uuid(),
@@ -63,6 +110,13 @@ const draftOrderItemUpdateSchema = z.object({
   quantity: z.coerce.number().int().min(1),
   unitCost: z.coerce.number().positive()
 });
+
+const PURCHASE_OVERLAP_STATUSES = [
+  PurchaseOrderStatus.DRAFT,
+  PurchaseOrderStatus.SUBMITTED,
+  PurchaseOrderStatus.ORDERED,
+  PurchaseOrderStatus.PARTIALLY_RECEIVED
+] as const;
 
 const receiveSchema = z.object({
   doNo: z.string().trim().min(1).max(80),
@@ -159,6 +213,138 @@ type PurchaseOrderWithRelations = Prisma.PurchaseOrderGetPayload<{
   };
 }>;
 
+type PurchaseOrderRegisterRowPayload = Prisma.PurchaseOrderGetPayload<{
+  select: {
+    id: true;
+    orderNo: true;
+    orderDate: true;
+    status: true;
+    ahlOrderNo: true;
+    totalAmount: true;
+    returnedAmount: true;
+    prepaymentAmount: true;
+    paymentStatus: true;
+    supplier: {
+      select: {
+        code: true;
+        name: true;
+      };
+    };
+    items: {
+      select: {
+        quantity: true;
+        receivedQty: true;
+        returnedQty: true;
+      };
+    };
+    deliveries: {
+      select: {
+        doNo: true;
+        receivedAt: true;
+      };
+    };
+    _count: {
+      select: {
+        deliveries: true;
+      };
+    };
+  };
+}>;
+
+type PurchaseDraftItemInput = {
+  partId: string;
+  quantity: number;
+  unitCost: number;
+};
+
+async function createDraftPurchaseOrder(
+  tx: Prisma.TransactionClient,
+  input: {
+    shopId: string;
+    supplierId: string;
+    notes?: string | null;
+    createdById?: string;
+    items: PurchaseDraftItemInput[];
+  }
+): Promise<PurchaseOrderWithRelations> {
+  const totalAmount = input.items.reduce((sum, item) => sum + item.quantity * item.unitCost, 0);
+  const latest = await tx.purchaseOrder.findFirst({
+    where: { orderNo: { startsWith: 'PO-' } },
+    select: { orderNo: true },
+    orderBy: { orderNo: 'desc' }
+  });
+
+  let created: PurchaseOrderWithRelations | null = null;
+
+  for (let attempt = 0; attempt < MAX_CODE_RETRIES; attempt += 1) {
+    const orderNo = nextCodeFromLatest('PO', latest?.orderNo, attempt);
+    try {
+      created = await tx.purchaseOrder.create({
+        data: {
+          shopId: input.shopId,
+          supplierId: input.supplierId,
+          orderNo,
+          status: PurchaseOrderStatus.DRAFT,
+          notes: input.notes ?? undefined,
+          totalAmount,
+          createdById: input.createdById,
+          items: {
+            create: input.items.map((item) => ({
+              partId: item.partId,
+              quantity: item.quantity,
+              unitCost: item.unitCost,
+              lineTotal: item.quantity * item.unitCost,
+              receivedQty: 0
+            }))
+          }
+        },
+        include: {
+          supplier: true,
+          submittedBy: { select: { id: true, fullName: true, username: true } },
+          items: { include: { part: true } },
+          deliveries: { include: { receivedBy: true, items: true } }
+        }
+      });
+      break;
+    } catch (error) {
+      if (isOrderNoUniqueError(error) && attempt < MAX_CODE_RETRIES - 1) {
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (!created) {
+    throw new HttpError(500, 'Failed to generate purchase order number. Please retry.');
+  }
+
+  await audit(tx, {
+    shopId: input.shopId,
+    userId: input.createdById,
+    action: 'CREATE',
+    entity: 'PurchaseOrder',
+    entityId: created.id,
+    details: {
+      orderNo: created.orderNo,
+      stage: 'DRAFT',
+      supplierCode: created.supplier.code,
+      supplierName: created.supplier.name,
+      totalAmount: Number(created.totalAmount ?? 0),
+      lineCount: created.items.length,
+      notes: created.notes ?? null,
+      lines: created.items.map((item) => ({
+        partCode: item.part.code,
+        partName: item.part.name,
+        quantity: item.quantity,
+        unitCost: Number(item.unitCost ?? 0),
+        lineTotal: Number(item.lineTotal ?? 0)
+      }))
+    }
+  });
+
+  return created;
+}
+
 function isOrderNoUniqueError(error: unknown): boolean {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
     return false;
@@ -230,6 +416,131 @@ function computeOrderQuantities(order: {
     deliveryCount: order.deliveries.length,
     lastDoNo: sortedDeliveries[0]?.doNo ?? null
   };
+}
+
+function computeRegisterOrderQuantities(order: {
+  items: Array<{ quantity: number; receivedQty: number; returnedQty?: number }>;
+  deliveries: Array<{ doNo: string; receivedAt: Date }>;
+  _count: { deliveries: number };
+}) {
+  const quantities = computeOrderQuantities({
+    items: order.items,
+    deliveries: order.deliveries
+  });
+
+  return {
+    ...quantities,
+    deliveryCount: order._count.deliveries
+  };
+}
+
+const ATLAS_HONDA_ORDERING_CODES = ['105234', '105948'] as const;
+const MARKET_SUPPLIER_CODE = 'MARKET';
+
+function purchaseExpenseHeadLabel(accountHeadCode: string) {
+  return accountHeadCode === 'WORKSHOP_CONSUMABLES' ? 'Workshop consumables' : 'Parts procurement';
+}
+
+function inventoryAssetHeadLabel(accountHeadCode: string) {
+  switch (accountHeadCode) {
+    case 'TYRES_STOCK':
+      return 'Tyres inventory';
+    case 'TUBES_STOCK':
+      return 'Tubes inventory';
+    case 'OIL_STOCK':
+      return 'Oil inventory';
+    case 'PARTS_STOCK':
+    default:
+      return 'Parts inventory';
+  }
+}
+
+function buildPurchasePostingLines(
+  items: Array<{
+    amount: number | Prisma.Decimal | string;
+    part?: {
+      code?: string | null;
+      name?: string | null;
+      category?: {
+        name?: string | null;
+      } | null;
+    } | null;
+  }>
+) {
+  return items.map((item) => ({
+    amount: item.amount,
+    categoryName: item.part?.category?.name ?? null,
+    partCode: item.part?.code ?? null,
+    partName: item.part?.name ?? null
+  }));
+}
+
+function buildPurchaseExpenseEntries(
+  input: {
+    shopId: string;
+    sourceRefId: string;
+    lines: ReturnType<typeof buildPurchasePostingLines>;
+    direction: FinancialDirection;
+    descriptionSuffix: string;
+    createdById?: string;
+  }
+) {
+  const entries = buildPurchaseExpensePostingSplit(input.lines);
+  return entries.map((entry) => ({
+    shopId: input.shopId,
+    accountHeadCode: entry.accountHeadCode,
+    source: FinancialSource.PURCHASE,
+    sourceRefId: input.sourceRefId,
+    description: `${purchaseExpenseHeadLabel(entry.accountHeadCode)} ${input.descriptionSuffix}`,
+    direction: input.direction,
+    amount: entry.amount,
+    createdById: input.createdById
+  }));
+}
+
+function buildInventoryAssetEntries(
+  input: {
+    shopId: string;
+    sourceRefId: string;
+    lines: ReturnType<typeof buildPurchasePostingLines>;
+    direction: FinancialDirection;
+    descriptionSuffix: string;
+    createdById?: string;
+  }
+) {
+  const entries = buildInventoryAssetPostingSplit(input.lines);
+  return entries.map((entry) => ({
+    shopId: input.shopId,
+    accountHeadCode: entry.accountHeadCode,
+    source: FinancialSource.PURCHASE,
+    sourceRefId: input.sourceRefId,
+    description: `${inventoryAssetHeadLabel(entry.accountHeadCode)} ${input.descriptionSuffix}`,
+    direction: input.direction,
+    amount: entry.amount,
+    createdById: input.createdById
+  }));
+}
+
+function getMinimumLowStockOrderQty(reorderLevel: number): number {
+  return Math.max(1, Number(reorderLevel || 0));
+}
+
+function resolveLowStockOrderUnitCost(
+  part: {
+    purchasePrice: Prisma.Decimal | number;
+    purchaseSlabs?: Array<{ minQty: number; unitCost: Prisma.Decimal | number; mrp?: Prisma.Decimal | number | null }>;
+  },
+  quantity: number
+): number {
+  const slab = resolvePurchaseSlab(
+    (part.purchaseSlabs ?? []).map((row) => ({
+      minQty: Number(row.minQty),
+      unitCost: Number(row.unitCost),
+      mrp: row.mrp == null ? null : Number(row.mrp)
+    })),
+    quantity
+  );
+  return Number(slab?.unitCost ?? part.purchasePrice ?? 0);
 }
 
 function buildSupplierPaymentVoucherWhere(
@@ -464,7 +775,19 @@ async function assertPurchaseOrderCancelable(
     where: { id: purchaseOrderId },
     include: {
       supplier: true,
-      items: true,
+      items: {
+        include: {
+          part: {
+            include: {
+              category: {
+                select: {
+                  name: true
+                }
+              }
+            }
+          }
+        }
+      },
       deliveries: true
     }
   });
@@ -677,7 +1000,483 @@ function buildRegisterCsv(rows: Array<Record<string, unknown>>): string {
   return `\uFEFF${lines.join('\n')}\n`;
 }
 
-function renderRegisterPrintPage(shopName: string, rows: Array<Record<string, unknown>>) {
+interface PurchasePrintBrandProfile {
+  title: string;
+  subtitle: string | null;
+  footerLines: string[];
+  logoDataUrl: string | null;
+}
+
+interface PurchasePrintSummaryCard {
+  label: string;
+  value: string;
+  tone?: 'default' | 'success' | 'warning' | 'muted';
+}
+
+function buildPurchasePrintBrandProfile(
+  shop:
+    | {
+        code?: string | null;
+        name: string;
+        receiptHeaderTitle?: string | null;
+        receiptHeaderSubtitle?: string | null;
+        receiptFooterLine1?: string | null;
+        receiptFooterLine2?: string | null;
+        receiptFooterLine3?: string | null;
+        printLogoDataUrl?: string | null;
+      }
+    | null,
+  fallbackName: string
+): PurchasePrintBrandProfile {
+  const brand = buildBrandProfile(
+    shop ?? {
+      name: fallbackName
+    }
+  );
+
+  return {
+    title: brand.name,
+    subtitle: brand.subtitle?.trim() || fallbackName,
+    footerLines: brand.footerLines ?? ['Powered by Business ERP'],
+    logoDataUrl: shop?.printLogoDataUrl?.trim() || null
+  };
+}
+
+function renderPurchaseSummaryCards(cards: PurchasePrintSummaryCard[]): string {
+  if (!cards.length) {
+    return '';
+  }
+
+  return `
+    <section class="purchase-print-summary-grid">
+      ${cards
+        .map(
+          (card) => `
+            <article class="purchase-print-summary-card purchase-print-summary-card--${card.tone ?? 'default'}">
+              <span>${escapeHtml(card.label)}</span>
+              <strong>${escapeHtml(card.value)}</strong>
+            </article>
+          `
+        )
+        .join('')}
+    </section>
+  `;
+}
+
+function renderPurchasePanel(title: string, bodyHtml: string): string {
+  return `
+    <section class="purchase-print-panel">
+      <div class="purchase-print-panel__title">${escapeHtml(title)}</div>
+      <div class="purchase-print-panel__body">
+        ${bodyHtml}
+      </div>
+    </section>
+  `;
+}
+
+function renderPurchaseMetaTable(
+  rows: Array<
+    Array<{
+      label: string;
+      value: string;
+      numeric?: boolean;
+      colSpan?: number;
+    }>
+  >
+): string {
+  return `
+    <table class="purchase-print-meta-table">
+      <tbody>
+        ${rows
+          .map(
+            (row) => `
+              <tr>
+                ${row
+                  .map((cell) => {
+                    const colSpan = Math.max(cell.colSpan ?? 1, 1);
+                    return `
+                      <th>${escapeHtml(cell.label)}</th>
+                      <td class="${cell.numeric ? 'num' : ''}" colspan="${colSpan}">${escapeHtml(cell.value)}</td>
+                    `;
+                  })
+                  .join('')}
+              </tr>
+            `
+          )
+          .join('')}
+      </tbody>
+    </table>
+  `;
+}
+
+function renderPurchasePrintDocument(options: {
+  documentTitle: string;
+  documentRef?: string | null;
+  pageSize?: 'A4 portrait' | 'A4 landscape';
+  brand: PurchasePrintBrandProfile;
+  statusHtml?: string;
+  watermarkHtml?: string;
+  summaryCards?: PurchasePrintSummaryCard[];
+  bodyHtml: string;
+}): string {
+  const printedAt = dayjs().format('DD MMM YYYY, hh:mm A');
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${escapeHtml(options.documentTitle)}${options.documentRef ? ` ${escapeHtml(options.documentRef)}` : ''}</title>
+    <style>
+      @page { size: ${options.pageSize ?? 'A4 portrait'}; margin: 10mm; }
+      body {
+        font-family: "Segoe UI", Arial, sans-serif;
+        margin: 0;
+        color: #0f172a;
+        background: #ffffff;
+      }
+      .purchase-print-sheet {
+        position: relative;
+        isolation: isolate;
+        display: grid;
+        gap: 12px;
+      }
+      .purchase-print-watermark {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        pointer-events: none;
+        z-index: 0;
+      }
+      .purchase-print-watermark span {
+        transform: rotate(-24deg);
+        font-size: 82px;
+        font-weight: 800;
+        letter-spacing: 6px;
+        opacity: 0.08;
+        color: #cf1322;
+        border: 5px solid rgba(207, 19, 34, 0.18);
+        padding: 12px 20px;
+        border-radius: 18px;
+      }
+      .purchase-print-sheet > * {
+        position: relative;
+        z-index: 1;
+      }
+      .purchase-print-status {
+        margin: 0;
+        padding: 10px 12px;
+        border-radius: 12px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .purchase-print-status--warning {
+        background: #fff7e6;
+        border: 1px solid #ffd591;
+        color: #ad6800;
+      }
+      .purchase-print-status--muted {
+        background: #fafafa;
+        border: 1px solid #d9d9d9;
+        color: #595959;
+      }
+      .purchase-print-hero {
+        border: 1px solid #dbe5e1;
+        border-radius: 18px;
+        background: linear-gradient(180deg, #f7fffd 0%, #ffffff 82%);
+        padding: 16px 18px;
+      }
+      .purchase-print-hero__topline {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 10px;
+      }
+      .purchase-print-hero__eyebrow {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: #0f766e;
+      }
+      .purchase-print-hero__badge {
+        padding: 6px 11px;
+        border-radius: 999px;
+        border: 1px solid #a7f3d0;
+        background: #ecfdf5;
+        color: #065f46;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .purchase-print-hero__main {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 16px;
+        align-items: end;
+      }
+      .purchase-print-hero__brand {
+        display: flex;
+        gap: 14px;
+        align-items: center;
+      }
+      .purchase-print-hero__logo {
+        max-height: 58px;
+        max-width: 190px;
+        object-fit: contain;
+        display: block;
+      }
+      .purchase-print-hero__brand-copy {
+        display: grid;
+        gap: 4px;
+      }
+      .purchase-print-hero__shop {
+        color: #0f766e;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+      }
+      .purchase-print-hero h1 {
+        margin: 0;
+        font-size: 26px;
+        line-height: 1.12;
+        color: #0f172a;
+      }
+      .purchase-print-hero p {
+        margin: 0;
+        color: #64748b;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .purchase-print-hero__print-meta {
+        text-align: right;
+        display: grid;
+        gap: 4px;
+      }
+      .purchase-print-hero__print-label {
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: #64748b;
+      }
+      .purchase-print-hero__print-value {
+        font-size: 13px;
+        font-weight: 700;
+        color: #0f172a;
+      }
+      .purchase-print-summary-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .purchase-print-summary-card {
+        padding: 10px 12px;
+        border: 1px solid #dbe5e1;
+        border-radius: 12px;
+        background: #ffffff;
+      }
+      .purchase-print-summary-card span {
+        display: block;
+        color: #64748b;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .purchase-print-summary-card strong {
+        display: block;
+        margin-top: 5px;
+        color: #0f172a;
+        font-size: 17px;
+        line-height: 1.2;
+      }
+      .purchase-print-summary-card--success {
+        background: #f0fdf4;
+        border-color: #bbf7d0;
+      }
+      .purchase-print-summary-card--warning {
+        background: #fff7ed;
+        border-color: #fed7aa;
+      }
+      .purchase-print-summary-card--muted {
+        background: #f8fafc;
+        border-color: #e2e8f0;
+      }
+      .purchase-print-panels {
+        display: grid;
+        gap: 12px;
+      }
+      .purchase-print-panel {
+        border: 1px solid #dbe5e1;
+        border-radius: 14px;
+        background: #ffffff;
+        overflow: hidden;
+        page-break-inside: avoid;
+      }
+      .purchase-print-panel__title {
+        padding: 10px 14px;
+        border-bottom: 1px solid #e2e8f0;
+        background: #f8fafc;
+        color: #0f766e;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+      .purchase-print-panel__body {
+        padding: 12px 14px;
+      }
+      .purchase-print-panel-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+      }
+      .purchase-print-meta-table,
+      .purchase-print-data-table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      .purchase-print-meta-table th,
+      .purchase-print-meta-table td {
+        border: 1px solid #e2e8f0;
+        padding: 8px 9px;
+        font-size: 12px;
+        vertical-align: top;
+      }
+      .purchase-print-meta-table th {
+        width: 140px;
+        background: #f8fafc;
+        text-align: left;
+        color: #475569;
+      }
+      .purchase-print-data-table th,
+      .purchase-print-data-table td {
+        border: 1px solid #e2e8f0;
+        padding: 8px 9px;
+        font-size: 11px;
+        vertical-align: top;
+      }
+      .purchase-print-data-table thead th {
+        background: #f0fdfa;
+        color: #115e59;
+        text-align: left;
+      }
+      .purchase-print-data-table tbody tr:nth-child(even) td {
+        background: #fafcfb;
+      }
+      .purchase-print-data-table tfoot td {
+        background: #f8fafc;
+        font-weight: 700;
+      }
+      .purchase-print-signature-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 28px;
+        margin-top: 18px;
+      }
+      .purchase-print-signature-box {
+        border-top: 1px solid #334155;
+        padding-top: 7px;
+        font-size: 12px;
+        color: #334155;
+      }
+      .purchase-print-footer {
+        display: grid;
+        gap: 4px;
+        color: #64748b;
+        font-size: 11px;
+        text-align: center;
+      }
+      .num {
+        text-align: right;
+      }
+      @media print {
+        .purchase-print-summary-grid {
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="purchase-print-sheet">
+      ${options.watermarkHtml ?? ''}
+      ${options.statusHtml ?? ''}
+      <section class="purchase-print-hero">
+        <div class="purchase-print-hero__topline">
+          <div class="purchase-print-hero__eyebrow">Business ERP Purchases</div>
+          ${options.documentRef ? `<div class="purchase-print-hero__badge">${escapeHtml(options.documentRef)}</div>` : ''}
+        </div>
+        <div class="purchase-print-hero__main">
+          <div class="purchase-print-hero__brand">
+            ${options.brand.logoDataUrl ? `<img class="purchase-print-hero__logo" src="${options.brand.logoDataUrl}" alt="Shop logo" />` : ''}
+            <div class="purchase-print-hero__brand-copy">
+              <div class="purchase-print-hero__shop">${escapeHtml(options.brand.title)}</div>
+              <h1>${escapeHtml(options.documentTitle)}</h1>
+              <p>${escapeHtml(options.brand.subtitle ?? '')}</p>
+            </div>
+          </div>
+          <div class="purchase-print-hero__print-meta">
+            <span class="purchase-print-hero__print-label">Printed</span>
+            <span class="purchase-print-hero__print-value">${escapeHtml(printedAt)}</span>
+          </div>
+        </div>
+      </section>
+      ${renderPurchaseSummaryCards(options.summaryCards ?? [])}
+      <div class="purchase-print-panels">
+        ${options.bodyHtml}
+      </div>
+      <footer class="purchase-print-footer">
+        ${options.brand.footerLines.map((line) => `<div>${escapeHtml(line)}</div>`).join('')}
+      </footer>
+    </div>
+    <script>
+      window.addEventListener('load', function () {
+        setTimeout(function () { window.print(); }, 180);
+      });
+    </script>
+  </body>
+</html>`;
+}
+
+function renderRegisterPrintPage(
+  brand: PurchasePrintBrandProfile,
+  rows: Array<Record<string, unknown>>,
+  rangeLabel?: string
+) {
+  const totals = rows.reduce<{
+    amount: number;
+    returnedAmount: number;
+    netAmount: number;
+    prepayment: number;
+    supplierCreditAmount: number;
+    pendingQty: number;
+    deliveries: number;
+  }>(
+    (summary, row) => ({
+      amount: summary.amount + Number(row.amount ?? 0),
+      returnedAmount: summary.returnedAmount + Number(row.returnedAmount ?? 0),
+      netAmount: summary.netAmount + Number(row.netAmount ?? 0),
+      prepayment: summary.prepayment + Number(row.prepayment ?? 0),
+      supplierCreditAmount: summary.supplierCreditAmount + Number(row.supplierCreditAmount ?? 0),
+      pendingQty: summary.pendingQty + Number(row.pendingQty ?? 0),
+      deliveries: summary.deliveries + Number(row.deliveries ?? 0)
+    }),
+    {
+      amount: 0,
+      returnedAmount: 0,
+      netAmount: 0,
+      prepayment: 0,
+      supplierCreditAmount: 0,
+      pendingQty: 0,
+      deliveries: 0
+    }
+  );
+
   const bodyRows = rows
     .map(
       (row) => `
@@ -705,64 +1504,63 @@ function renderRegisterPrintPage(shopName: string, rows: Array<Record<string, un
     )
     .join('');
 
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Purchase Register</title>
-    <style>
-      @page { size: A4 landscape; margin: 10mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 100%; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
-      .title { font-size: 20px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      table { width: 100%; border-collapse: collapse; }
-      th, td { border: 1px solid #ddd; padding: 6px; font-size: 11px; }
-      th { background: #f7f7f7; text-align: left; }
-      .num { text-align: right; }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">
-      <div class="head">
-        <h1 class="title">Purchase Register</h1>
-        <div class="muted">${shopName} | Printed ${dayjs().format('YYYY-MM-DD HH:mm')}</div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Invoice</th>
-            <th>Date</th>
-            <th>Status</th>
-            <th>AHL</th>
-            <th>Supplier</th>
-            <th>Amount</th>
-            <th>Returned</th>
-            <th>Net</th>
-            <th>Paid</th>
-            <th>Supplier Credit</th>
-            <th>Payment Status</th>
-            <th>Ordered</th>
-            <th>Received</th>
-            <th>Returned Qty</th>
-            <th>Returnable</th>
-            <th>Pending</th>
-            <th>Deliveries</th>
-            <th>Last DO</th>
-          </tr>
-        </thead>
-        <tbody>${bodyRows}</tbody>
-      </table>
-    </div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 180);
-      });
-    </script>
-  </body>
-</html>`;
+  return renderPurchasePrintDocument({
+    documentTitle: 'Purchase Register',
+    pageSize: 'A4 landscape',
+    brand,
+    documentRef: rangeLabel || 'REGISTER',
+    summaryCards: [
+      { label: 'Orders', value: String(rows.length) },
+      { label: 'Gross Purchase', value: formatMoney(totals.amount) },
+      { label: 'Net Purchase', value: formatMoney(totals.netAmount), tone: 'success' },
+      { label: 'Paid', value: formatMoney(totals.prepayment) },
+      { label: 'Supplier Credit', value: formatMoney(totals.supplierCreditAmount), tone: 'muted' },
+      { label: 'Pending Qty', value: Number(totals.pendingQty).toFixed(2), tone: 'warning' },
+      { label: 'Returned Amount', value: formatMoney(totals.returnedAmount) },
+      { label: 'Deliveries Logged', value: String(totals.deliveries) }
+    ],
+    bodyHtml: [
+      renderPurchasePanel(
+        'Register Scope',
+        renderPurchaseMetaTable([
+          [
+            { label: 'Range', value: rangeLabel || 'Selected purchase register range' },
+            { label: 'Printed For', value: brand.subtitle ?? brand.title }
+          ]
+        ])
+      ),
+      renderPurchasePanel(
+        'Register Rows',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Invoice</th>
+                <th>Date</th>
+                <th>Status</th>
+                <th>AHL</th>
+                <th>Supplier</th>
+                <th>Amount</th>
+                <th>Returned</th>
+                <th>Net</th>
+                <th>Paid</th>
+                <th>Supplier Credit</th>
+                <th>Payment Status</th>
+                <th>Ordered</th>
+                <th>Received</th>
+                <th>Returned Qty</th>
+                <th>Returnable</th>
+                <th>Pending</th>
+                <th>Deliveries</th>
+                <th>Last DO</th>
+              </tr>
+            </thead>
+            <tbody>${bodyRows || '<tr><td colspan="18">No purchase orders found for the selected filters.</td></tr>'}</tbody>
+          </table>
+        `
+      )
+    ].join('')
+  });
 }
 
 function escapeHtml(value: string | number | null | undefined): string {
@@ -775,7 +1573,7 @@ function escapeHtml(value: string | number | null | undefined): string {
 }
 
 function renderPurchaseOrderPrintPage(
-  shopName: string,
+  brand: PurchasePrintBrandProfile,
   order: PurchaseOrderWithRelations,
   vouchers: Array<{
     transactionNo: string;
@@ -798,19 +1596,19 @@ function renderPurchaseOrderPrintPage(
   const quantities = computeOrderQuantities(order);
   const settlement = calculatePurchaseSettlement(order.totalAmount, order.returnedAmount, order.prepaymentAmount);
   const isCancelled = order.status === PurchaseOrderStatus.CANCELLED;
-  const watermark = isCancelled ? '<div class="watermark"><span>CANCELLED</span></div>' : '';
+  const watermark = isCancelled ? '<div class="purchase-print-watermark"><span>CANCELLED</span></div>' : '';
   const banners = [
     latestCancellation?.status === PurchaseCancellationRequestStatus.REQUESTED
-      ? `<div class="status-banner status-banner--warning">Cancellation request is pending approval for ${escapeHtml(order.orderNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
+      ? `<div class="purchase-print-status purchase-print-status--warning">Cancellation request is pending approval for ${escapeHtml(order.orderNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
       : latestCancellation?.status === PurchaseCancellationRequestStatus.REJECTED
-        ? `<div class="status-banner status-banner--muted">Cancellation request was rejected for ${escapeHtml(order.orderNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
+        ? `<div class="purchase-print-status purchase-print-status--muted">Cancellation request was rejected for ${escapeHtml(order.orderNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
         : null,
     latestReturn?.status === PurchaseReturnRequestStatus.REQUESTED
-      ? `<div class="status-banner status-banner--warning">Supplier return is pending approval for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}. Reason: ${escapeHtml(latestReturn.reason)}</div>`
+      ? `<div class="purchase-print-status purchase-print-status--warning">Supplier return is pending approval for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}. Reason: ${escapeHtml(latestReturn.reason)}</div>`
       : latestReturn?.status === PurchaseReturnRequestStatus.REJECTED
-        ? `<div class="status-banner status-banner--muted">Supplier return request was rejected for ${escapeHtml(order.orderNo)}.${latestReturn.reviewNotes ? ` Review: ${escapeHtml(latestReturn.reviewNotes)}` : ''}</div>`
+        ? `<div class="purchase-print-status purchase-print-status--muted">Supplier return request was rejected for ${escapeHtml(order.orderNo)}.${latestReturn.reviewNotes ? ` Review: ${escapeHtml(latestReturn.reviewNotes)}` : ''}</div>`
         : latestReturn?.status === PurchaseReturnRequestStatus.APPROVED
-          ? `<div class="status-banner status-banner--muted">Latest supplier return was approved for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}.</div>`
+          ? `<div class="purchase-print-status purchase-print-status--muted">Latest supplier return was approved for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}.</div>`
           : null
   ]
     .filter(Boolean)
@@ -863,143 +1661,122 @@ function renderPurchaseOrderPrintPage(
     )
     .join('');
 
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Purchase Order ${escapeHtml(order.orderNo)}</title>
-    <style>
-      @page { size: A4 portrait; margin: 10mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 100%; position: relative; isolation: isolate; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 12px; }
-      .title { font-size: 20px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .meta, .grid { width: 100%; border-collapse: collapse; margin-top: 10px; }
-      .meta td, .meta th, .grid td, .grid th { border: 1px solid #ddd; padding: 6px; font-size: 12px; vertical-align: top; }
-      .meta th, .grid th { background: #f7f7f7; text-align: left; }
-      .num { text-align: right; }
-      .section-title { margin: 14px 0 6px; font-size: 14px; font-weight: 700; }
-      .totals { width: 300px; margin-left: auto; border-collapse: collapse; margin-top: 10px; }
-      .totals td { border: 1px solid #ddd; padding: 6px; font-size: 12px; }
-      .totals .label { background: #f7f7f7; font-weight: 600; }
-      .status-banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; }
-      .status-banner--warning { background: #fff7e6; border: 1px solid #ffd591; color: #ad6800; }
-      .status-banner--muted { background: #fafafa; border: 1px solid #d9d9d9; color: #595959; }
-      .watermark { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 0; }
-      .watermark span { transform: rotate(-24deg); font-size: 82px; font-weight: 800; letter-spacing: 6px; opacity: 0.08; color: #cf1322; border: 5px solid rgba(207, 19, 34, 0.18); padding: 12px 20px; border-radius: 18px; }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">
-      ${watermark}
-      ${banners}
-      <div class="head">
-        <div>
-          <h1 class="title">Purchase Order ${escapeHtml(order.orderNo)}</h1>
-          <div class="muted">${escapeHtml(shopName)}</div>
-        </div>
-        <div class="muted">Printed ${dayjs().format('YYYY-MM-DD HH:mm')}</div>
-      </div>
-
-      <table class="meta">
-        <tr>
-          <th>Status</th>
-          <td>${escapeHtml(order.status)}</td>
-          <th>Order Date</th>
-          <td>${dayjs(order.orderDate).format('YYYY-MM-DD HH:mm')}</td>
-        </tr>
-        <tr>
-          <th>Supplier</th>
-          <td>${escapeHtml(`${order.supplier.code} - ${order.supplier.name}`)}</td>
-          <th>AHL Order No</th>
-          <td>${escapeHtml(order.ahlOrderNo ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Payment Method</th>
-          <td>${escapeHtml(order.paymentMethod ?? '-')}</td>
-          <th>Payment Status</th>
-          <td>${escapeHtml(order.paymentStatus ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Submitted By</th>
-          <td>${escapeHtml(order.submittedBy?.fullName ?? order.submittedBy?.username ?? '-')}</td>
-          <th>Notes</th>
-          <td>${escapeHtml(order.notes ?? '-')}</td>
-        </tr>
-      </table>
-
-      <div class="section-title">Order Lines</div>
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>Part Code</th>
-            <th>Part Name</th>
-            <th>Qty</th>
-            <th>Unit Cost</th>
-            <th>Line Total</th>
-            <th>Received</th>
-            <th>Returned</th>
-            <th>Returnable</th>
-            <th>Pending</th>
-          </tr>
-        </thead>
-        <tbody>${lineRows}</tbody>
-      </table>
-
-      <table class="totals">
-        <tr><td class="label">Order Total</td><td class="num">${settlement.totalAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Returned Amount</td><td class="num">${settlement.returnedAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Net Purchase</td><td class="num">${settlement.netAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Paid So Far</td><td class="num">${settlement.paidAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Outstanding Payable</td><td class="num">${settlement.payableAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Supplier Credit</td><td class="num">${settlement.supplierCreditAmount.toFixed(2)}</td></tr>
-        <tr><td class="label">Ordered Qty</td><td class="num">${Number(quantities.orderedQty).toFixed(2)}</td></tr>
-        <tr><td class="label">Received Qty</td><td class="num">${Number(quantities.receivedQty).toFixed(2)}</td></tr>
-        <tr><td class="label">Returned Qty</td><td class="num">${Number(quantities.returnedQty).toFixed(2)}</td></tr>
-        <tr><td class="label">Returnable Qty</td><td class="num">${Number(quantities.returnableQty).toFixed(2)}</td></tr>
-        <tr><td class="label">Pending Qty</td><td class="num">${Number(quantities.pendingQty).toFixed(2)}</td></tr>
-      </table>
-
-      <div class="section-title">Receiving History</div>
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>DO No</th>
-            <th>Received At</th>
-            <th>Qty</th>
-            <th>Operator</th>
-            <th>Notes</th>
-          </tr>
-        </thead>
-        <tbody>${deliveryRows || '<tr><td colspan="5">No delivery entries yet</td></tr>'}</tbody>
-      </table>
-
-      <div class="section-title">Related Financial Entries</div>
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>Voucher No</th>
-            <th>Date</th>
-            <th>Amount</th>
-            <th>Description</th>
-          </tr>
-        </thead>
-        <tbody>${voucherRows || '<tr><td colspan="4">No supplier payment voucher posted from Finance yet</td></tr>'}</tbody>
-      </table>
-    </div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 180);
-      });
-    </script>
-  </body>
-</html>`;
+  return renderPurchasePrintDocument({
+    documentTitle: 'Purchase Order',
+    documentRef: order.orderNo,
+    brand,
+    watermarkHtml: watermark,
+    statusHtml: banners,
+    summaryCards: [
+      { label: 'Order Total', value: formatMoney(settlement.totalAmount) },
+      { label: 'Net Purchase', value: formatMoney(settlement.netAmount), tone: 'success' },
+      { label: 'Paid So Far', value: formatMoney(settlement.paidAmount) },
+      { label: 'Outstanding Payable', value: formatMoney(settlement.payableAmount), tone: 'warning' },
+      { label: 'Supplier Credit', value: formatMoney(settlement.supplierCreditAmount), tone: 'muted' },
+      { label: 'Pending Qty', value: Number(quantities.pendingQty).toFixed(2), tone: 'warning' },
+      { label: 'Received Qty', value: Number(quantities.receivedQty).toFixed(2) },
+      { label: 'Returnable Qty', value: Number(quantities.returnableQty).toFixed(2) }
+    ],
+    bodyHtml: [
+      renderPurchasePanel(
+        'Order Overview',
+        `
+          <div class="purchase-print-panel-grid">
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Status', value: order.status },
+                { label: 'Order Date', value: dayjs(order.orderDate).format('DD MMM YYYY, hh:mm A') }
+              ],
+              [
+                { label: 'Supplier', value: `${order.supplier.code} - ${order.supplier.name}` },
+                { label: 'AHL Order No', value: order.ahlOrderNo ?? '-' }
+              ],
+              [
+                { label: 'Payment Method', value: order.paymentMethod ?? '-' },
+                { label: 'Payment Status', value: order.paymentStatus ?? '-' }
+              ],
+              [
+                { label: 'Submitted By', value: order.submittedBy?.fullName ?? order.submittedBy?.username ?? '-' },
+                { label: 'Notes', value: order.notes ?? '-' }
+              ]
+            ])}
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Gross Purchase', value: formatMoney(settlement.totalAmount), numeric: true },
+                { label: 'Returned Amount', value: formatMoney(settlement.returnedAmount), numeric: true }
+              ],
+              [
+                { label: 'Net Purchase', value: formatMoney(settlement.netAmount), numeric: true },
+                { label: 'Supplier Credit', value: formatMoney(settlement.supplierCreditAmount), numeric: true }
+              ],
+              [
+                { label: 'Ordered Qty', value: Number(quantities.orderedQty).toFixed(2), numeric: true },
+                { label: 'Returned Qty', value: Number(quantities.returnedQty).toFixed(2), numeric: true }
+              ]
+            ])}
+          </div>
+        `
+      ),
+      renderPurchasePanel(
+        'Order Lines',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Part Code</th>
+                <th>Part Name</th>
+                <th>Qty</th>
+                <th>Unit Cost</th>
+                <th>Line Total</th>
+                <th>Received</th>
+                <th>Returned</th>
+                <th>Returnable</th>
+                <th>Pending</th>
+              </tr>
+            </thead>
+            <tbody>${lineRows || '<tr><td colspan="9">No order lines found.</td></tr>'}</tbody>
+          </table>
+        `
+      ),
+      renderPurchasePanel(
+        'Receiving History',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>DO No</th>
+                <th>Received At</th>
+                <th>Qty</th>
+                <th>Operator</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody>${deliveryRows || '<tr><td colspan="5">No delivery entries yet.</td></tr>'}</tbody>
+          </table>
+        `
+      ),
+      renderPurchasePanel(
+        'Related Financial Entries',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Voucher No</th>
+                <th>Date</th>
+                <th>Amount</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>${voucherRows || '<tr><td colspan="4">No supplier payment voucher posted from Finance yet.</td></tr>'}</tbody>
+          </table>
+        `
+      )
+    ].join('')
+  });
 }
 
 function renderPurchaseDeliveryPrintPage(
-  shopName: string,
+  brand: PurchasePrintBrandProfile,
   order: PurchaseOrderWithRelations,
   delivery: Prisma.PurchaseDeliveryGetPayload<{
     include: {
@@ -1067,101 +1844,89 @@ function renderPurchaseDeliveryPrintPage(
     })
     .join('');
 
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Purchase Receiving ${escapeHtml(delivery.doNo)}</title>
-    <style>
-      @page { size: A4 portrait; margin: 10mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 100%; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 12px; }
-      .title { font-size: 20px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .meta, .grid { width: 100%; border-collapse: collapse; margin-top: 10px; }
-      .meta td, .meta th, .grid td, .grid th { border: 1px solid #ddd; padding: 6px; font-size: 12px; vertical-align: top; }
-      .meta th, .grid th { background: #f7f7f7; text-align: left; }
-      .num { text-align: right; }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">
-      <div class="head">
-        <div>
-          <h1 class="title">Purchase Receiving ${escapeHtml(delivery.doNo)}</h1>
-          <div class="muted">${escapeHtml(shopName)}</div>
-        </div>
-        <div class="muted">Printed ${dayjs().format('YYYY-MM-DD HH:mm')}</div>
-      </div>
-
-      <table class="meta">
-        <tr>
-          <th>Order No</th>
-          <td>${escapeHtml(order.orderNo)}</td>
-          <th>Status</th>
-          <td>${escapeHtml(order.status)}</td>
-        </tr>
-        <tr>
-          <th>Supplier</th>
-          <td>${escapeHtml(`${order.supplier.code} - ${order.supplier.name}`)}</td>
-          <th>Received At</th>
-          <td>${dayjs(delivery.receivedAt).format('YYYY-MM-DD HH:mm')}</td>
-        </tr>
-        <tr>
-          <th>Received By</th>
-          <td>${escapeHtml(delivery.receivedBy?.fullName ?? delivery.receivedBy?.username ?? '-')}</td>
-          <th>Notes</th>
-          <td>${escapeHtml(delivery.notes ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Current Receive Amount</th>
-          <td class="num">${deliveryTotalAmount.toFixed(2)}</td>
-          <th>Total Receive Qty</th>
-          <td class="num">${delivery.items.reduce((sum, item) => sum + Number(item.receivedQty), 0).toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Pending After This Receive</th>
-          <td class="num">${pendingAfterThisReceiveTotal.toFixed(2)}</td>
-          <th>DO No</th>
-          <td>${escapeHtml(delivery.doNo)}</td>
-        </tr>
-      </table>
-
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>Part Code</th>
-            <th>Part Name</th>
-            <th>Ordered Qty</th>
-            <th>Unit Cost</th>
-            <th>Received Now</th>
-            <th>Pending After This Receive</th>
-            <th>Amount</th>
-          </tr>
-        </thead>
-        <tbody>${itemRows || '<tr><td colspan="7">No received items</td></tr>'}</tbody>
-        <tfoot>
-          <tr>
-            <td colspan="5" class="num" style="font-weight:700;">Current Receive Total</td>
-            <td class="num" style="font-weight:700;">${pendingAfterThisReceiveTotal.toFixed(2)}</td>
-            <td class="num" style="font-weight:700;">${deliveryTotalAmount.toFixed(2)}</td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 180);
-      });
-    </script>
-  </body>
-</html>`;
+  return renderPurchasePrintDocument({
+    documentTitle: 'Purchase Receiving',
+    documentRef: delivery.doNo,
+    brand,
+    summaryCards: [
+      { label: 'Current Receive Amount', value: formatMoney(deliveryTotalAmount), tone: 'success' },
+      {
+        label: 'Received Qty Now',
+        value: delivery.items.reduce((sum, item) => sum + Number(item.receivedQty), 0).toFixed(2)
+      },
+      { label: 'Pending After Receive', value: pendingAfterThisReceiveTotal.toFixed(2), tone: 'warning' },
+      { label: 'Order No', value: order.orderNo },
+      { label: 'Supplier', value: order.supplier.code },
+      { label: 'Status', value: order.status, tone: 'muted' }
+    ],
+    bodyHtml: [
+      renderPurchasePanel(
+        'Receiving Overview',
+        `
+          <div class="purchase-print-panel-grid">
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Order No', value: order.orderNo },
+                { label: 'Status', value: order.status }
+              ],
+              [
+                { label: 'Supplier', value: `${order.supplier.code} - ${order.supplier.name}` },
+                { label: 'Received At', value: dayjs(delivery.receivedAt).format('DD MMM YYYY, hh:mm A') }
+              ],
+              [
+                { label: 'Received By', value: delivery.receivedBy?.fullName ?? delivery.receivedBy?.username ?? '-' },
+                { label: 'DO No', value: delivery.doNo }
+              ],
+              [
+                { label: 'Notes', value: delivery.notes ?? '-' },
+                { label: 'Pending After This Receive', value: pendingAfterThisReceiveTotal.toFixed(2), numeric: true }
+              ]
+            ])}
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Current Receive Amount', value: formatMoney(deliveryTotalAmount), numeric: true },
+                {
+                  label: 'Total Receive Qty',
+                  value: delivery.items.reduce((sum, item) => sum + Number(item.receivedQty), 0).toFixed(2),
+                  numeric: true
+                }
+              ]
+            ])}
+          </div>
+        `
+      ),
+      renderPurchasePanel(
+        'Received Items',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Part Code</th>
+                <th>Part Name</th>
+                <th>Ordered Qty</th>
+                <th>Unit Cost</th>
+                <th>Received Now</th>
+                <th>Pending After This Receive</th>
+                <th>Amount</th>
+              </tr>
+            </thead>
+            <tbody>${itemRows || '<tr><td colspan="7">No received items.</td></tr>'}</tbody>
+            <tfoot>
+              <tr>
+                <td colspan="5" class="num">Current Receive Total</td>
+                <td class="num">${pendingAfterThisReceiveTotal.toFixed(2)}</td>
+                <td class="num">${deliveryTotalAmount.toFixed(2)}</td>
+              </tr>
+            </tfoot>
+          </table>
+        `
+      )
+    ].join('')
+  });
 }
 
 function renderPurchasePaymentRequestPrintPage(
-  shopName: string,
+  brand: PurchasePrintBrandProfile,
   order: PurchaseOrderWithRelations,
   vouchers: Array<{
     transactionNo: string;
@@ -1186,187 +1951,148 @@ function renderPurchasePaymentRequestPrintPage(
   const paidAmount = settlement.paidAmount;
   const requestedAmount = settlement.payableAmount;
   const isCancelled = order.status === PurchaseOrderStatus.CANCELLED;
-  const watermark = isCancelled ? '<div class="watermark"><span>CANCELLED</span></div>' : '';
+  const watermark = isCancelled ? '<div class="purchase-print-watermark"><span>CANCELLED</span></div>' : '';
   const statusBanner = [
     latestCancellation?.status === PurchaseCancellationRequestStatus.REQUESTED
-      ? `<div class="status-banner status-banner--warning">Cancellation request is pending approval for ${escapeHtml(order.orderNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
+      ? `<div class="purchase-print-status purchase-print-status--warning">Cancellation request is pending approval for ${escapeHtml(order.orderNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
       : latestCancellation?.status === PurchaseCancellationRequestStatus.REJECTED
-        ? `<div class="status-banner status-banner--muted">Cancellation request was rejected for ${escapeHtml(order.orderNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
+        ? `<div class="purchase-print-status purchase-print-status--muted">Cancellation request was rejected for ${escapeHtml(order.orderNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
         : null,
     latestReturn?.status === PurchaseReturnRequestStatus.REQUESTED
-      ? `<div class="status-banner status-banner--warning">Supplier return is pending approval for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}. Reason: ${escapeHtml(latestReturn.reason)}</div>`
+      ? `<div class="purchase-print-status purchase-print-status--warning">Supplier return is pending approval for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}. Reason: ${escapeHtml(latestReturn.reason)}</div>`
       : latestReturn?.status === PurchaseReturnRequestStatus.REJECTED
-        ? `<div class="status-banner status-banner--muted">Supplier return request was rejected for ${escapeHtml(order.orderNo)}.${latestReturn.reviewNotes ? ` Review: ${escapeHtml(latestReturn.reviewNotes)}` : ''}</div>`
+        ? `<div class="purchase-print-status purchase-print-status--muted">Supplier return request was rejected for ${escapeHtml(order.orderNo)}.${latestReturn.reviewNotes ? ` Review: ${escapeHtml(latestReturn.reviewNotes)}` : ''}</div>`
         : latestReturn?.status === PurchaseReturnRequestStatus.APPROVED
-          ? `<div class="status-banner status-banner--muted">Latest supplier return was approved for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}.</div>`
+          ? `<div class="purchase-print-status purchase-print-status--muted">Latest supplier return was approved for ${escapeHtml(order.orderNo)}. Amount ${Number(latestReturn.requestAmount ?? 0).toFixed(2)}.</div>`
           : null
   ]
     .filter(Boolean)
     .join('');
 
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Payment Request ${escapeHtml(order.orderNo)}</title>
-    <style>
-      @page { size: A4 portrait; margin: 10mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 100%; position: relative; isolation: isolate; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 12px; }
-      .title { font-size: 20px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .meta, .totals, .grid { width: 100%; border-collapse: collapse; margin-top: 10px; }
-      .meta td, .meta th, .totals td, .totals th, .grid td, .grid th { border: 1px solid #ddd; padding: 6px; font-size: 12px; vertical-align: top; }
-      .meta th, .totals th, .grid th { background: #f7f7f7; text-align: left; }
-      .num { text-align: right; }
-      .section-title { margin: 14px 0 6px; font-size: 14px; font-weight: 700; }
-      .signature { margin-top: 28px; display: grid; grid-template-columns: 1fr 1fr; gap: 30px; }
-      .signature .box { border-top: 1px solid #444; padding-top: 6px; font-size: 12px; }
-      .status-banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; }
-      .status-banner--warning { background: #fff7e6; border: 1px solid #ffd591; color: #ad6800; }
-      .status-banner--muted { background: #fafafa; border: 1px solid #d9d9d9; color: #595959; }
-      .watermark { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 0; }
-      .watermark span { transform: rotate(-24deg); font-size: 82px; font-weight: 800; letter-spacing: 6px; opacity: 0.08; color: #cf1322; border: 5px solid rgba(207, 19, 34, 0.18); padding: 12px 20px; border-radius: 18px; }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">
-      ${watermark}
-      ${statusBanner}
-      <div class="head">
-        <div>
-          <h1 class="title">Supplier Payment Request</h1>
-          <div class="muted">${escapeHtml(shopName)}</div>
-        </div>
-        <div class="muted">Printed ${dayjs().format('YYYY-MM-DD HH:mm')}</div>
-      </div>
+  const lineSummaryRows = order.items
+    .map(
+      (item) => `
+        <tr>
+          <td>${escapeHtml(item.part.code)}</td>
+          <td>${escapeHtml(item.part.name)}</td>
+          <td class="num">${Number(item.quantity).toFixed(2)}</td>
+          <td class="num">${Number(item.unitCost).toFixed(2)}</td>
+          <td class="num">${Number(item.lineTotal).toFixed(2)}</td>
+        </tr>
+      `
+    )
+    .join('');
 
-      <table class="meta">
-        <tr>
-          <th>Order No</th>
-          <td>${escapeHtml(order.orderNo)}</td>
-          <th>AHL Order No</th>
-          <td>${escapeHtml(order.ahlOrderNo ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Supplier</th>
-          <td>${escapeHtml(`${order.supplier.code} - ${order.supplier.name}`)}</td>
-          <th>Submitted At</th>
-          <td>${order.submittedAt ? dayjs(order.submittedAt).format('YYYY-MM-DD HH:mm') : '-'}</td>
-        </tr>
-        <tr>
-          <th>Payment Method</th>
-          <td>${escapeHtml(order.paymentMethod ?? '-')}</td>
-          <th>Payment Status</th>
-          <td>${escapeHtml(order.paymentStatus ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Requested By</th>
-          <td>${escapeHtml(order.submittedBy?.fullName ?? order.submittedBy?.username ?? '-')}</td>
-          <th>Notes</th>
-          <td>${escapeHtml(order.notes ?? '-')}</td>
-        </tr>
-      </table>
-
-      <table class="totals">
-        <tr>
-          <th>Order Total</th>
-          <td class="num">${settlement.totalAmount.toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Returned Amount</th>
-          <td class="num">${settlement.returnedAmount.toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Net Purchase</th>
-          <td class="num">${settlement.netAmount.toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Paid So Far</th>
-          <td class="num">${paidAmount.toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Outstanding Request Amount</th>
-          <td class="num">${requestedAmount.toFixed(2)}</td>
-        </tr>
-        <tr>
-          <th>Supplier Credit</th>
-          <td class="num">${settlement.supplierCreditAmount.toFixed(2)}</td>
-        </tr>
-      </table>
-
-      <div class="section-title">Order Line Summary</div>
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>Part Code</th>
-            <th>Part Name</th>
-            <th>Qty</th>
-            <th>Unit Cost</th>
-            <th>Line Total</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${order.items
-            .map(
-              (item) => `
-                <tr>
-                  <td>${escapeHtml(item.part.code)}</td>
-                  <td>${escapeHtml(item.part.name)}</td>
-                  <td class="num">${Number(item.quantity).toFixed(2)}</td>
-                  <td class="num">${Number(item.unitCost).toFixed(2)}</td>
-                  <td class="num">${Number(item.lineTotal).toFixed(2)}</td>
-                </tr>
-              `
-            )
-            .join('')}
-        </tbody>
-      </table>
-
-      <div class="section-title">Related Voucher Posting</div>
-      <table class="grid">
-        <thead>
-          <tr>
-            <th>Voucher No</th>
-            <th>Date</th>
-            <th>Amount</th>
-            <th>Description</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${
-            latestVoucher
-              ? `
-                <tr>
-                  <td>${escapeHtml(latestVoucher.transactionNo)}</td>
-                  <td>${dayjs(latestVoucher.transactionDate).format('YYYY-MM-DD HH:mm')}</td>
-                  <td class="num">${Number(latestVoucher.amount ?? 0).toFixed(2)}</td>
-                  <td>${escapeHtml(latestVoucher.description)}</td>
-                </tr>
-              `
-	              : '<tr><td colspan="4">Voucher will appear here once posted from Finance</td></tr>'
-          }
-        </tbody>
-      </table>
-
-      <div class="signature">
-        <div class="box">Prepared By</div>
-        <div class="box">Approved By</div>
-      </div>
-    </div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 180);
-      });
-    </script>
-  </body>
-</html>`;
+  return renderPurchasePrintDocument({
+    documentTitle: 'Supplier Payment Request',
+    documentRef: order.orderNo,
+    brand,
+    watermarkHtml: watermark,
+    statusHtml: statusBanner,
+    summaryCards: [
+      { label: 'Outstanding Request', value: formatMoney(requestedAmount), tone: 'warning' },
+      { label: 'Paid So Far', value: formatMoney(paidAmount) },
+      { label: 'Net Purchase', value: formatMoney(settlement.netAmount), tone: 'success' },
+      { label: 'Supplier Credit', value: formatMoney(settlement.supplierCreditAmount), tone: 'muted' },
+      { label: 'Returned Amount', value: formatMoney(settlement.returnedAmount) },
+      { label: 'Payment Method', value: order.paymentMethod ?? '-' }
+    ],
+    bodyHtml: [
+      renderPurchasePanel(
+        'Request Overview',
+        `
+          <div class="purchase-print-panel-grid">
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Order No', value: order.orderNo },
+                { label: 'AHL Order No', value: order.ahlOrderNo ?? '-' }
+              ],
+              [
+                { label: 'Supplier', value: `${order.supplier.code} - ${order.supplier.name}` },
+                { label: 'Submitted At', value: order.submittedAt ? dayjs(order.submittedAt).format('DD MMM YYYY, hh:mm A') : '-' }
+              ],
+              [
+                { label: 'Payment Method', value: order.paymentMethod ?? '-' },
+                { label: 'Payment Status', value: order.paymentStatus ?? '-' }
+              ],
+              [
+                { label: 'Requested By', value: order.submittedBy?.fullName ?? order.submittedBy?.username ?? '-' },
+                { label: 'Notes', value: order.notes ?? '-' }
+              ]
+            ])}
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Order Total', value: formatMoney(settlement.totalAmount), numeric: true },
+                { label: 'Returned Amount', value: formatMoney(settlement.returnedAmount), numeric: true }
+              ],
+              [
+                { label: 'Net Purchase', value: formatMoney(settlement.netAmount), numeric: true },
+                { label: 'Paid So Far', value: formatMoney(paidAmount), numeric: true }
+              ],
+              [
+                { label: 'Outstanding Request', value: formatMoney(requestedAmount), numeric: true },
+                { label: 'Supplier Credit', value: formatMoney(settlement.supplierCreditAmount), numeric: true }
+              ]
+            ])}
+          </div>
+        `
+      ),
+      renderPurchasePanel(
+        'Order Line Summary',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Part Code</th>
+                <th>Part Name</th>
+                <th>Qty</th>
+                <th>Unit Cost</th>
+                <th>Line Total</th>
+              </tr>
+            </thead>
+            <tbody>${lineSummaryRows || '<tr><td colspan="5">No order line summary found.</td></tr>'}</tbody>
+          </table>
+        `
+      ),
+      renderPurchasePanel(
+        'Related Voucher Posting',
+        `
+          <table class="purchase-print-data-table">
+            <thead>
+              <tr>
+                <th>Voucher No</th>
+                <th>Date</th>
+                <th>Amount</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                latestVoucher
+                  ? `
+                    <tr>
+                      <td>${escapeHtml(latestVoucher.transactionNo)}</td>
+                      <td>${dayjs(latestVoucher.transactionDate).format('DD MMM YYYY, hh:mm A')}</td>
+                      <td class="num">${Number(latestVoucher.amount ?? 0).toFixed(2)}</td>
+                      <td>${escapeHtml(latestVoucher.description)}</td>
+                    </tr>
+                  `
+                  : '<tr><td colspan="4">Voucher will appear here once posted from Finance.</td></tr>'
+              }
+            </tbody>
+          </table>
+          <div class="purchase-print-signature-grid">
+            <div class="purchase-print-signature-box">Prepared By</div>
+            <div class="purchase-print-signature-box">Approved By</div>
+          </div>
+        `
+      )
+    ].join('')
+  });
 }
 
 function renderPurchaseVoucherPrintPage(
-  shopName: string,
+  brand: PurchasePrintBrandProfile,
   voucher: {
     transactionNo: string;
     transactionDate: Date;
@@ -1394,133 +2120,116 @@ function renderPurchaseVoucherPrintPage(
 ) {
   const statusMarkup =
     latestCancellation?.status === VoucherCancellationStatus.APPROVED
-      ? '<div class="watermark"><span>CANCELLED</span></div>'
+      ? '<div class="purchase-print-watermark"><span>CANCELLED</span></div>'
       : latestCancellation?.status === VoucherCancellationStatus.REQUESTED
-        ? `<div class="status-banner status-banner--warning">Cancellation request is pending approval for ${escapeHtml(voucher.transactionNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
-        : latestCancellation?.status === VoucherCancellationStatus.REJECTED
-          ? `<div class="status-banner status-banner--muted">Cancellation request was rejected for ${escapeHtml(voucher.transactionNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
+        ? `<div class="purchase-print-status purchase-print-status--warning">Cancellation request is pending approval for ${escapeHtml(voucher.transactionNo)}. Reason: ${escapeHtml(latestCancellation.reason)}</div>`
+      : latestCancellation?.status === VoucherCancellationStatus.REJECTED
+          ? `<div class="purchase-print-status purchase-print-status--muted">Cancellation request was rejected for ${escapeHtml(voucher.transactionNo)}.${latestCancellation.reviewNotes ? ` Review: ${escapeHtml(latestCancellation.reviewNotes)}` : ''}</div>`
           : '';
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Voucher ${escapeHtml(voucher.transactionNo)}</title>
-    <style>
-      @page { size: A4 portrait; margin: 10mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 100%; position: relative; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; gap: 12px; }
-      .title { font-size: 20px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .status-banner { margin: 0 0 12px; padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600; }
-      .status-banner--warning { background: #fff7e6; border: 1px solid #ffd591; color: #ad6800; }
-      .status-banner--muted { background: #fafafa; border: 1px solid #d9d9d9; color: #595959; }
-      .watermark { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; z-index: 0; }
-      .watermark span { transform: rotate(-24deg); font-size: 82px; font-weight: 800; letter-spacing: 6px; opacity: 0.08; color: #cf1322; border: 5px solid rgba(207, 19, 34, 0.18); padding: 12px 20px; border-radius: 18px; }
-      .sheet > * { position: relative; z-index: 1; }
-      .meta { width: 100%; border-collapse: collapse; margin-top: 10px; }
-      .meta td, .meta th { border: 1px solid #ddd; padding: 6px; font-size: 12px; vertical-align: top; }
-      .meta th { background: #f7f7f7; text-align: left; width: 22%; }
-      .amount-box { margin-top: 14px; width: 300px; margin-left: auto; border-collapse: collapse; }
-      .amount-box td { border: 1px solid #ddd; padding: 8px; font-size: 13px; }
-      .amount-box .label { background: #f7f7f7; font-weight: 600; }
-      .num { text-align: right; }
-      .signature { margin-top: 30px; display: grid; grid-template-columns: 1fr 1fr; gap: 30px; }
-      .signature .box { border-top: 1px solid #444; padding-top: 6px; font-size: 12px; }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">
-      ${statusMarkup}
-      <div class="head">
-        <div>
-          <h1 class="title">Supplier Payment Voucher</h1>
-          <div class="muted">${escapeHtml(shopName)}</div>
-        </div>
-        <div class="muted">Printed ${dayjs().format('YYYY-MM-DD HH:mm')}</div>
-      </div>
+  const outstandingAmount = order
+    ? Math.max(Number(order.totalAmount ?? 0) - Number(order.prepaymentAmount ?? 0), 0)
+    : 0;
+  const orderLineRows = order
+    ? order.items
+        .map(
+          (item) => `
+            <tr>
+              <td>${escapeHtml(item.part.code)}</td>
+              <td>${escapeHtml(item.part.name)}</td>
+              <td class="num">${Number(item.quantity).toFixed(2)}</td>
+              <td class="num">${Number(item.unitCost).toFixed(2)}</td>
+              <td class="num">${Number(item.lineTotal).toFixed(2)}</td>
+            </tr>
+          `
+        )
+        .join('')
+    : '';
 
-      <table class="meta">
-        <tr>
-          <th>Voucher No</th>
-          <td>${escapeHtml(voucher.transactionNo)}</td>
-          <th>Date</th>
-          <td>${dayjs(voucher.transactionDate).format('YYYY-MM-DD HH:mm')}</td>
-        </tr>
-        <tr>
-          <th>Source</th>
-          <td>${escapeHtml(voucher.source)}</td>
-          <th>Direction</th>
-          <td>${escapeHtml(voucher.direction)}</td>
-        </tr>
-        <tr>
-          <th>Account Head</th>
-          <td>${escapeHtml(`${voucher.accountHead.code} - ${voucher.accountHead.name}`)}</td>
-          <th>Prepared By</th>
-          <td>${escapeHtml(voucher.createdBy?.fullName ?? voucher.createdBy?.username ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Purchase Order</th>
-          <td>${escapeHtml(order?.orderNo ?? '-')}</td>
-          <th>AHL Order No</th>
-          <td>${escapeHtml(order?.ahlOrderNo ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Supplier</th>
-          <td>${escapeHtml(order ? `${order.supplier.code} - ${order.supplier.name}` : '-')}</td>
-          <th>Payment Method</th>
-          <td>${escapeHtml(order?.paymentMethod ?? '-')}</td>
-        </tr>
-        <tr>
-          <th>Description</th>
-          <td colspan="3">${escapeHtml(voucher.description)}</td>
-        </tr>
-        <tr>
-          <th>Voucher Status</th>
-          <td>${escapeHtml(latestCancellation?.status ?? 'ACTIVE')}</td>
-          <th>Review Notes</th>
-          <td>${escapeHtml(latestCancellation?.reviewNotes ?? '-')}</td>
-        </tr>
-      </table>
-
-	      <table class="amount-box">
-	        <tr>
-	          <td class="label">Voucher Amount</td>
-	          <td class="num">${Number(voucher.amount ?? 0).toFixed(2)}</td>
-	        </tr>
-          ${
-            order
-              ? `
-                <tr>
-                  <td class="label">Order Total</td>
-                  <td class="num">${Number(order.totalAmount ?? 0).toFixed(2)}</td>
-                </tr>
-                <tr>
-                  <td class="label">Paid So Far</td>
-                  <td class="num">${Number(order.prepaymentAmount ?? 0).toFixed(2)}</td>
-                </tr>
-                <tr>
-                  <td class="label">Outstanding Payable</td>
-                  <td class="num">${Math.max(Number(order.totalAmount ?? 0) - Number(order.prepaymentAmount ?? 0), 0).toFixed(2)}</td>
-                </tr>
-              `
-              : ''
-          }
-	      </table>
-
-      <div class="signature">
-        <div class="box">Prepared By</div>
-        <div class="box">Approved By</div>
-      </div>
-    </div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 180);
-      });
-    </script>
-  </body>
-</html>`;
+  return renderPurchasePrintDocument({
+    documentTitle: 'Supplier Payment Voucher',
+    documentRef: voucher.transactionNo,
+    brand,
+    statusHtml: statusMarkup,
+    summaryCards: [
+      { label: 'Voucher Amount', value: formatMoney(voucher.amount), tone: 'success' },
+      { label: 'Direction', value: voucher.direction, tone: 'muted' },
+      { label: 'Source', value: voucher.source, tone: 'muted' },
+      { label: 'Order Total', value: order ? formatMoney(order.totalAmount) : '-', tone: order ? 'default' : 'muted' },
+      { label: 'Paid So Far', value: order ? formatMoney(order.prepaymentAmount) : '-', tone: order ? 'default' : 'muted' },
+      { label: 'Outstanding', value: order ? formatMoney(outstandingAmount) : '-', tone: order ? 'warning' : 'muted' }
+    ],
+    bodyHtml: [
+      renderPurchasePanel(
+        'Voucher Details',
+        `
+          <div class="purchase-print-panel-grid">
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Voucher No', value: voucher.transactionNo },
+                { label: 'Date', value: dayjs(voucher.transactionDate).format('DD MMM YYYY, hh:mm A') }
+              ],
+              [
+                { label: 'Source', value: voucher.source },
+                { label: 'Direction', value: voucher.direction }
+              ],
+              [
+                { label: 'Account Head', value: `${voucher.accountHead.code} - ${voucher.accountHead.name}` },
+                { label: 'Prepared By', value: voucher.createdBy?.fullName ?? voucher.createdBy?.username ?? '-' }
+              ],
+              [
+                { label: 'Description', value: voucher.description || '-' },
+                { label: 'Voucher Status', value: latestCancellation?.status ?? 'ACTIVE' }
+              ]
+            ])}
+            ${renderPurchaseMetaTable([
+              [
+                { label: 'Purchase Order', value: order?.orderNo ?? '-' },
+                { label: 'AHL Order No', value: order?.ahlOrderNo ?? '-' }
+              ],
+              [
+                { label: 'Supplier', value: order ? `${order.supplier.code} - ${order.supplier.name}` : '-' },
+                { label: 'Payment Method', value: order?.paymentMethod ?? '-' }
+              ],
+              [
+                { label: 'Review Notes', value: latestCancellation?.reviewNotes ?? '-' },
+                { label: 'Voucher Amount', value: formatMoney(voucher.amount), numeric: true }
+              ]
+            ])}
+          </div>
+        `
+      ),
+      order && orderLineRows
+        ? renderPurchasePanel(
+            'Order Lines',
+            `
+              <table class="purchase-print-data-table">
+                <thead>
+                  <tr>
+                    <th>Part Code</th>
+                    <th>Part Name</th>
+                    <th>Qty</th>
+                    <th>Unit Cost</th>
+                    <th>Line Total</th>
+                  </tr>
+                </thead>
+                <tbody>${orderLineRows}</tbody>
+              </table>
+            `
+          )
+        : '',
+      renderPurchasePanel(
+        'Approval Signoff',
+        `
+          <div class="purchase-print-signature-grid">
+            <div class="purchase-print-signature-box">Prepared By: ${escapeHtml(voucher.createdBy?.fullName ?? voucher.createdBy?.username ?? '-')}</div>
+            <div class="purchase-print-signature-box">Authorized By</div>
+          </div>
+        `
+      )
+    ]
+      .filter(Boolean)
+      .join('')
+  });
 }
 
 function buildPurchaseOrderSearchWhere(searchTerm?: string): Prisma.PurchaseOrderWhereInput | undefined {
@@ -1545,9 +2254,9 @@ function buildPurchaseOrderSearchWhere(searchTerm?: string): Prisma.PurchaseOrde
   };
 }
 
-function toRegisterRows(orders: PurchaseOrderWithRelations[]) {
+function toRegisterRows(orders: PurchaseOrderRegisterRowPayload[]) {
   return orders.map((order) => {
-    const quantities = computeOrderQuantities(order);
+    const quantities = computeRegisterOrderQuantities(order);
     const settlement = calculatePurchaseSettlement(order.totalAmount, order.returnedAmount, order.prepaymentAmount);
     return {
       id: order.id,
@@ -1583,11 +2292,42 @@ async function getOrdersForRegister(shopId: string, from?: string, to?: string, 
       orderDate: { gte: fromDate, lte: toDate },
       ...(buildPurchaseOrderSearchWhere(query) ?? {})
     },
-    include: {
-      supplier: true,
-      items: { include: { part: true } },
-      deliveries: { include: { receivedBy: true, items: true } },
-      submittedBy: { select: { id: true, fullName: true, username: true } }
+    select: {
+      id: true,
+      orderNo: true,
+      orderDate: true,
+      status: true,
+      ahlOrderNo: true,
+      totalAmount: true,
+      returnedAmount: true,
+      prepaymentAmount: true,
+      paymentStatus: true,
+      supplier: {
+        select: {
+          code: true,
+          name: true
+        }
+      },
+      items: {
+        select: {
+          quantity: true,
+          receivedQty: true,
+          returnedQty: true
+        }
+      },
+      deliveries: {
+        select: {
+          doNo: true,
+          receivedAt: true
+        },
+        orderBy: { receivedAt: 'desc' },
+        take: 1
+      },
+      _count: {
+        select: {
+          deliveries: true
+        }
+      }
     },
     orderBy: { orderDate: 'desc' }
   });
@@ -1700,12 +2440,24 @@ purchasesRouter.get(
       getOrdersForRegister(query.shopId, query.from, query.to, query.query),
       prisma.shop.findUnique({
         where: { id: query.shopId },
-        select: { name: true, code: true }
+        select: {
+          name: true,
+          code: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       })
     ]);
 
     const rows = toRegisterRows(orders);
-    const html = renderRegisterPrintPage(shop ? `${shop.code} - ${shop.name}` : query.shopId, rows);
+    const html = renderRegisterPrintPage(
+      buildPurchasePrintBrandProfile(shop, shop ? `${shop.code} - ${shop.name}` : query.shopId),
+      rows,
+      `${dayjs(query.from).format('DD MMM YYYY')} → ${dayjs(query.to).format('DD MMM YYYY')}`
+    );
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.status(200).send(html);
   })
@@ -1738,7 +2490,18 @@ purchasesRouter.get(
     const [shop, vouchers, latestCancellation, latestReturn] = await Promise.all([
       prisma.shop.findUnique({
         where: { id: order.shopId },
-        select: { code: true, name: true, address: true, phone: true, email: true }
+        select: {
+          code: true,
+          name: true,
+          address: true,
+          phone: true,
+          email: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       }),
       prisma.financialTransaction.findMany({
         where: {
@@ -1759,14 +2522,6 @@ purchasesRouter.get(
     ]);
 
     const settlement = calculatePurchaseSettlement(order.totalAmount, order.returnedAmount, order.prepaymentAmount);
-    const statusMarkup =
-      latestCancellation?.status === PurchaseCancellationRequestStatus.APPROVED
-        ? { kind: 'muted' as const, text: `CANCELLED ${order.orderNo}` }
-        : latestCancellation?.status === PurchaseCancellationRequestStatus.REQUESTED
-          ? { kind: 'warning' as const, text: `Cancellation approval pending for ${order.orderNo}` }
-          : latestReturn?.status === PurchaseReturnRequestStatus.REQUESTED
-            ? { kind: 'warning' as const, text: `Supplier return approval pending for ${order.orderNo}` }
-            : null;
     const trackingCode = buildTrackingCode(shop?.code, 'PURCHASE-ORDER', order.orderNo);
     const qrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
 
@@ -1786,53 +2541,14 @@ purchasesRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'PURCHASE ORDER',
-      brand: buildBrandProfile(shop ?? { name: 'Business ERP' }),
-      metaLines: [
-        `Order No: ${order.orderNo}`,
-        `Date: ${dayjs(order.orderDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Supplier: ${order.supplier.code} - ${order.supplier.name}`,
-        `AHL Order: ${order.ahlOrderNo ?? '-'}`,
-        `Status: ${order.status}`,
-        `Payment Status: ${order.paymentStatus}`,
-        `Method: ${order.paymentMethod ?? '-'}`,
-        `Submitted By: ${order.submittedBy?.fullName ?? order.submittedBy?.username ?? '-'}`
-      ],
-      sections: [
-        {
-          title: 'ITEM DETAIL',
-          columns: [
-            { label: '#' },
-            { label: 'PRODUCT' },
-            { label: 'QTY', align: 'right' },
-            { label: 'COST', align: 'right' },
-            { label: 'AMOUNT', align: 'right' }
-          ],
-          rows: order.items.map((item, index) => [
-            String(index + 1),
-            item.part.name,
-            String(item.quantity),
-            formatMoney(item.unitCost),
-            formatMoney(item.lineTotal)
-          ])
-        }
-      ],
-      summaryLines: [
-        { label: 'Order Total', value: settlement.totalAmount, emphasize: true },
-        { label: 'Paid So Far', value: settlement.paidAmount },
-        { label: 'Outstanding', value: settlement.payableAmount },
-        { label: 'Supplier Credit', value: settlement.supplierCreditAmount }
-      ],
-      notes: [
-        order.notes?.trim() ? `Notes: ${order.notes.trim()}` : 'Notes: -',
-        latestReturn?.status ? `Latest Return: ${latestReturn.status}` : `Vouchers Posted: ${vouchers.length}`
-      ],
-      qrValue,
-      qrCaption: 'Internal Purchase Tracking',
-      trackingCode,
-      statusBanner: statusMarkup
-    });
+    // Purchase prints use A4 format (not thermal)
+    const html = renderPurchaseOrderPrintPage(
+      buildPurchasePrintBrandProfile(shop, shop ? `${shop.code} - ${shop.name}` : order.shopId),
+      order,
+      vouchers,
+      latestCancellation,
+      latestReturn
+    );
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.status(200).send(html);
@@ -1874,7 +2590,18 @@ purchasesRouter.get(
     const [shop, vouchers, latestCancellation, latestReturn] = await Promise.all([
       prisma.shop.findUnique({
         where: { id: order.shopId },
-        select: { code: true, name: true, address: true, phone: true, email: true }
+        select: {
+          code: true,
+          name: true,
+          address: true,
+          phone: true,
+          email: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       }),
       prisma.financialTransaction.findMany({
         where: buildSupplierPaymentVoucherWhere(order.shopId, order.id),
@@ -1891,14 +2618,6 @@ purchasesRouter.get(
     ]);
 
     const settlement = calculatePurchaseSettlement(order.totalAmount, order.returnedAmount, order.prepaymentAmount);
-    const statusMarkup =
-      latestCancellation?.status === PurchaseCancellationRequestStatus.APPROVED
-        ? { kind: 'muted' as const, text: `CANCELLED ${order.orderNo}` }
-        : latestCancellation?.status === PurchaseCancellationRequestStatus.REQUESTED
-          ? { kind: 'warning' as const, text: `Cancellation approval pending for ${order.orderNo}` }
-          : latestReturn?.status === PurchaseReturnRequestStatus.REQUESTED
-            ? { kind: 'warning' as const, text: `Supplier return approval pending for ${order.orderNo}` }
-            : null;
     const trackingCode = buildTrackingCode(shop?.code, 'PURCHASE-PAYMENT-REQUEST', order.orderNo);
     const qrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
 
@@ -1918,34 +2637,14 @@ purchasesRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'PAYMENT REQUEST',
-      brand: buildBrandProfile(shop ?? { name: 'Business ERP' }),
-      metaLines: [
-        `Order No: ${order.orderNo}`,
-        `Date: ${dayjs(order.orderDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Supplier: ${order.supplier.code} - ${order.supplier.name}`,
-        `AHL Order: ${order.ahlOrderNo ?? '-'}`,
-        `Payment Method: ${order.paymentMethod ?? '-'}`,
-        `Status: ${order.paymentStatus}`
-      ],
-      summaryLines: [
-        { label: 'Order Total', value: settlement.totalAmount },
-        { label: 'Returned', value: settlement.returnedAmount },
-        { label: 'Net Purchase', value: settlement.netAmount },
-        { label: 'Paid So Far', value: settlement.paidAmount },
-        { label: 'Outstanding', value: settlement.payableAmount, emphasize: true }
-      ],
-      notes: [
-        `Supplier payment vouchers posted: ${vouchers.length}`,
-        latestReturn?.status ? `Latest Return: ${latestReturn.status}` : 'Latest Return: -',
-        order.notes?.trim() ? `Notes: ${order.notes.trim()}` : 'Notes: -'
-      ],
-      qrValue,
-      qrCaption: 'Internal Payment Tracking',
-      trackingCode,
-      statusBanner: statusMarkup
-    });
+    // Purchase prints use A4 format (not thermal)
+    const html = renderPurchasePaymentRequestPrintPage(
+      buildPurchasePrintBrandProfile(shop, shop ? `${shop.code} - ${shop.name}` : order.shopId),
+      order,
+      vouchers,
+      latestCancellation,
+      latestReturn
+    );
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.status(200).send(html);
@@ -2027,7 +2726,18 @@ purchasesRouter.get(
 
     const shop = await prisma.shop.findUnique({
       where: { id: order.shopId },
-      select: { code: true, name: true, address: true, phone: true, email: true }
+      select: {
+        code: true,
+        name: true,
+        address: true,
+        phone: true,
+        email: true,
+        receiptHeaderTitle: true,
+        receiptHeaderSubtitle: true,
+        receiptFooterLine1: true,
+        receiptFooterLine2: true,
+        receiptFooterLine3: true,
+      }
     });
 
     const trackingCode = buildTrackingCode(shop?.code, 'PURCHASE-DELIVERY', delivery.doNo);
@@ -2053,44 +2763,12 @@ purchasesRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'PURCHASE DELIVERY',
-      brand: buildBrandProfile(shop ?? { name: 'Business ERP' }),
-      metaLines: [
-        `DO No: ${delivery.doNo}`,
-        `Received At: ${dayjs(delivery.receivedAt).format('DD-MMM-YYYY hh:mm A')}`,
-        `Order No: ${order.orderNo}`,
-        `Supplier: ${order.supplier.code} - ${order.supplier.name}`,
-        `Received By: ${delivery.receivedBy?.fullName ?? delivery.receivedBy?.username ?? '-'}`
-      ],
-      sections: [
-        {
-          title: 'RECEIVED ITEMS',
-          columns: [
-            { label: '#' },
-            { label: 'PRODUCT' },
-            { label: 'QTY', align: 'right' },
-            { label: 'COST', align: 'right' },
-            { label: 'AMOUNT', align: 'right' }
-          ],
-          rows: delivery.items.map((item, index) => [
-            String(index + 1),
-            order.items.find((orderItem) => orderItem.id === item.purchaseOrderItemId)?.part.name ?? item.purchaseOrderItem.partId,
-            String(item.receivedQty),
-            formatMoney(item.purchaseOrderItem.unitCost),
-            formatMoney(Number(item.purchaseOrderItem.unitCost ?? 0) * Number(item.receivedQty ?? 0))
-          ])
-        }
-      ],
-      summaryLines: [
-        { label: 'Received Qty', value: Number(delivery.totalReceivedQty ?? 0) },
-        { label: 'Delivery Value', value: deliveryValue, emphasize: true }
-      ],
-      notes: [delivery.notes?.trim() ? `Receive Note: ${delivery.notes.trim()}` : 'Receive Note: -'],
-      qrValue,
-      qrCaption: 'Internal Delivery Tracking',
-      trackingCode
-    });
+    // Purchase prints use A4 format (not thermal)
+    const html = renderPurchaseDeliveryPrintPage(
+      buildPurchasePrintBrandProfile(shop, shop ? `${shop.code} - ${shop.name}` : order.shopId),
+      order,
+      delivery
+    );
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.status(200).send(html);
@@ -2168,7 +2846,18 @@ purchasesRouter.get(
     const [shop, order, latestCancellation] = await Promise.all([
       prisma.shop.findUnique({
         where: { id: voucher.shopId },
-        select: { code: true, name: true, address: true, phone: true, email: true }
+        select: {
+          code: true,
+          name: true,
+          address: true,
+          phone: true,
+          email: true,
+          receiptHeaderTitle: true,
+          receiptHeaderSubtitle: true,
+          receiptFooterLine1: true,
+          receiptFooterLine2: true,
+          receiptFooterLine3: true,
+        }
       }),
       voucher.sourceRefId
         ? prisma.purchaseOrder.findUnique({
@@ -2200,22 +2889,6 @@ purchasesRouter.get(
         orderBy: [{ requestedAt: 'desc' }]
       })
     ]);
-    const statusMarkup =
-      latestCancellation?.status === VoucherCancellationStatus.APPROVED
-        ? { kind: 'muted' as const, text: `CANCELLED ${voucher.transactionNo}` }
-        : latestCancellation?.status === VoucherCancellationStatus.REQUESTED
-          ? {
-              kind: 'warning' as const,
-              text: `Cancellation approval is pending for ${voucher.transactionNo}. Reason: ${latestCancellation.reason}`
-            }
-          : latestCancellation?.status === VoucherCancellationStatus.REJECTED
-            ? {
-                kind: 'muted' as const,
-                text: `Cancellation request was rejected for ${voucher.transactionNo}${
-                  latestCancellation.reviewNotes ? `. Review: ${latestCancellation.reviewNotes}` : ''
-                }`
-              }
-            : null;
     const trackingCode = buildTrackingCode(shop?.code, 'SUPPLIER-PAYMENT', voucher.transactionNo);
     const qrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
 
@@ -2235,43 +2908,326 @@ purchasesRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'SUPPLIER PAYMENT',
-      brand: buildBrandProfile(
-        shop ?? {
-          name: 'Business ERP'
-        }
-      ),
-      metaLines: [
-        `Voucher: ${voucher.transactionNo}`,
-        `Date: ${dayjs(voucher.transactionDate).format('DD-MMM-YYYY hh:mm A')}`,
-        `Supplier: ${order ? `${order.supplier.code} - ${order.supplier.name}` : '-'}`,
-        `Order No: ${order?.orderNo ?? '-'}`,
-        `AHL Order: ${order?.ahlOrderNo ?? '-'}`,
-        `Payment Method: ${order?.paymentMethod ?? '-'}`,
-        `Account: ${voucher.accountHead.code} - ${voucher.accountHead.name}`,
-        `Prepared By: ${voucher.createdBy?.fullName ?? voucher.createdBy?.username ?? '-'}`
-      ],
-      summaryLines: [
-        { label: 'Voucher Amount', value: formatMoney(voucher.amount), emphasize: true },
-        order ? { label: 'Order Total', value: formatMoney(order.totalAmount) } : null,
-        order ? { label: 'Paid So Far', value: formatMoney(order.prepaymentAmount) } : null,
-        order
-          ? {
-              label: 'Outstanding',
-              value: formatMoney(Math.max(Number(order.totalAmount ?? 0) - Number(order.prepaymentAmount ?? 0), 0))
-            }
-          : null,
-        { label: 'Status', value: latestCancellation?.status ?? 'ACTIVE' }
-      ].filter(Boolean) as Array<{ label: string; value: string; emphasize?: boolean }>,
-      notes: [voucher.description].filter(Boolean),
-      qrValue,
-      qrCaption: 'Scan to Verify',
-      trackingCode,
-      statusBanner: statusMarkup
-    });
+    const html = renderPurchaseVoucherPrintPage(
+      buildPurchasePrintBrandProfile(shop, shop ? `${shop.code} - ${shop.name}` : voucher.shopId),
+      voucher,
+      order,
+      latestCancellation
+    );
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.status(200).send(html);
+  })
+);
+
+purchasesRouter.get(
+  '/orders/low-stock-plan',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
+  validateQuery(lowStockPlanQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId } = req.query as z.infer<typeof lowStockPlanQuerySchema>;
+    assertShopAccess(req, shopId);
+    await assertMainStorePurchasingShop(shopId);
+
+    const [rows, suppliers] = await Promise.all([
+      prisma.inventoryStock.findMany({
+        where: {
+          shopId,
+          part: {
+            isArchived: false,
+            reorderLevel: { gt: 0 }
+          }
+        },
+        include: {
+          part: {
+            include: {
+              category: { select: { name: true } },
+              purchaseSlabs: { orderBy: { minQty: 'asc' } }
+            }
+          }
+        },
+        orderBy: [{ part: { name: 'asc' } }]
+      }),
+      prisma.supplier.findMany({
+        where: {
+          shopId,
+          OR: [{ code: { in: [...ATLAS_HONDA_ORDERING_CODES, MARKET_SUPPLIER_CODE] } }, { name: { contains: 'Atlas Honda', mode: 'insensitive' } }]
+        },
+        orderBy: [{ name: 'asc' }, { code: 'asc' }]
+      })
+    ]);
+
+    const atlasSuppliers = suppliers.filter((supplier) => ATLAS_HONDA_ORDERING_CODES.includes(supplier.code as (typeof ATLAS_HONDA_ORDERING_CODES)[number]));
+    const marketSupplier = suppliers.find((supplier) => supplier.code === MARKET_SUPPLIER_CODE) ?? null;
+
+    const lowStockRows = rows
+      .filter((row) => Number(row.part.reorderLevel) > 0 && Number(row.quantity) <= Number(row.part.reorderLevel))
+      .map((row) => {
+        const defaultQty = getMinimumLowStockOrderQty(Number(row.part.reorderLevel));
+        const selectedUnitCost = resolveLowStockOrderUnitCost(row.part, defaultQty);
+        return {
+          stockId: row.id,
+          partId: row.partId,
+          code: row.part.code,
+          name: row.part.name,
+          categoryName: row.part.category.name,
+          currentQty: Number(row.quantity),
+          reservedQty: Number(row.reserved ?? 0),
+          reorderLevel: Number(row.part.reorderLevel),
+          defaultOrderQty: defaultQty,
+          vendorType: row.part.vendorType,
+          purchasePrice: Number(row.part.purchasePrice ?? 0),
+          salePrice: Number(row.part.salePrice ?? 0),
+          slabs: row.part.purchaseSlabs.map((slab) => ({
+            minQty: Number(slab.minQty),
+            unitCost: Number(slab.unitCost ?? 0),
+            mrp: slab.mrp == null ? null : Number(slab.mrp)
+          })),
+          selectedUnitCost,
+          selectedLineTotal: selectedUnitCost * defaultQty
+        };
+      });
+
+    res.json({
+      shopId,
+      rows: lowStockRows,
+      suppliers: {
+        atlasHonda: atlasSuppliers.map((supplier) => ({
+          id: supplier.id,
+          code: supplier.code,
+          name: supplier.name
+        })),
+        market: marketSupplier
+          ? {
+              id: marketSupplier.id,
+              code: marketSupplier.code,
+              name: marketSupplier.name
+            }
+          : null
+      }
+    });
+  })
+);
+
+purchasesRouter.post(
+  '/orders/from-low-stock',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
+  validateBody(lowStockOrderCreateSchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, atlasSupplierId, items } = req.body as z.infer<typeof lowStockOrderCreateSchema>;
+    assertShopAccess(req, shopId);
+    await assertMainStorePurchasingShop(shopId);
+
+    const duplicatePartIds = new Set<string>();
+    for (const item of items) {
+      if (duplicatePartIds.has(item.partId)) {
+        throw new HttpError(400, 'Duplicate low stock rows are not allowed.');
+      }
+      duplicatePartIds.add(item.partId);
+      if (!item.reviewed) {
+        throw new HttpError(400, 'Review every low stock line before creating the order.');
+      }
+    }
+
+    const createdOrders = await prisma.$transaction(async (tx) => {
+      const parts = await tx.part.findMany({
+        where: {
+          shopId,
+          id: { in: items.map((item) => item.partId) },
+          isArchived: false
+        },
+        include: {
+          category: { select: { name: true } },
+          purchaseSlabs: { orderBy: { minQty: 'asc' } },
+          inventoryStocks: {
+            where: { shopId },
+            select: { quantity: true, reserved: true }
+          }
+        }
+      });
+
+      if (parts.length !== items.length) {
+        throw new HttpError(400, 'One or more low stock parts are missing. Refresh the list and try again.');
+      }
+
+      const partsById = new Map(parts.map((part) => [part.id, part]));
+      const supplierIdsNeeded = new Set<string>();
+      const itemsBySupplier = new Map<string, PurchaseDraftItemInput[]>();
+
+      let atlasSupplierRecord:
+        | { id: string; code: string; name: string }
+        | null = null;
+
+      if (parts.some((part) => part.vendorType === PartVendorType.ATLAS_HONDA)) {
+        if (!atlasSupplierId) {
+          throw new HttpError(400, 'Select an Atlas Honda ordering account before creating the order.');
+        }
+        atlasSupplierRecord = await tx.supplier.findFirst({
+          where: { id: atlasSupplierId, shopId, code: { in: [...ATLAS_HONDA_ORDERING_CODES] } },
+          select: { id: true, code: true, name: true }
+        });
+        if (!atlasSupplierRecord) {
+          throw new HttpError(400, 'Selected Atlas Honda ordering account is not valid for Main Store.');
+        }
+      }
+
+      const marketSupplier = await tx.supplier.findFirst({
+        where: { shopId, code: MARKET_SUPPLIER_CODE },
+        select: { id: true, code: true, name: true }
+      });
+
+      for (const requestedItem of items) {
+        const part = partsById.get(requestedItem.partId);
+        if (!part) {
+          throw new HttpError(400, 'One or more parts are no longer available.');
+        }
+
+        const currentQty = Number(part.inventoryStocks[0]?.quantity ?? 0);
+        if (Number(part.reorderLevel) <= 0 || currentQty > Number(part.reorderLevel)) {
+          throw new HttpError(400, `Part ${part.code} is no longer in low stock. Refresh the list and try again.`);
+        }
+
+        const minimumQty = getMinimumLowStockOrderQty(Number(part.reorderLevel));
+        if (requestedItem.quantity < minimumQty) {
+          throw new HttpError(400, `Order qty for ${part.code} must be at least the reorder level (${minimumQty}).`);
+        }
+
+        const supplierId =
+          part.vendorType === PartVendorType.ATLAS_HONDA ? atlasSupplierRecord?.id : marketSupplier?.id;
+        if (!supplierId) {
+          throw new HttpError(
+            400,
+            part.vendorType === PartVendorType.ATLAS_HONDA
+              ? 'Atlas Honda ordering account is missing.'
+              : 'Market supplier is missing for Main Store.'
+          );
+        }
+
+        supplierIdsNeeded.add(supplierId);
+        const nextItems = itemsBySupplier.get(supplierId) ?? [];
+        nextItems.push({
+          partId: part.id,
+          quantity: requestedItem.quantity,
+          unitCost: resolveLowStockOrderUnitCost(part, requestedItem.quantity)
+        });
+        itemsBySupplier.set(supplierId, nextItems);
+      }
+
+      const orders: PurchaseOrderWithRelations[] = [];
+      for (const supplierId of supplierIdsNeeded) {
+        const draftItems = itemsBySupplier.get(supplierId) ?? [];
+        if (draftItems.length === 0) {
+          continue;
+        }
+        const order = await createDraftPurchaseOrder(tx, {
+          shopId,
+          supplierId,
+          createdById: req.user?.id,
+          notes: 'Auto-generated from low stock reorder desk.',
+          items: draftItems
+        });
+        orders.push(order);
+      }
+
+      return orders;
+    });
+
+    res.status(201).json({
+      createdOrders: createdOrders.map((order) => ({
+        id: order.id,
+        orderNo: order.orderNo,
+        supplier: {
+          id: order.supplier.id,
+          code: order.supplier.code,
+          name: order.supplier.name
+        },
+        itemCount: order.items.length,
+        totalAmount: Number(order.totalAmount ?? 0)
+      }))
+    });
+  })
+);
+
+purchasesRouter.get(
+  '/orders/part-overlaps',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
+  validateQuery(purchasePartOverlapQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, partId, excludeOrderId } = req.query as z.infer<typeof purchasePartOverlapQuerySchema>;
+    assertShopAccess(req, shopId);
+    await assertMainStorePurchasingShop(shopId);
+
+    const part = await prisma.part.findFirst({
+      where: {
+        id: partId,
+        shopId
+      },
+      select: {
+        id: true,
+        code: true,
+        name: true
+      }
+    });
+
+    if (!part) {
+      throw new HttpError(404, 'Selected product was not found in this shop.');
+    }
+
+    const orders = await prisma.purchaseOrder.findMany({
+      where: {
+        shopId,
+        status: { in: [...PURCHASE_OVERLAP_STATUSES] },
+        ...(excludeOrderId ? { id: { not: excludeOrderId } } : {}),
+        items: {
+          some: { partId }
+        }
+      },
+      orderBy: [{ updatedAt: 'desc' }, { orderDate: 'desc' }],
+      include: {
+        supplier: {
+          select: {
+            id: true,
+            code: true,
+            name: true
+          }
+        },
+        items: {
+          where: { partId },
+          select: {
+            quantity: true,
+            receivedQty: true,
+            returnedQty: true
+          }
+        }
+      }
+    });
+
+    const rows = orders
+      .map((order) => {
+        const orderedQty = order.items.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0);
+        const receivedQty = order.items.reduce((sum, item) => sum + Number(item.receivedQty ?? 0), 0);
+        const returnedQty = order.items.reduce((sum, item) => sum + Number(item.returnedQty ?? 0), 0);
+        return {
+          id: order.id,
+          orderNo: order.orderNo,
+          status: order.status,
+          supplier: {
+            id: order.supplier.id,
+            code: order.supplier.code,
+            name: order.supplier.name
+          },
+          orderedQty,
+          receivedQty,
+          returnedQty,
+          pendingQty: Math.max(0, orderedQty - receivedQty),
+          updatedAt: order.updatedAt
+        };
+      })
+      .filter((row) => row.orderedQty > 0);
+
+    res.json({
+      part,
+      rows
+    });
   })
 );
 
@@ -2292,78 +3248,15 @@ purchasesRouter.post(
       duplicateLines.add(item.partId);
     }
 
-    const order = await prisma.$transaction(async (tx) => {
-      const totalAmount = items.reduce((sum, item) => sum + item.quantity * item.unitCost, 0);
-      const latest = await tx.purchaseOrder.findFirst({
-        where: { orderNo: { startsWith: 'PO-' } },
-        select: { orderNo: true },
-        orderBy: { orderNo: 'desc' }
-      });
-
-      let created: PurchaseOrderWithRelations | null = null;
-
-      for (let attempt = 0; attempt < MAX_CODE_RETRIES; attempt += 1) {
-        const orderNo = nextCodeFromLatest('PO', latest?.orderNo, attempt);
-        try {
-          created = await tx.purchaseOrder.create({
-            data: {
-              shopId,
-              supplierId,
-              orderNo,
-              status: PurchaseOrderStatus.DRAFT,
-              notes,
-              totalAmount,
-              createdById: req.user?.id,
-              items: {
-                create: items.map((item) => ({
-                  partId: item.partId,
-                  quantity: item.quantity,
-                  unitCost: item.unitCost,
-                  lineTotal: item.quantity * item.unitCost,
-                  receivedQty: 0
-                }))
-              }
-            },
-            include: {
-              supplier: true,
-              submittedBy: { select: { id: true, fullName: true, username: true } },
-              items: { include: { part: true } },
-              deliveries: { include: { receivedBy: true, items: true } }
-            }
-          });
-          break;
-        } catch (error) {
-          if (isOrderNoUniqueError(error) && attempt < MAX_CODE_RETRIES - 1) {
-            continue;
-          }
-          throw error;
-        }
-      }
-
-      if (!created) {
-        throw new HttpError(500, 'Failed to generate purchase order number. Please retry.');
-      }
-
-      await audit(tx, {
+    const order = await prisma.$transaction((tx) =>
+      createDraftPurchaseOrder(tx, {
         shopId,
-        userId: req.user?.id,
-        action: 'CREATE',
-        entity: 'PurchaseOrder',
-        entityId: created.id,
-        details: {
-          orderNo: created.orderNo,
-          stage: 'DRAFT',
-          supplierCode: created.supplier.code,
-          supplierName: created.supplier.name,
-          totalAmount: Number(created.totalAmount ?? 0),
-          lineCount: created.items.length,
-          notes: created.notes ?? null,
-          lines: buildPurchaseOrderLineAuditSummary(created.items)
-        }
-      });
-
-      return created;
-    });
+        supplierId,
+        notes,
+        createdById: req.user?.id,
+        items
+      })
+    );
 
     res.status(201).json({
       ...toOrderResponse(order)
@@ -2572,7 +3465,22 @@ purchasesRouter.post(
   asyncHandler(async (req, res) => {
     const order = await prisma.purchaseOrder.findUnique({
       where: { id: req.params.id },
-      include: { items: true, supplier: true }
+      include: {
+        items: {
+          include: {
+            part: {
+              include: {
+                category: {
+                  select: {
+                    name: true
+                  }
+                }
+              }
+            }
+          }
+        },
+        supplier: true
+      }
     });
     if (!order) {
       throw new HttpError(404, 'Purchase order not found');
@@ -2592,9 +3500,23 @@ purchasesRouter.post(
     const ahlOrderNo = normalizeAhlOrderNo(req.body.ahlOrderNo);
     const paymentMethod = req.body.paymentMethod;
     const totalAmount = order.items.reduce((sum, item) => sum + Number(item.lineTotal), 0);
-    const prepaymentAmount = 0;
-    const paymentStatus = PurchasePaymentStatus.UNPAID;
-    const payableAmount = totalAmount;
+    const prepaymentAmount = Number(req.body.paidAmount ?? 0);
+    if (prepaymentAmount > totalAmount) {
+      throw new HttpError(400, `Paid amount cannot exceed purchase total ${totalAmount.toFixed(2)}.`);
+    }
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: order.shopId,
+      actionDate: new Date(),
+      actionLabel: 'purchase submissions'
+    });
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: order.shopId,
+      actionDate: order.orderDate,
+      actionLabel: 'submitting purchase orders dated in a locked month'
+    });
+    const paymentStatus = computePurchasePaymentStatus(totalAmount, prepaymentAmount);
+    const payableAmount = Math.max(totalAmount - prepaymentAmount, 0);
+    const payerAccountCode = prepaymentAmount > 0 ? req.body.payerAccountCode ?? null : null;
 
     const submitted = await prisma.$transaction(async (tx) => {
       const duplicateAhl = await tx.purchaseOrder.findFirst({
@@ -2624,24 +3546,54 @@ purchasesRouter.post(
         include: {
           supplier: true,
           submittedBy: { select: { id: true, fullName: true, username: true } },
-          items: { include: { part: true } },
+          items: {
+            include: {
+              part: {
+                include: {
+                  category: {
+                    select: {
+                      name: true
+                    }
+                  }
+                }
+              }
+            }
+          },
           deliveries: { include: { receivedBy: true, items: true } }
         }
       });
 
-      await createFinancialEntry(tx, {
-        shopId: order.shopId,
-        accountHeadCode: 'PURCHASE',
-        source: FinancialSource.PURCHASE,
-        sourceRefId: order.id,
-        description: `Purchase recorded ${updated.orderNo} | AHL ${ahlOrderNo} | Total ${totalAmount.toFixed(2)}`,
-        direction: FinancialDirection.DEBIT,
-        amount: totalAmount,
-        createdById: req.user?.id
-      });
+      const purchasePostingLines = [
+        ...buildPurchaseExpenseEntries({
+          shopId: order.shopId,
+          sourceRefId: order.id,
+          lines: buildPurchasePostingLines(
+            updated.items.map((item) => ({
+              amount: item.lineTotal,
+              part: item.part
+            }))
+          ),
+          direction: FinancialDirection.DEBIT,
+          descriptionSuffix: `recorded ${updated.orderNo} | AHL ${ahlOrderNo} | Total ${totalAmount.toFixed(2)}`,
+          createdById: req.user?.id
+        })
+      ];
+
+      if (prepaymentAmount > 0 && payerAccountCode) {
+        purchasePostingLines.push({
+          shopId: order.shopId,
+          accountHeadCode: payerAccountCode,
+          source: FinancialSource.PURCHASE,
+          sourceRefId: order.id,
+          description: `Purchase submit payment ${updated.orderNo} | AHL ${ahlOrderNo} | Paid From ${payerAccountCode} | Amount ${prepaymentAmount.toFixed(2)}`,
+          direction: FinancialDirection.CREDIT,
+          amount: prepaymentAmount,
+          createdById: req.user?.id
+        });
+      }
 
       if (payableAmount > 0) {
-        await createFinancialEntry(tx, {
+        purchasePostingLines.push({
           shopId: order.shopId,
           accountHeadCode: 'PAYABLE',
           source: FinancialSource.PURCHASE,
@@ -2652,6 +3604,10 @@ purchasesRouter.post(
           createdById: req.user?.id
         });
       }
+
+      await createBalancedFinancialEntries(tx, purchasePostingLines, {
+        label: `Purchase submit ${updated.orderNo}`
+      });
 
       await audit(tx, {
         shopId: order.shopId,
@@ -2665,9 +3621,15 @@ purchasesRouter.post(
           supplierName: updated.supplier.name,
           ahlOrderNo,
           paymentMethod,
+          paidAmount: prepaymentAmount,
+          payerAccountCode,
           totalAmount: Number(updated.totalAmount ?? 0),
           payableAmount,
-          financePosting: 'Supplier payment stays in Finance. Purchase submit creates purchase and payable only.',
+          partsReceivableQty: updated.items.reduce((sum, item) => sum + Number(item.quantity ?? 0), 0),
+          financePosting:
+            prepaymentAmount > 0
+              ? 'Purchase submit recorded purchase, paid-now treasury posting, and remaining payable.'
+              : 'Purchase submit recorded purchase and remaining payable. Later supplier payments stay in Finance.',
           paymentStatus,
           lines: buildPurchaseOrderLineAuditSummary(updated.items)
         }
@@ -2758,10 +3720,14 @@ purchasesRouter.post(
 
 purchasesRouter.post(
   '/cancel-requests/:id/review',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
   validateBody(purchaseCancellationReviewSchema),
   asyncHandler(async (req, res) => {
-    if (req.user?.roles.includes('System Admin') !== true) {
-      throw new HttpError(403, 'Purchase cancellation approval is restricted to System Admin.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'purchase-cancellation')
+    ) {
+      throw new HttpError(403, 'Purchase cancellation approval is restricted to approvers with purchase-cancellation queue access.');
     }
 
     const existingRequest = await prisma.purchaseCancellationRequest.findUnique({
@@ -2779,27 +3745,45 @@ purchasesRouter.post(
     const reviewed = await prisma.$transaction(async (tx) => {
       if (req.body.decision === 'APPROVE') {
         const order = await assertPurchaseOrderCancelable(tx, existingRequest.purchaseOrderId);
-        await createFinancialEntry(tx, {
+        await assertFinancialPeriodOpen(tx, {
           shopId: order.shopId,
-          accountHeadCode: 'PURCHASE',
-          source: FinancialSource.PURCHASE,
-          sourceRefId: order.id,
-          description: `Purchase cancellation reversal ${order.orderNo}${order.ahlOrderNo ? ` | AHL ${order.ahlOrderNo}` : ''}`,
-          direction: FinancialDirection.CREDIT,
-          amount: Number(order.totalAmount ?? 0),
-          createdById: req.user?.id
+          actionDate: new Date(),
+          actionLabel: 'purchase cancellation reversals'
         });
-
-        await createFinancialEntry(tx, {
+        await assertFinancialPeriodOpen(tx, {
           shopId: order.shopId,
-          accountHeadCode: 'PAYABLE',
-          source: FinancialSource.PURCHASE,
-          sourceRefId: order.id,
-          description: `Accounts payable reversed for cancelled purchase ${order.orderNo}`,
-          direction: FinancialDirection.DEBIT,
-          amount: Number(order.totalAmount ?? 0),
-          createdById: req.user?.id
+          actionDate: order.submittedAt ?? order.createdAt,
+          actionLabel: 'changes to recorded purchase orders'
         });
+        await createBalancedFinancialEntries(
+          tx,
+          [
+            ...buildPurchaseExpenseEntries({
+              shopId: order.shopId,
+              sourceRefId: order.id,
+              lines: buildPurchasePostingLines(
+                order.items.map((item) => ({
+                  amount: item.lineTotal,
+                  part: item.part
+                }))
+              ),
+              direction: FinancialDirection.CREDIT,
+              descriptionSuffix: `cancellation reversal ${order.orderNo}${order.ahlOrderNo ? ` | AHL ${order.ahlOrderNo}` : ''}`,
+              createdById: req.user?.id
+            }),
+            {
+              shopId: order.shopId,
+              accountHeadCode: 'PAYABLE',
+              source: FinancialSource.PURCHASE,
+              sourceRefId: order.id,
+              description: `Accounts payable reversed for cancelled purchase ${order.orderNo}`,
+              direction: FinancialDirection.DEBIT,
+              amount: Number(order.totalAmount ?? 0),
+              createdById: req.user?.id
+            }
+          ],
+          { label: `Purchase cancellation ${order.orderNo}` }
+        );
 
         await tx.purchaseOrder.update({
           where: { id: order.id },
@@ -3003,10 +3987,14 @@ purchasesRouter.post(
 
 purchasesRouter.post(
   '/return-requests/:id/review',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
   validateBody(purchaseReturnReviewSchema),
   asyncHandler(async (req, res) => {
-    if (req.user?.roles.includes('System Admin') !== true) {
-      throw new HttpError(403, 'Supplier return approval is restricted to System Admin.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'purchase-return')
+    ) {
+      throw new HttpError(403, 'Supplier return approval is restricted to approvers with purchase-return queue access.');
     }
 
     const existingRequest = await prisma.purchaseReturnRequest.findUnique({
@@ -3027,7 +4015,18 @@ purchasesRouter.post(
         include: {
           items: {
             include: {
-              part: { select: { id: true, code: true, name: true } }
+              part: {
+                select: {
+                  id: true,
+                  code: true,
+                  name: true,
+                  category: {
+                    select: {
+                      name: true
+                    }
+                  }
+                }
+              }
             }
           }
         }
@@ -3043,6 +4042,16 @@ purchasesRouter.post(
 
       if (req.body.decision === 'APPROVE') {
         const order = await assertPurchaseOrderReturnable(tx, currentRequest.purchaseOrderId);
+        await assertFinancialPeriodOpen(tx, {
+          shopId: order.shopId,
+          actionDate: new Date(),
+          actionLabel: 'supplier return reversals'
+        });
+        await assertFinancialPeriodOpen(tx, {
+          shopId: order.shopId,
+          actionDate: order.submittedAt ?? order.createdAt,
+          actionLabel: 'changes to recorded purchase orders'
+        });
         const itemIds = currentRequest.items.map((item) => item.purchaseOrderItemId);
         const partIds = currentRequest.items.map((item) => item.partId);
 
@@ -3054,7 +4063,12 @@ purchasesRouter.post(
                 select: {
                   id: true,
                   code: true,
-                  name: true
+                  name: true,
+                  category: {
+                    select: {
+                      name: true
+                    }
+                  }
                 }
               }
             }
@@ -3177,27 +4191,35 @@ purchasesRouter.post(
           });
         }
 
-        await createFinancialEntry(tx, {
-          shopId: order.shopId,
-          accountHeadCode: 'PURCHASE',
-          source: FinancialSource.PURCHASE,
-          sourceRefId: order.id,
-          description: `Supplier return reversal ${order.orderNo}${order.ahlOrderNo ? ` | AHL ${order.ahlOrderNo}` : ''}`,
-          direction: FinancialDirection.CREDIT,
-          amount: Number(currentRequest.requestAmount ?? 0),
-          createdById: req.user?.id
-        });
-
-        await createFinancialEntry(tx, {
-          shopId: order.shopId,
-          accountHeadCode: 'PAYABLE',
-          source: FinancialSource.PURCHASE,
-          sourceRefId: order.id,
-          description: `Accounts payable reduced by supplier return ${order.orderNo}`,
-          direction: FinancialDirection.DEBIT,
-          amount: Number(currentRequest.requestAmount ?? 0),
-          createdById: req.user?.id
-        });
+        await createBalancedFinancialEntries(
+          tx,
+          [
+            ...buildInventoryAssetEntries({
+              shopId: order.shopId,
+              sourceRefId: order.id,
+              lines: buildPurchasePostingLines(
+                currentRequest.items.map((item) => ({
+                  amount: item.lineAmount,
+                  part: item.part
+                }))
+              ),
+              direction: FinancialDirection.CREDIT,
+              descriptionSuffix: `supplier return ${order.orderNo}${order.ahlOrderNo ? ` | AHL ${order.ahlOrderNo}` : ''}`,
+              createdById: req.user?.id
+            }),
+            {
+              shopId: order.shopId,
+              accountHeadCode: 'PAYABLE',
+              source: FinancialSource.PURCHASE,
+              sourceRefId: order.id,
+              description: `Accounts payable reduced by supplier return ${order.orderNo}`,
+              direction: FinancialDirection.DEBIT,
+              amount: Number(currentRequest.requestAmount ?? 0),
+              createdById: req.user?.id
+            }
+          ],
+          { label: `Supplier return ${order.orderNo}` }
+        );
 
         const updatedOrder = await tx.purchaseOrder.update({
           where: { id: order.id },
@@ -3307,7 +4329,12 @@ purchasesRouter.post(
             part: {
               select: {
                 code: true,
-                name: true
+                name: true,
+                category: {
+                  select: {
+                    name: true
+                  }
+                }
               }
             }
           }
@@ -3339,6 +4366,19 @@ purchasesRouter.post(
     if (!doNo) {
       throw new HttpError(400, 'DO Number is required');
     }
+    await assertFinancialPeriodOpen(prisma, {
+      shopId: order.shopId,
+      actionDate: new Date(),
+      actionLabel: 'purchase receiving'
+    });
+
+    const costChanges: Array<{
+      partId: string;
+      partCode: string;
+      partName: string;
+      previousCost: number;
+      receivedAtCost: number;
+    }> = [];
 
     const received = await prisma.$transaction(async (tx) => {
       await assertNoPendingPurchaseCancellationRequest(tx, order.id, order.orderNo);
@@ -3360,8 +4400,15 @@ purchasesRouter.post(
         include: {
           part: {
             select: {
+              id: true,
               code: true,
-              name: true
+              name: true,
+              purchasePrice: true,
+              category: {
+                select: {
+                  name: true
+                }
+              }
             }
           }
         }
@@ -3377,6 +4424,16 @@ purchasesRouter.post(
         receivedNow: number;
         pendingBefore: number;
         pendingAfter: number;
+      }> = [];
+      const receivedPostingLines: Array<{
+        amount: number;
+        part: {
+          code?: string | null;
+          name?: string | null;
+          category?: {
+            name?: string | null;
+          } | null;
+        } | null;
       }> = [];
 
       for (const receivedItem of req.body.receivedItems) {
@@ -3407,6 +4464,10 @@ purchasesRouter.post(
           receivedNow: Number(receivedItem.receivedQty),
           pendingBefore: Number(pendingQty),
           pendingAfter: Number(pendingQty - receivedItem.receivedQty)
+        });
+        receivedPostingLines.push({
+          amount: Number(item.unitCost ?? 0) * Number(receivedItem.receivedQty ?? 0),
+          part: item.part
         });
       }
 
@@ -3449,23 +4510,72 @@ purchasesRouter.post(
           }
         });
 
-        await tx.inventoryStock.upsert({
-          where: {
-            shopId_partId: {
-              shopId: order.shopId,
-              partId: item.partId
-            }
-          },
-          create: {
+        // Create FIFO cost batch for this delivery line
+        await tx.inventoryCostBatch.create({
+          data: {
             shopId: order.shopId,
             partId: item.partId,
-            quantity: receivedItem.receivedQty,
-            reserved: 0
-          },
-          update: {
-            quantity: { increment: receivedItem.receivedQty }
+            unitCost: item.unitCost,
+            originalQty: receivedItem.receivedQty,
+            remainingQty: receivedItem.receivedQty,
+            purchasedAt: new Date(),
+            purchaseDeliveryId: delivery.id
           }
         });
+
+        const isPackagePart = (item.part.code ?? '').trim().toUpperCase().startsWith('99999');
+
+        // Detect cost changes for post-receive notification
+        const currentCost = Number(item.part.purchasePrice ?? 0);
+        const orderedCost = Number(item.unitCost ?? 0);
+        if (Math.abs(currentCost - orderedCost) > 0.001 && !isPackagePart) {
+          costChanges.push({
+            partId: item.partId,
+            partCode: item.part.code,
+            partName: item.part.name,
+            previousCost: currentCost,
+            receivedAtCost: orderedCost
+          });
+        }
+
+        if (isPackagePart) {
+          // 99999-coded parts are packages — stock goes into boxed (sealed) stock, not loose inventory
+          const pkgDef = await tx.partPackage.findFirst({
+            where: { shopId: order.shopId, code: item.part.code.trim().toUpperCase() }
+          });
+          if (pkgDef) {
+            await tx.partPackageStock.upsert({
+              where: { shopId_packageId: { shopId: order.shopId, packageId: pkgDef.id } },
+              create: { shopId: order.shopId, packageId: pkgDef.id, boxedQty: receivedItem.receivedQty },
+              update: { boxedQty: { increment: receivedItem.receivedQty } }
+            });
+          } else {
+            // No package definition yet — fall back to loose stock until package is set up
+            await tx.inventoryStock.upsert({
+              where: { shopId_partId: { shopId: order.shopId, partId: item.partId } },
+              create: { shopId: order.shopId, partId: item.partId, quantity: receivedItem.receivedQty, reserved: 0 },
+              update: { quantity: { increment: receivedItem.receivedQty } }
+            });
+          }
+        } else {
+          await tx.inventoryStock.upsert({
+            where: {
+              shopId_partId: {
+                shopId: order.shopId,
+                partId: item.partId
+              }
+            },
+            create: {
+              shopId: order.shopId,
+              partId: item.partId,
+              quantity: receivedItem.receivedQty,
+              reserved: 0
+            },
+            update: {
+              quantity: { increment: receivedItem.receivedQty }
+            }
+          });
+        }
 
         await tx.inventoryTransaction.create({
           data: {
@@ -3480,6 +4590,29 @@ purchasesRouter.post(
           }
         });
       }
+
+      await createBalancedFinancialEntries(
+        tx,
+        [
+          ...buildInventoryAssetEntries({
+            shopId: order.shopId,
+            sourceRefId: delivery.id,
+            lines: buildPurchasePostingLines(receivedPostingLines),
+            direction: FinancialDirection.DEBIT,
+            descriptionSuffix: `received ${doNo} for ${order.orderNo}`,
+            createdById: req.user?.id
+          }),
+          ...buildPurchaseExpenseEntries({
+            shopId: order.shopId,
+            sourceRefId: delivery.id,
+            lines: buildPurchasePostingLines(receivedPostingLines),
+            direction: FinancialDirection.CREDIT,
+            descriptionSuffix: `capitalized on receive ${doNo} for ${order.orderNo}`,
+            createdById: req.user?.id
+          })
+        ],
+        { label: `Purchase receive ${doNo}` }
+      );
 
       const refreshed = await tx.purchaseOrder.findUniqueOrThrow({
         where: { id: order.id },
@@ -3526,7 +4659,148 @@ purchasesRouter.post(
     });
 
     res.json({
-      ...toOrderResponse(received)
+      ...toOrderResponse(received),
+      costChanges
+    });
+  })
+);
+
+const costUpdateSchema = z.object({
+  items: z
+    .array(
+      z.object({
+        partId: z.string().uuid(),
+        newCost: z.coerce.number().positive(),
+        reason: z.string().min(1)
+      })
+    )
+    .min(1, 'At least one item is required')
+});
+
+purchasesRouter.patch(
+  '/orders/:orderId/cost-update',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
+  validateBody(costUpdateSchema),
+  asyncHandler(async (req, res) => {
+    const order = await prisma.purchaseOrder.findUnique({
+      where: { id: req.params.orderId },
+      select: { id: true, shopId: true, orderNo: true }
+    });
+    if (!order) {
+      throw new HttpError(404, 'Purchase order not found');
+    }
+
+    assertShopAccess(req, order.shopId);
+
+    const results: Array<{ partId: string; newCost: number }> = [];
+
+    for (const item of req.body.items) {
+      await prisma.part.update({
+        where: { id: item.partId },
+        data: { purchasePrice: item.newCost }
+      });
+
+      await prisma.inventoryTransaction.create({
+        data: {
+          shopId: order.shopId,
+          partId: item.partId,
+          txnType: InventoryTxnType.ADJUSTMENT_IN,
+          quantity: 0,
+          referenceType: 'PURCHASE_ORDER',
+          referenceId: order.id,
+          createdById: req.user?.id,
+          notes: `Cost price updated to ${item.newCost} after receiving PO ${order.orderNo}. Reason: ${item.reason}`
+        }
+      });
+
+      await audit(prisma, {
+        shopId: order.shopId,
+        userId: req.user?.id,
+        action: 'UPDATE',
+        entity: 'Part',
+        entityId: item.partId,
+        details: {
+          field: 'purchasePrice',
+          newCost: item.newCost,
+          reason: item.reason,
+          purchaseOrderId: order.id,
+          orderNo: order.orderNo
+        }
+      });
+
+      results.push({ partId: item.partId, newCost: item.newCost });
+    }
+
+    res.json({
+      message: `Updated purchase price for ${results.length} part(s)`,
+      updated: results
+    });
+  })
+);
+
+const costPriceApprovalSchema = z.object({
+  shopId: z.string().uuid(),
+  orderId: z.string().uuid().optional(),
+  items: z
+    .array(
+      z.object({
+        partId: z.string().uuid(),
+        currentCost: z.coerce.number().nonnegative(),
+        proposedCost: z.coerce.number().positive()
+      })
+    )
+    .min(1, 'At least one item is required'),
+  reason: z.string().min(1)
+});
+
+purchasesRouter.post(
+  '/approvals/cost-price',
+  requirePermission(PERMISSIONS.PURCHASE_MANAGE),
+  validateBody(costPriceApprovalSchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, orderId, items, reason } = req.body;
+
+    assertShopAccess(req, shopId);
+
+    const latest = await prisma.approvalRequest.findFirst({
+      where: { shopId, requestType: ApprovalRequestType.COST_PRICE_UPDATE },
+      select: { requestNo: true },
+      orderBy: { requestNo: 'desc' }
+    });
+
+    const requestNo = nextCodeFromLatest('CPR', latest?.requestNo, 0);
+
+    const created = await prisma.approvalRequest.create({
+      data: {
+        shopId,
+        requestType: ApprovalRequestType.COST_PRICE_UPDATE,
+        requestNo,
+        reason,
+        requestedById: req.user?.id,
+        referenceType: orderId ? 'PURCHASE_ORDER' : null,
+        referenceId: orderId ?? null,
+        payload: { items }
+      }
+    });
+
+    await audit(prisma, {
+      shopId,
+      userId: req.user?.id,
+      action: 'CREATE',
+      entity: 'ApprovalRequest',
+      entityId: created.id,
+      details: {
+        requestNo: created.requestNo,
+        requestType: ApprovalRequestType.COST_PRICE_UPDATE,
+        orderId: orderId ?? null,
+        itemCount: items.length,
+        reason
+      }
+    });
+
+    res.status(201).json({
+      message: `Cost price update approval request ${created.requestNo} submitted`,
+      request: created
     });
   })
 );

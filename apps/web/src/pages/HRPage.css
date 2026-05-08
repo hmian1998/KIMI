@@ -1,0 +1,88 @@
+.employee-setup-modal .ant-modal-content {
+  border-radius: 24px;
+  overflow: hidden;
+}
+
+.employee-setup-modal .ant-modal-body {
+  padding-top: 18px;
+}
+
+.employee-setup-form {
+  width: 100%;
+}
+
+.employee-setup-layout {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.employee-setup-column {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+.employee-setup-panel {
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid #e5edf7;
+  box-shadow: 0 14px 30px rgba(15, 23, 42, 0.04);
+}
+
+.employee-setup-panel .ant-card-head {
+  background: linear-gradient(135deg, #fbfdff 0%, #f4f9ff 100%);
+  border-bottom-color: #e8edf5;
+}
+
+.employee-setup-panel .ant-card-head-title {
+  font-weight: 700;
+  color: #15304c;
+}
+
+.employee-setup-panel .ant-card-body {
+  padding: 18px 18px 8px;
+}
+
+.employee-setup-panel .ant-form-item-label > label {
+  font-weight: 600;
+  color: #243b53;
+}
+
+.employee-setup-panel .ant-select-selector,
+.employee-setup-panel .ant-input,
+.employee-setup-panel .ant-input-number {
+  border-radius: 12px !important;
+}
+
+.employee-setup-photo-preview {
+  border: 1px solid #d9d9d9;
+  border-radius: 10px;
+  padding: 12px;
+  background: #fff;
+  width: fit-content;
+}
+
+.employee-setup-submit {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+.employee-setup-submit .ant-btn {
+  min-width: 200px;
+}
+
+@media (max-width: 1320px) {
+  .employee-setup-layout {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 960px) {
+  .employee-setup-layout {
+    grid-template-columns: 1fr;
+  }
+}

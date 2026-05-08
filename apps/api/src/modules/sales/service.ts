@@ -19,8 +19,10 @@ import dayjs from 'dayjs';
 import { audit } from '../../utils/audit.js';
 import { buildCode } from '../../utils/codes.js';
 import { moneyGreaterThan, toMoney } from '../../utils/decimals.js';
-import { createFinancialEntry } from '../../utils/financial.js';
+import { buildSaleRevenuePostingSplit, createBalancedFinancialEntries } from '../../utils/financial.js';
 import { HttpError } from '../../utils/errors.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
+import { allocateFifoCostBatches, materializeReferenceAllocationsAsIncomingBatches } from '../../utils/inventory-costing.js';
 import { isPageInBookRange, MANUAL_VOUCHER_MODULES, manualVoucherLabel } from '../../utils/manual-vouchers.js';
 
 export interface CreateSaleItemInput {
@@ -49,11 +51,24 @@ export interface CreateSaleInput {
   notes?: string;
   campaignId?: string;
   campaignNameSnapshot?: string;
+  /** SERVICE → INV-S-YYYYMMDD{seq}  |  QUICK → INV-Q-YYYYMMDD{seq} */
+  invoiceType?: 'SERVICE' | 'QUICK';
+  /**
+   * Admin acknowledges selling below current purchase price but above FIFO cost.
+   * Required when effectiveUnitPrice < Part.purchasePrice AND >= FIFO cost floor.
+   */
+  adminPriceOverride?: boolean;
+  /**
+   * Main Store user acknowledges that this wholesale sale will reduce stock
+   * below the recent platform demand floor for the same combined product.
+   */
+  wholesaleDemandOverride?: boolean;
   items: CreateSaleItemInput[];
 }
 
 export interface CreateSaleFlowOptions {
   skipInventoryImpact?: boolean;
+  userRoles?: string[];
 }
 
 const INVOICE_PREFIX = 'INV';
@@ -145,6 +160,45 @@ export function getSaleReceiptDescription(invoiceNo: string, paymentMethod?: str
 
 export function getSaleReceiptReversalDescription(invoiceNo: string, paymentMethod?: string | null): string {
   return `${getSalePaymentMethodLabel(paymentMethod)} reversal for ${invoiceNo}`;
+}
+
+function saleRevenueHeadLabel(accountHeadCode: string) {
+  return accountHeadCode === 'WORKSHOP_LABOUR' ? 'Workshop labour' : 'Parts sales';
+}
+
+export function buildSaleRevenueEntries(
+  input: {
+    shopId: string;
+    saleId: string;
+    invoiceNo: string;
+    items: Array<{
+      partId?: string | null;
+      lineTotal: Prisma.Decimal | number | string;
+      discount?: Prisma.Decimal | number | string | null;
+    }>;
+    discountTotal?: Prisma.Decimal | number | string | null;
+    taxTotal?: Prisma.Decimal | number | string | null;
+    direction: FinancialDirection;
+    createdById?: string;
+    descriptionPrefix: string;
+  }
+) {
+  const revenueEntries = buildSaleRevenuePostingSplit({
+    items: input.items,
+    discountTotal: input.discountTotal,
+    taxTotal: input.taxTotal
+  });
+
+  return revenueEntries.map((entry) => ({
+      shopId: input.shopId,
+      accountHeadCode: entry.accountHeadCode,
+      source: FinancialSource.SALE,
+      sourceRefId: input.saleId,
+      description: `${saleRevenueHeadLabel(entry.accountHeadCode)} ${input.descriptionPrefix} ${input.invoiceNo}`,
+      direction: input.direction,
+      amount: entry.amount,
+      createdById: input.createdById
+    }));
 }
 
 async function getManualVoucherModuleState(
@@ -449,6 +503,18 @@ export async function executeCreditSaleVoidFlow(
           createdById: userId
         }
       });
+
+      await materializeReferenceAllocationsAsIncomingBatches(db, {
+        sourceShopId: sale.shopId,
+        sourcePartId: item.partId,
+        targetShopId: sale.shopId,
+        targetPartId: item.partId,
+        quantity: Number(item.quantity ?? 0),
+        referenceType: 'SALE',
+        referenceId: sale.id,
+        referenceLineId: item.id,
+        fallbackUnitCost: item.part?.purchasePrice
+      });
     }
 
     await db.saleItem.update({
@@ -470,23 +536,24 @@ export async function executeCreditSaleVoidFlow(
     }
   });
 
-  if (netTotal > 0) {
-    await createFinancialEntry(db, {
-      shopId: sale.shopId,
-      accountHeadCode: 'SALES',
-      source: FinancialSource.SALE,
-      sourceRefId: sale.id,
-      description: `Credit sale void ${sale.invoiceNo}`,
-      direction: FinancialDirection.DEBIT,
-      amount: netTotal,
-      createdById: userId
-    });
-  }
-
+  const voidPostingLines =
+    netTotal > 0
+      ? buildSaleRevenueEntries({
+          shopId: sale.shopId,
+          saleId: sale.id,
+          invoiceNo: sale.invoiceNo,
+          items: sale.items,
+          discountTotal: sale.discountTotal,
+          taxTotal: sale.taxTotal,
+          direction: FinancialDirection.DEBIT,
+          createdById: userId,
+          descriptionPrefix: 'void'
+        })
+      : [];
   for (const payment of activePaymentVouchers) {
     const paymentMethod = normalizeSalePaymentMethod(payment.paymentMethod) ?? 'CASH';
 
-    await createFinancialEntry(db, {
+    voidPostingLines.push({
       shopId: sale.shopId,
       accountHeadCode: getSalePaymentAccountHeadCode(paymentMethod),
       source: FinancialSource.SALE,
@@ -517,7 +584,7 @@ export async function executeCreditSaleVoidFlow(
   }
 
   if (inlineReceiptAmount > 0) {
-    await createFinancialEntry(db, {
+    voidPostingLines.push({
       shopId: sale.shopId,
       accountHeadCode: getSalePaymentAccountHeadCode(sale.paymentMethod),
       source: FinancialSource.SALE,
@@ -530,7 +597,7 @@ export async function executeCreditSaleVoidFlow(
   }
 
   if (dueTotal > 0) {
-    await createFinancialEntry(db, {
+    voidPostingLines.push({
       shopId: sale.shopId,
       accountHeadCode: 'RECEIVABLE',
       source: FinancialSource.SALE,
@@ -539,6 +606,12 @@ export async function executeCreditSaleVoidFlow(
       direction: FinancialDirection.CREDIT,
       amount: dueTotal,
       createdById: userId
+    });
+  }
+
+  if (voidPostingLines.length > 1) {
+    await createBalancedFinancialEntries(db, voidPostingLines, {
+      label: `Credit sale void ${sale.invoiceNo}`
     });
   }
 
@@ -632,14 +705,25 @@ function isInvoiceNoUniqueError(error: unknown): boolean {
 
 async function generateNextInvoiceNo(
   db: PrismaClient | Prisma.TransactionClient,
+  invoiceType: 'SERVICE' | 'QUICK' | undefined,
   offset: number
 ): Promise<string> {
+  if (invoiceType === 'SERVICE' || invoiceType === 'QUICK') {
+    const letter = invoiceType === 'SERVICE' ? 'S' : 'Q';
+    const todayStr = dayjs().format('YYYYMMDD');
+    const prefix = `INV-${letter}-${todayStr}`;
+    const todayCount = await db.sale.count({
+      where: { invoiceNo: { startsWith: prefix } }
+    });
+    const seq = todayCount + offset + 1;
+    return `${prefix}${String(seq).padStart(3, '0')}`;
+  }
+  // Legacy sequential format for non-service/non-quick sales
   const latest = await db.sale.findFirst({
     where: { invoiceNo: { startsWith: `${INVOICE_PREFIX}-` } },
     select: { invoiceNo: true },
     orderBy: { invoiceNo: 'desc' }
   });
-
   const latestSequence = latest ? parseInvoiceSequence(latest.invoiceNo) : 0;
   return buildCode(INVOICE_PREFIX, latestSequence + offset);
 }
@@ -655,6 +739,7 @@ export async function createSaleFlow(
   }
 
   const skipInventoryImpact = options?.skipInventoryImpact === true;
+  const isSystemAdminOverride = options?.userRoles?.includes('System Admin') === true;
 
   const mergedInputItems = new Map<
     string,
@@ -712,16 +797,23 @@ export async function createSaleFlow(
   const mergedItems = Array.from(mergedInputItems.values());
 
   const pricingMode = input.pricingMode ?? SalePricingMode.RETAIL;
+  const saleShop = await db.shop.findUnique({
+    where: { id: input.shopId },
+    select: { id: true, code: true, supportsWholesalePricing: true }
+  });
 
-  if (pricingMode === SalePricingMode.WHOLESALE) {
-    const shop = await db.shop.findUnique({
-      where: { id: input.shopId },
-      select: { supportsWholesalePricing: true }
-    });
+  if (!saleShop) {
+    throw new HttpError(404, 'Selected shop was not found');
+  }
 
-    if (!shop?.supportsWholesalePricing) {
-      throw new HttpError(400, 'Wholesale pricing is not enabled for this shop');
-    }
+  await assertFinancialPeriodOpen(db, {
+    shopId: input.shopId,
+    actionDate: new Date(),
+    actionLabel: 'sales invoices'
+  });
+
+  if (pricingMode === SalePricingMode.WHOLESALE && !saleShop.supportsWholesalePricing) {
+    throw new HttpError(400, 'Wholesale pricing is not enabled for this shop');
   }
 
   const partsById = new Map<
@@ -731,10 +823,13 @@ export async function createSaleFlow(
       code: string;
       name: string;
       categoryName: string;
+      purchasePrice: Prisma.Decimal;
       salePrice: Prisma.Decimal;
       wholesalePrice: Prisma.Decimal;
       warrantyApplicable: boolean;
       warrantyMonths: number;
+      uniquePartId: string;
+      currentStockQty?: number;
     }
   >();
 
@@ -756,10 +851,12 @@ export async function createSaleFlow(
         code: part.code,
         name: part.name,
         categoryName: part.category.name,
+        purchasePrice: part.purchasePrice,
         salePrice: part.salePrice,
         wholesalePrice: part.wholesalePrice,
         warrantyApplicable: part.warrantyApplicable,
-        warrantyMonths: part.warrantyMonths
+        warrantyMonths: part.warrantyMonths,
+        uniquePartId: part.uniquePartId
       });
     }
 
@@ -775,6 +872,7 @@ export async function createSaleFlow(
         }
       });
 
+      const stockQuantityByPartId = new Map(stocks.map((s) => [s.partId, Number(s.quantity)]));
       const stockMap = new Map(
         stocks.map((s) => [s.partId, Math.max(0, Number(s.quantity) - Number(s.reserved ?? 0))])
       );
@@ -789,6 +887,17 @@ export async function createSaleFlow(
           );
         }
         stockMap.set(item.partId!, current - item.quantity);
+      }
+
+      for (const [partId, quantity] of stockQuantityByPartId) {
+        const existingPart = partsById.get(partId);
+        if (!existingPart) {
+          continue;
+        }
+        partsById.set(partId, {
+          ...existingPart,
+          currentStockQty: quantity
+        });
       }
     }
   }
@@ -813,6 +922,228 @@ export async function createSaleFlow(
     };
   });
 
+  // ── Service billing rules ──────────────────────────────────────────────────
+  // In service billing (invoiceType === 'SERVICE'):
+  //   1. No manual item discounts unless a campaign is active
+  //   2. With a campaign, discount per part cannot exceed 5% of retail price
+  if (input.invoiceType === 'SERVICE') {
+    for (const item of normalizedItems) {
+      if (item.discount > 0 && !input.campaignId) {
+        throw new HttpError(
+          400,
+          `Manual discounts are not allowed in service billing. Apply a campaign for "${item.description}" or remove the discount.`
+        );
+      }
+      if (item.discount > 0 && input.campaignId && item.partId) {
+        const part = partsById.get(item.partId);
+        if (part) {
+          const maxAllowedDiscount = Number(part.salePrice) * 0.05 * item.quantity;
+          if (item.discount > maxAllowedDiscount + 0.005) {
+            throw new HttpError(
+              400,
+              `Discount for "${item.description}" (${item.discount.toFixed(2)}) exceeds the 5% campaign cap of ${maxAllowedDiscount.toFixed(2)}. Reduce the discount.`
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (!skipInventoryImpact && pricingMode === SalePricingMode.WHOLESALE && saleShop.code === 'MAIN' && partIds.length > 0) {
+    const saleMoment = dayjs();
+    const fromDate = saleMoment.startOf('month').toDate();
+    const toDate = saleMoment.endOf('month').toDate();
+
+    const demandGroupKeyByPartId = new Map<string, string>();
+    for (const part of partsById.values()) {
+      demandGroupKeyByPartId.set(part.id, part.uniquePartId || `PART:${part.id}`);
+    }
+
+    const uniquePartIds = Array.from(
+      new Set(
+        Array.from(partsById.values())
+          .map((part) => part.uniquePartId)
+          .filter((value): value is string => Boolean(value))
+      )
+    );
+    const linkedParts = uniquePartIds.length
+      ? await db.part.findMany({
+          where: {
+            uniquePartId: { in: uniquePartIds },
+            isArchived: false
+          },
+          select: {
+            id: true,
+            uniquePartId: true
+          }
+        })
+      : [];
+
+    const partIdsByDemandGroup = new Map<string, string[]>();
+    for (const linkedPart of linkedParts) {
+      const rows = partIdsByDemandGroup.get(linkedPart.uniquePartId) ?? [];
+      rows.push(linkedPart.id);
+      partIdsByDemandGroup.set(linkedPart.uniquePartId, rows);
+      demandGroupKeyByPartId.set(linkedPart.id, linkedPart.uniquePartId);
+    }
+
+    for (const part of partsById.values()) {
+      const demandGroupKey = demandGroupKeyByPartId.get(part.id) ?? `PART:${part.id}`;
+      if (!partIdsByDemandGroup.has(demandGroupKey)) {
+        partIdsByDemandGroup.set(demandGroupKey, [part.id]);
+      }
+    }
+
+    const demandPartIds = Array.from(new Set(Array.from(partIdsByDemandGroup.values()).flat()));
+    const soldRows = demandPartIds.length
+      ? await db.saleItem.findMany({
+          where: {
+            partId: { in: demandPartIds },
+            sale: {
+              status: SaleStatus.CONFIRMED,
+              saleDate: { gte: fromDate, lte: toDate }
+            }
+          },
+          select: {
+            partId: true,
+            quantity: true,
+            quantityReturned: true
+          }
+        })
+      : [];
+
+    const monthlyDemandByDemandGroup = new Map<string, number>();
+    for (const soldRow of soldRows) {
+      const demandGroupKey = demandGroupKeyByPartId.get(soldRow.partId) ?? `PART:${soldRow.partId}`;
+      if (!demandGroupKey) {
+        continue;
+      }
+      const netQty = Math.max(0, Number(soldRow.quantity ?? 0) - Number(soldRow.quantityReturned ?? 0));
+      monthlyDemandByDemandGroup.set(demandGroupKey, (monthlyDemandByDemandGroup.get(demandGroupKey) ?? 0) + netQty);
+    }
+
+    const openPurchaseRows = demandPartIds.length
+      ? await db.purchaseOrderItem.findMany({
+          where: {
+            partId: { in: demandPartIds },
+            purchaseOrder: {
+              status: {
+                in: ['DRAFT', 'SUBMITTED', 'ORDERED', 'PARTIALLY_RECEIVED']
+              }
+            }
+          },
+          select: {
+            partId: true,
+            quantity: true,
+            receivedQty: true,
+            purchaseOrder: {
+              select: {
+                orderNo: true
+              }
+            }
+          }
+        })
+      : [];
+
+    const pendingPurchaseByUniquePartId = new Map<string, { qty: number; orderNos: string[] }>();
+    for (const row of openPurchaseRows) {
+      const demandGroupKey = demandGroupKeyByPartId.get(row.partId) ?? `PART:${row.partId}`;
+      const current = pendingPurchaseByUniquePartId.get(demandGroupKey) ?? { qty: 0, orderNos: [] };
+      current.qty += Math.max(0, Number(row.quantity ?? 0) - Number(row.receivedQty ?? 0));
+      if (!current.orderNos.includes(row.purchaseOrder.orderNo)) {
+        current.orderNos.push(row.purchaseOrder.orderNo);
+      }
+      pendingPurchaseByUniquePartId.set(demandGroupKey, current);
+    }
+
+    const wholesaleWarnings: string[] = [];
+    for (const item of normalizedItems.filter((row) => row.partId)) {
+      const part = partsById.get(item.partId!);
+      if (!part) {
+        continue;
+      }
+      const demandGroupKey = demandGroupKeyByPartId.get(part.id) ?? `PART:${part.id}`;
+      const monthlyDemand = Math.max(0, Math.ceil(monthlyDemandByDemandGroup.get(demandGroupKey) ?? 0));
+      if (monthlyDemand <= 0) {
+        continue;
+      }
+      const currentStockQty = Number(part.currentStockQty ?? 0);
+      const projectedRemaining = Math.max(0, currentStockQty - Number(item.quantity ?? 0));
+      if (projectedRemaining >= monthlyDemand) {
+        continue;
+      }
+
+      const purchaseContext = pendingPurchaseByUniquePartId.get(demandGroupKey) ?? { qty: 0, orderNos: [] };
+      wholesaleWarnings.push(
+        `${item.description}: monthly platform sold ${monthlyDemand}, current MAIN stock ${currentStockQty}, after this sale ${projectedRemaining}, already in open purchase orders ${purchaseContext.qty} (${purchaseContext.orderNos.join(', ') || 'NONE'}).`
+      );
+    }
+
+    if (wholesaleWarnings.length > 0 && !input.wholesaleDemandOverride) {
+      throw new HttpError(
+        428,
+        `Main Store wholesale caution. ${wholesaleWarnings.join(' ')} Review demand and purchase coverage before proceeding.`
+      );
+    }
+  }
+
+  // ── FIFO cost floor check (counter / quick sales only) ────────────────────
+  // Applies only when inventory is impacted (not for service billing where
+  // parts are given before billing). Blocks sale if sell price < FIFO cost;
+  // requires admin acknowledgment if sell price < current Part.purchasePrice
+  // but still above FIFO cost (old cheap batch available).
+  if (!skipInventoryImpact && partIds.length > 0) {
+    const invoiceLevelDiscountTotal = Number(input.discountTotal ?? 0);
+    const grossBeforeInvoiceDiscount = normalizedItems.reduce((sum, item) => sum + item.quantity * item.unitPrice, 0);
+
+    for (const item of normalizedItems.filter((x) => x.partId)) {
+      const part = partsById.get(item.partId!);
+      const batches = await db.inventoryCostBatch.findMany({
+        where: { shopId: input.shopId, partId: item.partId!, remainingQty: { gt: 0 } },
+        orderBy: { purchasedAt: 'asc' }
+      });
+
+      const currentCost = Number(part?.purchasePrice ?? 0);
+      if (batches.length > 0 || currentCost > 0) {
+        let remaining = item.quantity;
+        let totalCost = 0;
+        for (const batch of batches) {
+          if (remaining <= 0) break;
+          const consumed = Math.min(remaining, batch.remainingQty);
+          totalCost += consumed * Number(batch.unitCost);
+          remaining -= consumed;
+        }
+        if (remaining > 0 && currentCost > 0) {
+          totalCost += remaining * currentCost;
+          remaining = 0;
+        }
+        const fifoUnitCost = item.quantity > 0 ? totalCost / item.quantity : 0;
+        const lineGross = item.quantity * item.unitPrice;
+        const sharedInvoiceDiscount =
+          grossBeforeInvoiceDiscount > 0 ? (invoiceLevelDiscountTotal * lineGross) / grossBeforeInvoiceDiscount : 0;
+        const effectiveNetUnitPrice = (lineGross - item.discount - sharedInvoiceDiscount) / item.quantity;
+
+        if (effectiveNetUnitPrice < fifoUnitCost - 0.005) {
+          throw new HttpError(
+            400,
+            `Cannot sell "${item.description}" below FIFO cost price (${fifoUnitCost.toFixed(2)}). Current sell price per unit: ${effectiveNetUnitPrice.toFixed(2)}.`
+          );
+        }
+        if (
+          currentCost > 0 &&
+          effectiveNetUnitPrice < currentCost - 0.005 &&
+          effectiveNetUnitPrice >= fifoUnitCost - 0.005 &&
+          !(input.adminPriceOverride && isSystemAdminOverride)
+        ) {
+          throw new HttpError(
+            422,
+            `Price for "${item.description}" (${effectiveNetUnitPrice.toFixed(2)}/unit) is below current cost (${currentCost.toFixed(2)}) but above FIFO cost (${fifoUnitCost.toFixed(2)}). Admin acknowledgment required.`
+          );
+        }
+      }
+    }
+  }
+
   const saleItemRows = normalizedItems.map(({ warrantyProvider, ...row }) => row);
 
   const normalizedItemWarrantyMeta = new Map<string, { months: number; provider?: string }>();
@@ -833,17 +1164,12 @@ export async function createSaleFlow(
   const dueTotal = netTotal - paidTotal;
   const normalizedPaymentMethod = normalizeSalePaymentMethod(input.paymentMethod);
   const effectivePaymentMethod = paidTotal > 0 ? normalizedPaymentMethod ?? 'CASH' : null;
-  const saleShop = await db.shop.findUnique({
-    where: { id: input.shopId },
-    select: { id: true, code: true }
-  });
-
-  if (!saleShop) {
-    throw new HttpError(404, 'Selected shop was not found');
-  }
-
   if (paidTotal < 0) {
     throw new HttpError(400, 'Paid amount cannot be negative');
+  }
+
+  if (netTotal < 0) {
+    throw new HttpError(400, 'Discount and tax combination cannot make net total negative');
   }
 
   if (moneyGreaterThan(toMoney(paidTotal), toMoney(netTotal))) {
@@ -891,7 +1217,7 @@ export async function createSaleFlow(
     | null = null;
 
   for (let attempt = 0; attempt < MAX_INVOICE_RETRIES; attempt += 1) {
-    const invoiceNo = await generateNextInvoiceNo(db, attempt);
+    const invoiceNo = await generateNextInvoiceNo(db, input.invoiceType, attempt);
 
     try {
       createdSale = await db.sale.create({
@@ -952,6 +1278,12 @@ export async function createSaleFlow(
   }
 
   if (!skipInventoryImpact) {
+    const saleItemIdByKey = new Map<string, string>();
+    for (const item of createdSale.items) {
+      const key = item.partId ? `PART:${item.partId}` : `DESC:${item.description.toLowerCase()}`;
+      saleItemIdByKey.set(key, item.id);
+    }
+
     for (const item of normalizedItems.filter((x) => x.partId)) {
       // Atomic check-and-decrement: only proceeds if sufficient stock still exists.
       // This eliminates the race condition between the earlier stock-availability
@@ -985,6 +1317,18 @@ export async function createSaleFlow(
           notes: `Sold in invoice ${createdSale.invoiceNo}`,
           createdById: userId
         }
+      });
+
+      await allocateFifoCostBatches(db, {
+        shopId: input.shopId,
+        partId: item.partId!,
+        quantity: item.quantity,
+        fallbackUnitCost: partsById.get(item.partId!)?.purchasePrice ?? 0,
+        referenceType: 'SALE',
+        referenceId: createdSale.id,
+        referenceLineId: saleItemIdByKey.get(`PART:${item.partId!}`) ?? null,
+        notes: `Sold in invoice ${createdSale.invoiceNo}`,
+        expectedStockQty: (partsById.get(item.partId!) as { currentStockQty?: number } | undefined)?.currentStockQty ?? item.quantity
       });
     }
 
@@ -1055,19 +1399,22 @@ export async function createSaleFlow(
     });
   }
 
-  await createFinancialEntry(db, {
-    shopId: input.shopId,
-    accountHeadCode: 'SALES',
-    source: FinancialSource.SALE,
-    sourceRefId: createdSale.id,
-    description: `Sales invoice ${createdSale.invoiceNo}`,
-    direction: FinancialDirection.CREDIT,
-    amount: netTotal,
-    createdById: userId
-  });
+  const salePostingLines = [
+    ...buildSaleRevenueEntries({
+      shopId: input.shopId,
+      saleId: createdSale.id,
+      invoiceNo: createdSale.invoiceNo,
+      items: createdSale.items,
+      discountTotal: createdSale.discountTotal,
+      taxTotal: createdSale.taxTotal,
+      direction: FinancialDirection.CREDIT,
+      createdById: userId,
+      descriptionPrefix: 'invoice'
+    })
+  ];
 
   if (Number(createdSale.paidTotal) > 0) {
-    await createFinancialEntry(db, {
+    salePostingLines.push({
       shopId: input.shopId,
       accountHeadCode: getSalePaymentAccountHeadCode(createdSale.paymentMethod),
       source: FinancialSource.SALE,
@@ -1080,7 +1427,7 @@ export async function createSaleFlow(
   }
 
   if (Number(createdSale.dueTotal) > 0) {
-    await createFinancialEntry(db, {
+    salePostingLines.push({
       shopId: input.shopId,
       accountHeadCode: 'RECEIVABLE',
       source: FinancialSource.SALE,
@@ -1089,6 +1436,12 @@ export async function createSaleFlow(
       direction: FinancialDirection.DEBIT,
       amount: dueTotal,
       createdById: userId
+    });
+  }
+
+  if (salePostingLines.length > 0) {
+    await createBalancedFinancialEntries(db, salePostingLines, {
+      label: `Sale ${createdSale.invoiceNo}`
     });
   }
 

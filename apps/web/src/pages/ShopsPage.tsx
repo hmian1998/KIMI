@@ -2,6 +2,8 @@ import { Alert, Button, Card, Checkbox, Col, Form, Input, InputNumber, Modal, Ro
 import { useEffect, useMemo, useState } from 'react';
 import { api, getApiErrorMessage } from '../api/client';
 import { useAuth } from '../context/AuthContext';
+import { toUppercaseValue } from '../utils/text';
+import './ShopsPage.css';
 
 interface ShopRow {
   id: string;
@@ -12,6 +14,7 @@ interface ShopRow {
   email?: string | null;
   receiptHeaderTitle?: string | null;
   receiptHeaderSubtitle?: string | null;
+  printLogoDataUrl?: string | null;
   receiptFooterLine1?: string | null;
   receiptFooterLine2?: string | null;
   receiptFooterLine3?: string | null;
@@ -23,7 +26,21 @@ interface ShopRow {
   supportsPurchasing: boolean;
   supportsSales: boolean;
   supportsServices: boolean;
+  supportsShowroom: boolean;
+  supportsInterShopTransfers: boolean;
+  servicePlatformManagedByParts: boolean;
   maxPlatforms: number;
+  operatingOpenHour: number;
+  operatingOpenMinute: number;
+  operatingCloseHour: number;
+  operatingCloseMinute: number;
+  attendanceCutoffHour: number;
+  attendanceCutoffMinute: number;
+  lateAttendanceWindowMinutes: number;
+  overtimeLimitMinutes: number;
+  monthlySalesTarget: number;
+  monthlyPurchaseTarget: number;
+  monthlyWorkshopTarget: number;
   isActive: boolean;
 }
 
@@ -40,6 +57,7 @@ const DEFAULT_FORM_VALUES = {
   email: '',
   receiptHeaderTitle: '',
   receiptHeaderSubtitle: '',
+  printLogoDataUrl: '',
   receiptFooterLine1: '',
   receiptFooterLine2: '',
   receiptFooterLine3: '',
@@ -52,9 +70,35 @@ const DEFAULT_FORM_VALUES = {
   supportsPurchasing: true,
   supportsSales: true,
   supportsServices: true,
+  supportsShowroom: false,
+  supportsInterShopTransfers: true,
+  servicePlatformManagedByParts: false,
   maxPlatforms: 24,
+  operatingOpenHour: 9,
+  operatingOpenMinute: 0,
+  operatingCloseHour: 21,
+  operatingCloseMinute: 0,
+  attendanceCutoffHour: 10,
+  attendanceCutoffMinute: 0,
+  lateAttendanceWindowMinutes: 30,
+  monthlySalesTarget: 0,
+  monthlyPurchaseTarget: 0,
+  monthlyWorkshopTarget: 0,
   isActive: true
 };
+
+function formatTimeLabel(hour?: number | null, minute?: number | null): string {
+  if (typeof hour !== 'number' || typeof minute !== 'number') {
+    return '-';
+  }
+  const date = new Date(Date.UTC(2000, 0, 1, hour, minute, 0));
+  return new Intl.DateTimeFormat('en-PK', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true,
+    timeZone: 'UTC'
+  }).format(date);
+}
 
 export function ShopsPage() {
   const { user } = useAuth();
@@ -105,7 +149,15 @@ export function ShopsPage() {
         row.supportsPurchasing ? 'purchase' : '',
         row.supportsSales ? 'sales' : '',
         row.supportsServices ? 'service' : '',
+        row.supportsShowroom ? '3s showroom' : '',
         row.maxPlatforms,
+        formatTimeLabel(row.operatingOpenHour, row.operatingOpenMinute),
+        formatTimeLabel(row.operatingCloseHour, row.operatingCloseMinute),
+        formatTimeLabel(row.attendanceCutoffHour, row.attendanceCutoffMinute),
+        `${row.lateAttendanceWindowMinutes} minute late window`,
+        row.monthlySalesTarget,
+        row.monthlyPurchaseTarget,
+        row.monthlyWorkshopTarget,
         row.isActive ? 'active' : 'inactive'
       ]
         .filter(Boolean)
@@ -128,6 +180,7 @@ export function ShopsPage() {
             email: shop.email ?? '',
             receiptHeaderTitle: shop.receiptHeaderTitle ?? '',
             receiptHeaderSubtitle: shop.receiptHeaderSubtitle ?? '',
+            printLogoDataUrl: shop.printLogoDataUrl ?? '',
             receiptFooterLine1: shop.receiptFooterLine1 ?? '',
             receiptFooterLine2: shop.receiptFooterLine2 ?? '',
             receiptFooterLine3: shop.receiptFooterLine3 ?? '',
@@ -135,12 +188,24 @@ export function ShopsPage() {
             bankAccountName: shop.bankAccountName ?? '',
             bankAccountNumber: shop.bankAccountNumber ?? '',
             qrCaption: shop.qrCaption ?? '',
-            overtimeLimitMinutes: (shop as any).overtimeLimitMinutes ?? 120,
+            overtimeLimitMinutes: shop.overtimeLimitMinutes ?? 120,
             supportsWholesalePricing: shop.supportsWholesalePricing,
             supportsPurchasing: shop.supportsPurchasing,
             supportsSales: shop.supportsSales,
             supportsServices: shop.supportsServices,
+            supportsShowroom: shop.supportsShowroom,
+            servicePlatformManagedByParts: shop.servicePlatformManagedByParts,
             maxPlatforms: shop.maxPlatforms,
+            operatingOpenHour: shop.operatingOpenHour ?? 9,
+            operatingOpenMinute: shop.operatingOpenMinute ?? 0,
+            operatingCloseHour: shop.operatingCloseHour ?? 21,
+            operatingCloseMinute: shop.operatingCloseMinute ?? 0,
+            attendanceCutoffHour: shop.attendanceCutoffHour ?? 10,
+            attendanceCutoffMinute: shop.attendanceCutoffMinute ?? 0,
+            lateAttendanceWindowMinutes: shop.lateAttendanceWindowMinutes ?? 30,
+            monthlySalesTarget: shop.monthlySalesTarget ?? 0,
+            monthlyPurchaseTarget: shop.monthlyPurchaseTarget ?? 0,
+            monthlyWorkshopTarget: shop.monthlyWorkshopTarget ?? 0,
             isActive: shop.isActive
           }
         : DEFAULT_FORM_VALUES
@@ -191,13 +256,15 @@ export function ShopsPage() {
         open={shopModalOpen}
         title={editingShop ? `Edit Shop Setup - ${editingShop.code}` : 'Create Shop'}
         footer={null}
-        destroyOnClose={false}
-        width={760}
+        destroyOnHidden={false}
+        width={1380}
+        className="shop-setup-modal"
         onCancel={closeShopModal}
       >
         <Form
           form={form}
           layout="vertical"
+          className="shop-setup-form"
           initialValues={DEFAULT_FORM_VALUES}
           onFinish={async (values) => {
             try {
@@ -221,127 +288,318 @@ export function ShopsPage() {
           }}
         >
           {shopFeedback ? <Alert style={{ marginBottom: 12 }} type={shopFeedback.type} showIcon message={shopFeedback.message} /> : null}
+          <div className="shop-setup-layout">
+            <div className="shop-setup-column">
+              <Card size="small" title="Basic Shop Details" className="shop-setup-panel">
+                <Row gutter={12}>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="code" label="Shop Code" rules={[{ required: true }]}>
+                      <Input onChange={(event) => form.setFieldsValue({ code: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="name" label="Shop Name" rules={[{ required: true }]}>
+                      <Input onChange={(event) => form.setFieldsValue({ name: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24}>
+                    <Form.Item name="address" label="Address">
+                      <Input onChange={(event) => form.setFieldsValue({ address: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="phone" label="Phone">
+                      <Input />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="email" label="Email">
+                      <Input />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
 
-          <Card size="small" title="Basic Shop Details" style={{ marginBottom: 16 }}>
-            <Row gutter={12}>
-              <Col xs={24} md={12}>
-                <Form.Item name="code" label="Shop Code" rules={[{ required: true }]}>
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="name" label="Shop Name" rules={[{ required: true }]}>
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24}>
-                <Form.Item name="address" label="Address">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="phone" label="Phone">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="email" label="Email">
-                  <Input />
-                </Form.Item>
-              </Col>
-            </Row>
-          </Card>
+              <Card size="small" title="Capabilities" className="shop-setup-panel">
+                <Space wrap size={[24, 12]}>
+                  <Form.Item name="supportsWholesalePricing" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Wholesale pricing enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="supportsPurchasing" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Purchasing enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="supportsSales" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Sales enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="supportsServices" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Services enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="supportsShowroom" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>3S showroom enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item name="supportsInterShopTransfers" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Inter-shop transfers enabled</Checkbox>
+                  </Form.Item>
+                  <Form.Item noStyle shouldUpdate={(prev, next) => prev.supportsServices !== next.supportsServices}>
+                    {({ getFieldValue }) => (
+                      <Form.Item name="servicePlatformManagedByParts" valuePropName="checked" style={{ marginBottom: 0 }}>
+                        <Checkbox disabled={!getFieldValue('supportsServices')}>Parts manage service platform screen</Checkbox>
+                      </Form.Item>
+                    )}
+                  </Form.Item>
+                  <Form.Item name="isActive" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Checkbox>Active</Checkbox>
+                  </Form.Item>
+                </Space>
+                <Row gutter={12} style={{ marginTop: 16 }}>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="maxPlatforms" label="Max Platforms">
+                      <InputNumber min={0} max={200} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="overtimeLimitMinutes" label="Service Overtime Limit (minutes)">
+                      <InputNumber min={30} max={1440} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
+            </div>
 
-          <Card size="small" title="Capabilities" style={{ marginBottom: 16 }}>
-            <Space wrap size={[24, 12]}>
-              <Form.Item name="supportsWholesalePricing" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Checkbox>Wholesale pricing enabled</Checkbox>
-              </Form.Item>
-              <Form.Item name="supportsPurchasing" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Checkbox>Purchasing enabled</Checkbox>
-              </Form.Item>
-              <Form.Item name="supportsSales" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Checkbox>Sales enabled</Checkbox>
-              </Form.Item>
-              <Form.Item name="supportsServices" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Checkbox>Services enabled</Checkbox>
-              </Form.Item>
-              <Form.Item name="isActive" valuePropName="checked" style={{ marginBottom: 0 }}>
-                <Checkbox>Active</Checkbox>
-              </Form.Item>
-            </Space>
-            <Row gutter={12} style={{ marginTop: 16 }}>
-              <Col xs={24} md={12}>
-                <Form.Item name="maxPlatforms" label="Max Platforms">
-                  <InputNumber min={0} max={200} style={{ width: '100%' }} />
-                </Form.Item>
-              </Col>
-            </Row>
-          </Card>
+            <div className="shop-setup-column">
+              <Card size="small" title="Operating Rules" className="shop-setup-panel">
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="Attendance and shop timings now live here"
+                  description="These values drive attendance opening, cutoff labels, late submission windows, and shop-hour messaging across HR and daily operations."
+                />
+                <Row gutter={12}>
+                  <Col xs={24} md={12}>
+                    <Typography.Text strong>Shop Opening Time</Typography.Text>
+                    <Row gutter={12} style={{ marginTop: 8 }}>
+                      <Col span={12}>
+                        <Form.Item name="operatingOpenHour" label="Opening Hour" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={23} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="operatingOpenMinute" label="Opening Minute" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={59} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Typography.Text strong>Shop Closing Time</Typography.Text>
+                    <Row gutter={12} style={{ marginTop: 8 }}>
+                      <Col span={12}>
+                        <Form.Item name="operatingCloseHour" label="Closing Hour" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={23} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="operatingCloseMinute" label="Closing Minute" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={59} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Typography.Text strong>Attendance Cutoff</Typography.Text>
+                    <Row gutter={12} style={{ marginTop: 8 }}>
+                      <Col span={12}>
+                        <Form.Item name="attendanceCutoffHour" label="Cutoff Hour" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={23} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                      <Col span={12}>
+                        <Form.Item name="attendanceCutoffMinute" label="Cutoff Minute" rules={[{ required: true }]}>
+                          <InputNumber min={0} max={59} style={{ width: '100%' }} />
+                        </Form.Item>
+                      </Col>
+                    </Row>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item
+                      name="lateAttendanceWindowMinutes"
+                      label="Late Attendance Window (minutes)"
+                      rules={[{ required: true }]}
+                    >
+                      <InputNumber min={5} max={240} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
 
-          <Card size="small" title="Invoice & Receipt Header / Footer" style={{ marginBottom: 16 }}>
-            <Row gutter={12}>
-              <Col xs={24} md={12}>
-                <Form.Item name="receiptHeaderTitle" label="Header Title">
-                  <Input placeholder="Defaults to shop name if left blank" />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="receiptHeaderSubtitle" label="Header Subtitle">
-                  <Input placeholder="Optional second line under title" />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={8}>
-                <Form.Item name="receiptFooterLine1" label="Footer Line 1">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={8}>
-                <Form.Item name="receiptFooterLine2" label="Footer Line 2">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={8}>
-                <Form.Item name="receiptFooterLine3" label="Footer Line 3">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="qrCaption" label="QR Code Caption on Prints" tooltip="Text shown below QR code on all receipts/invoices. Default: 'Scan to Verify'">
-                  <Input placeholder="Scan to Verify" maxLength={60} />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={12}>
-                <Form.Item name="overtimeLimitMinutes" label="Service Overtime Limit (minutes)">
-                  <InputNumber min={30} max={1440} style={{ width: '100%' }} />
-                </Form.Item>
-              </Col>
-            </Row>
-          </Card>
+              <Card size="small" title="Owner Targets" className="shop-setup-panel">
+                <Alert
+                  type="info"
+                  showIcon
+                  style={{ marginBottom: 16 }}
+                  message="Monthly dashboard targets"
+                  description="These targets feed the owner dashboard so each shop card can show actual, target, and shortfall for sales, workshop billing, and purchases."
+                />
+                <Row gutter={12}>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="monthlySalesTarget" label="Monthly Sales Target">
+                      <InputNumber min={0} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="monthlyWorkshopTarget" label="Monthly Workshop Target">
+                      <InputNumber min={0} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="monthlyPurchaseTarget" label="Monthly Purchase Target">
+                      <InputNumber min={0} style={{ width: '100%' }} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
+            </div>
 
-          <Card size="small" title="Daily Sheet / Bank Defaults" style={{ marginBottom: 16 }}>
-            <Row gutter={12}>
-              <Col xs={24} md={8}>
-                <Form.Item name="bankName" label="Bank Name">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={8}>
-                <Form.Item name="bankAccountName" label="Account Name">
-                  <Input />
-                </Form.Item>
-              </Col>
-              <Col xs={24} md={8}>
-                <Form.Item name="bankAccountNumber" label="Account Number">
-                  <Input />
-                </Form.Item>
-              </Col>
-            </Row>
-          </Card>
+            <div className="shop-setup-column">
+              <Card size="small" title="Invoice & Receipt Identity" className="shop-setup-panel">
+                <Row gutter={12}>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="receiptHeaderTitle" label="Header Title">
+                      <Input
+                        placeholder="Defaults to shop name if left blank"
+                        onChange={(event) => form.setFieldsValue({ receiptHeaderTitle: toUppercaseValue(event.target.value) })}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="receiptHeaderSubtitle" label="Header Subtitle">
+                      <Input
+                        placeholder="Optional second line under title"
+                        onChange={(event) => form.setFieldsValue({ receiptHeaderSubtitle: toUppercaseValue(event.target.value) })}
+                      />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24}>
+                    <Form.Item shouldUpdate noStyle>
+                      {() => {
+                        const currentLogoDataUrl = form.getFieldValue('printLogoDataUrl') as string | undefined;
+                        return (
+                          <Form.Item label="Print Logo">
+                            <Space direction="vertical" size={10} style={{ width: '100%' }}>
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                                onChange={(event) => {
+                                  const file = event.target.files?.[0];
+                                  if (!file) {
+                                    return;
+                                  }
+                                  if (file.size > 1024 * 1024) {
+                                    message.error('Keep the logo under 1 MB.');
+                                    event.target.value = '';
+                                    return;
+                                  }
+                                  const reader = new FileReader();
+                                  reader.onload = () => {
+                                    const result = typeof reader.result === 'string' ? reader.result : '';
+                                    form.setFieldsValue({ printLogoDataUrl: result });
+                                  };
+                                  reader.onerror = () => {
+                                    message.error('Failed to read logo file.');
+                                  };
+                                  reader.readAsDataURL(file);
+                                  event.target.value = '';
+                                }}
+                              />
+                              <Space wrap>
+                                <Button
+                                  size="small"
+                                  onClick={() => form.setFieldsValue({ printLogoDataUrl: '' })}
+                                  disabled={!currentLogoDataUrl}
+                                >
+                                  Clear Logo
+                                </Button>
+                                <Typography.Text type="secondary">
+                                  Used in branded printable AI reports.
+                                </Typography.Text>
+                              </Space>
+                              {currentLogoDataUrl ? (
+                                <div
+                                  style={{
+                                    border: '1px solid #d9d9d9',
+                                    borderRadius: 8,
+                                    padding: 12,
+                                    background: '#fff'
+                                  }}
+                                >
+                                  <img
+                                    src={currentLogoDataUrl}
+                                    alt="Shop logo preview"
+                                    style={{ maxHeight: 72, maxWidth: '100%', objectFit: 'contain' }}
+                                  />
+                                </div>
+                              ) : null}
+                            </Space>
+                          </Form.Item>
+                        );
+                      }}
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={4}>
+                    <Form.Item name="receiptFooterLine1" label="Footer Line 1">
+                      <Input onChange={(event) => form.setFieldsValue({ receiptFooterLine1: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={4}>
+                    <Form.Item name="receiptFooterLine2" label="Footer Line 2">
+                      <Input onChange={(event) => form.setFieldsValue({ receiptFooterLine2: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={4}>
+                    <Form.Item name="receiptFooterLine3" label="Footer Line 3">
+                      <Input onChange={(event) => form.setFieldsValue({ receiptFooterLine3: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Form.Item name="qrCaption" label="QR Code Caption on Prints" tooltip="Text shown below QR code on all receipts/invoices. Default: 'Scan to Verify'">
+                      <Input
+                        placeholder="Scan to Verify"
+                        maxLength={60}
+                        onChange={(event) => form.setFieldsValue({ qrCaption: toUppercaseValue(event.target.value) })}
+                      />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
 
-          <Button htmlType="submit" type="primary" block>
-            {editingShop ? 'Update Shop Setup' : 'Save Shop'}
-          </Button>
+              <Card size="small" title="Daily Sheet / Bank Defaults" className="shop-setup-panel">
+                <Row gutter={12}>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="bankName" label="Bank Name">
+                      <Input onChange={(event) => form.setFieldsValue({ bankName: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="bankAccountName" label="Account Name">
+                      <Input onChange={(event) => form.setFieldsValue({ bankAccountName: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={8}>
+                    <Form.Item name="bankAccountNumber" label="Account Number">
+                      <Input onChange={(event) => form.setFieldsValue({ bankAccountNumber: toUppercaseValue(event.target.value) })} />
+                    </Form.Item>
+                  </Col>
+                </Row>
+              </Card>
+            </div>
+          </div>
+
+          <div className="shop-setup-submit">
+            <Button htmlType="submit" type="primary">
+              {editingShop ? 'Update Shop Setup' : 'Save Shop'}
+            </Button>
+          </div>
         </Form>
       </Modal>
 
@@ -376,10 +634,34 @@ export function ShopsPage() {
                       row.supportsWholesalePricing ? 'Wholesale' : null,
                       row.supportsPurchasing ? 'Purchase' : null,
                       row.supportsSales ? 'Sales' : null,
-                      row.supportsServices ? `Service (${row.maxPlatforms})` : 'No Service'
+                      row.supportsServices ? `Service (${row.maxPlatforms})` : 'No Service',
+                      row.supportsShowroom ? '3S Showroom' : null,
+                      row.supportsInterShopTransfers ? 'Transfers' : 'No Transfers',
+                      row.servicePlatformManagedByParts ? 'Parts Platform Flow' : null
                     ].filter(Boolean);
                     return labels.join(', ');
                   }
+                },
+                {
+                  title: 'Operating Rules',
+                  width: 280,
+                  render: (_, row) =>
+                    `${formatTimeLabel(row.operatingOpenHour, row.operatingOpenMinute)} - ${formatTimeLabel(
+                      row.operatingCloseHour,
+                      row.operatingCloseMinute
+                    )} | Cutoff ${formatTimeLabel(row.attendanceCutoffHour, row.attendanceCutoffMinute)} | Late ${
+                      row.lateAttendanceWindowMinutes
+                    }m`
+                },
+                {
+                  title: 'Monthly Targets',
+                  width: 260,
+                  render: (_, row) =>
+                    [
+                      `Sales ${Number(row.monthlySalesTarget ?? 0).toLocaleString()}`,
+                      `Workshop ${Number(row.monthlyWorkshopTarget ?? 0).toLocaleString()}`,
+                      `Purchase ${Number(row.monthlyPurchaseTarget ?? 0).toLocaleString()}`
+                    ].join(' | ')
                 },
                 {
                   title: 'Receipt Header',

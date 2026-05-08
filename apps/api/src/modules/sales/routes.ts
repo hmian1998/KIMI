@@ -2,11 +2,14 @@ import { Router } from 'express';
 import {
   CreditSaleVoidRequestStatus,
   CreditVoucherEditRequestStatus,
+  FbrPosInvoiceStatus,
   FinancialDirection,
   FinancialSource,
+  IntegrationProvider,
   InventoryTxnType,
   Prisma,
   PrismaClient,
+  PurchaseOrderStatus,
   SaleDraftStage,
   SalePricingMode,
   SaleReturnRequestStatus,
@@ -21,9 +24,14 @@ import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission, requireRole } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
+import { hasApprovalAccess } from '../../utils/control-suite.js';
 import { HttpError } from '../../utils/errors.js';
-import { createFinancialEntry } from '../../utils/financial.js';
+import { parseFbrPosSettings, syncSaleToFbrPos } from '../../utils/fbr-pos.js';
+import { buildSalesRevenuePostingSplitFromBaseAmounts, createBalancedFinancialEntries } from '../../utils/financial.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
+import { materializeReferenceAllocationsAsIncomingBatches } from '../../utils/inventory-costing.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
+import { normalizeUppercaseText } from '../../utils/text-normalization.js';
 import {
   buildBrandProfile,
   buildTrackingCode,
@@ -33,6 +41,7 @@ import {
   renderThermalReceiptPage
 } from '../../utils/thermal-print.js';
 import {
+  buildSaleRevenueEntries,
   createSaleFlow,
   executeCreditSaleVoidFlow,
   getCreditSaleVoidCandidate,
@@ -51,11 +60,14 @@ const saleSchema = z.object({
   discountTotal: z.coerce.number().nonnegative().optional(),
   taxTotal: z.coerce.number().nonnegative().optional(),
   paidTotal: z.coerce.number().nonnegative().optional(),
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
+  invoiceType: z.enum(['SERVICE', 'QUICK']).optional(),
+  adminPriceOverride: z.boolean().optional(),
+  wholesaleDemandOverride: z.boolean().optional(),
   items: z.array(
     z.object({
       partId: z.string().uuid().optional(),
-      description: z.string().optional(),
+      description: z.string().trim().transform(normalizeUppercaseText).optional(),
       quantity: z.coerce.number().int().min(1),
       unitPrice: z.coerce.number().positive().optional(),
       discount: z.coerce.number().nonnegative().optional(),
@@ -74,6 +86,65 @@ const saleListQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(300).default(120)
 });
 
+function buildSaleReturnRevenueEntries(
+  input: {
+    shopId: string;
+    saleId: string;
+    invoiceNo: string;
+    selectedItems: Array<{
+      item: {
+        partId?: string | null;
+        quantity: number;
+        unitPrice: Prisma.Decimal | number | string;
+        discount: Prisma.Decimal | number | string;
+      };
+      requestedQty: number;
+    }>;
+    invoiceDiscountShare: number;
+    taxShare: number;
+    createdById?: string;
+  }
+) {
+  const partsBaseAmount = input.selectedItems.reduce((sum, entry) => {
+    if (!entry.item.partId) {
+      return sum;
+    }
+    const baseQty = Number(entry.item.quantity);
+    const lineSubTotal = entry.requestedQty * Number(entry.item.unitPrice);
+    const lineDiscountShare = baseQty > 0 ? Number(entry.item.discount) * (entry.requestedQty / baseQty) : 0;
+    return sum + (lineSubTotal - lineDiscountShare);
+  }, 0);
+  const labourBaseAmount = input.selectedItems.reduce((sum, entry) => {
+    if (entry.item.partId) {
+      return sum;
+    }
+    const baseQty = Number(entry.item.quantity);
+    const lineSubTotal = entry.requestedQty * Number(entry.item.unitPrice);
+    const lineDiscountShare = baseQty > 0 ? Number(entry.item.discount) * (entry.requestedQty / baseQty) : 0;
+    return sum + (lineSubTotal - lineDiscountShare);
+  }, 0);
+  const revenueEntries = buildSalesRevenuePostingSplitFromBaseAmounts({
+    partsBaseAmount,
+    labourBaseAmount,
+    netAdjustmentAmount: input.taxShare - input.invoiceDiscountShare
+  });
+
+  return revenueEntries.map((entry) => ({
+      shopId: input.shopId,
+      accountHeadCode: entry.accountHeadCode,
+      source: FinancialSource.SALE,
+      sourceRefId: input.saleId,
+      description: `${entry.accountHeadCode === 'WORKSHOP_LABOUR' ? 'Workshop labour' : 'Parts sales'} return ${input.invoiceNo}`,
+      direction: FinancialDirection.DEBIT,
+      amount: entry.amount,
+      createdById: input.createdById
+    }));
+}
+
+const wholesaleReserveQuerySchema = z.object({
+  shopId: z.string().uuid()
+});
+
 const saleDraftListQuerySchema = z.object({
   shopId: z.string().uuid(),
   q: z.string().trim().min(1).max(120).optional(),
@@ -85,12 +156,12 @@ const saleDraftCreateSchema = z.object({
   shopId: z.string().uuid(),
   customerId: z.string().uuid().nullable().optional(),
   pricingMode: z.nativeEnum(SalePricingMode).optional(),
-  notes: z.string().trim().max(500).optional()
+  notes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
 });
 
 const saleDraftUpdateSchema = z.object({
   pricingMode: z.nativeEnum(SalePricingMode).optional(),
-  notes: z.string().trim().max(500).nullable().optional()
+  notes: z.string().trim().max(500).transform(normalizeUppercaseText).nullable().optional()
 });
 
 const saleDraftStageSchema = z.object({
@@ -116,15 +187,15 @@ const saleDraftConfirmSchema = z.object({
   discountTotal: z.coerce.number().nonnegative().optional(),
   taxTotal: z.coerce.number().nonnegative().optional(),
   paidTotal: z.coerce.number().nonnegative().optional(),
-  notes: z.string().trim().max(500).optional()
+  notes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
 });
 
 const saleDraftCancelSchema = z.object({
-  reason: z.string().trim().min(3).max(400).optional()
+  reason: z.string().trim().min(3).max(400).transform(normalizeUppercaseText).optional()
 });
 
 const saleReturnSchema = z.object({
-  reason: z.string().trim().min(5).max(400),
+  reason: z.string().trim().min(5).max(400).transform(normalizeUppercaseText),
   items: z
     .array(
       z.object({
@@ -145,7 +216,7 @@ const saleReturnRequestListQuerySchema = z.object({
 const saleReturnReviewSchema = z
   .object({
     decision: z.enum(['APPROVE', 'REJECT']),
-    reviewNotes: z.string().trim().max(500).optional()
+    reviewNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 5)) {
@@ -158,20 +229,20 @@ const saleReturnReviewSchema = z
   });
 
 const creditSaleVoidRequestSchema = z.object({
-  reason: z.string().trim().min(5).max(500)
+  reason: z.string().trim().min(5).max(500).transform(normalizeUppercaseText)
 });
 
 const creditVoucherEditRequestSchema = z.object({
   newBookNo: z.coerce.number().int().min(1),
   newPageNo: z.coerce.number().int().min(1),
-  reason: z.string().trim().min(5).max(500),
-  detailNotes: z.string().trim().max(1000).optional()
+  reason: z.string().trim().min(5).max(500).transform(normalizeUppercaseText),
+  detailNotes: z.string().trim().max(1000).transform(normalizeUppercaseText).optional()
 });
 
 const creditVoucherEditReviewSchema = z
   .object({
     decision: z.enum(['APPROVE', 'REJECT']),
-    reviewNotes: z.string().trim().max(500).optional()
+    reviewNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 5)) {
@@ -186,7 +257,7 @@ const creditVoucherEditReviewSchema = z
 const creditSaleVoidReviewSchema = z
   .object({
     decision: z.enum(['APPROVE', 'REJECT']),
-    reviewNotes: z.string().trim().max(500).optional()
+    reviewNotes: z.string().trim().max(500).transform(normalizeUppercaseText).optional()
   })
   .superRefine((value, ctx) => {
     if (value.decision === 'REJECT' && (!value.reviewNotes || value.reviewNotes.trim().length < 5)) {
@@ -202,6 +273,14 @@ const DRAFT_DEMAND_PREFIX = 'DMD';
 const INVOICE_PREFIX = 'INV';
 const RETURN_REQUEST_PREFIX = 'RTR';
 const MAX_DOCUMENT_RETRIES = 12;
+
+async function attachFbrPosSnapshot<T extends { id: string }>(sale: T) {
+  const snapshot = await syncSaleToFbrPos(prisma, sale.id);
+  return {
+    ...sale,
+    ...snapshot
+  };
+}
 
 type DraftSaleWithRelations = Prisma.SaleGetPayload<{
   include: {
@@ -710,6 +789,18 @@ async function executeSaleReturn(
           createdById: userId
         }
       });
+
+      await materializeReferenceAllocationsAsIncomingBatches(tx, {
+        sourceShopId: sale.shopId,
+        sourcePartId: item.partId!,
+        targetShopId: sale.shopId,
+        targetPartId: item.partId!,
+        quantity: requestedQty,
+        referenceType: 'SALE',
+        referenceId: sale.id,
+        referenceLineId: item.id,
+        fallbackUnitCost: entry.item.part?.purchasePrice
+      });
     })
   );
 
@@ -746,19 +837,29 @@ async function executeSaleReturn(
     })
   );
 
-  await createFinancialEntry(tx, {
-    shopId: sale.shopId,
-    accountHeadCode: 'SALES',
-    source: FinancialSource.SALE,
-    sourceRefId: sale.id,
-    description: `Sales return ${sale.invoiceNo}`,
-    direction: FinancialDirection.DEBIT,
-    amount: returnNetTotal,
-    createdById: userId
-  });
+  const returnPostingLines: Array<{
+    shopId: string;
+    accountHeadCode: string;
+    source: FinancialSource;
+    sourceRefId?: string;
+    description: string;
+    direction: FinancialDirection;
+    amount: number;
+    createdById?: string;
+  }> = [
+    ...buildSaleReturnRevenueEntries({
+      shopId: sale.shopId,
+      saleId: sale.id,
+      invoiceNo: sale.invoiceNo,
+      selectedItems,
+      invoiceDiscountShare,
+      taxShare,
+      createdById: userId
+    })
+  ];
 
   if (refundablePaid > 0) {
-    await createFinancialEntry(tx, {
+    returnPostingLines.push({
       shopId: sale.shopId,
       accountHeadCode: getSalePaymentAccountHeadCode(sale.paymentMethod),
       source: FinancialSource.SALE,
@@ -771,7 +872,7 @@ async function executeSaleReturn(
   }
 
   if (receivableReduction > 0) {
-    await createFinancialEntry(tx, {
+    returnPostingLines.push({
       shopId: sale.shopId,
       accountHeadCode: 'RECEIVABLE',
       source: FinancialSource.SALE,
@@ -780,6 +881,12 @@ async function executeSaleReturn(
       direction: FinancialDirection.CREDIT,
       amount: receivableReduction,
       createdById: userId
+    });
+  }
+
+  if (returnPostingLines.length > 1) {
+    await createBalancedFinancialEntries(tx, returnPostingLines, {
+      label: `Sale return ${sale.invoiceNo}`
     });
   }
 
@@ -1016,6 +1123,138 @@ async function createSaleReturnRequest(
 }
 
 salesRouter.get(
+  '/wholesale-demand-reserve',
+  requirePermission(PERMISSIONS.SALES_MANAGE),
+  validateQuery(wholesaleReserveQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId } = req.query as z.infer<typeof wholesaleReserveQuerySchema>;
+    assertShopAccess(req, shopId);
+
+    const shop = await prisma.shop.findUnique({
+      where: { id: shopId },
+      select: { code: true, supportsWholesalePricing: true }
+    });
+
+    if (!shop) {
+      throw new HttpError(404, 'Shop not found');
+    }
+
+    if (shop.code !== 'MAIN' || !shop.supportsWholesalePricing) {
+      return res.json({ rows: [] });
+    }
+
+    const mainParts = await prisma.part.findMany({
+      where: {
+        shopId,
+        isArchived: false
+      },
+      select: {
+        id: true,
+        uniquePartId: true
+      }
+    });
+
+    const demandGroupKeyByPartId = new Map<string, string>();
+    const demandGroupKeys = new Set<string>();
+    for (const part of mainParts) {
+      const demandGroupKey = part.uniquePartId || `PART:${part.id}`;
+      demandGroupKeyByPartId.set(part.id, demandGroupKey);
+      demandGroupKeys.add(demandGroupKey);
+    }
+
+    const uniquePartIds = Array.from(
+      new Set(mainParts.map((part) => part.uniquePartId).filter((value): value is string => Boolean(value)))
+    );
+    const linkedParts = uniquePartIds.length
+      ? await prisma.part.findMany({
+          where: {
+            uniquePartId: { in: uniquePartIds },
+            isArchived: false
+          },
+          select: {
+            id: true,
+            uniquePartId: true
+          }
+        })
+      : [];
+
+    for (const linkedPart of linkedParts) {
+      demandGroupKeyByPartId.set(linkedPart.id, linkedPart.uniquePartId);
+      demandGroupKeys.add(linkedPart.uniquePartId);
+    }
+
+    const currentMonthStart = dayjs().startOf('month').toDate();
+    const currentMonthEnd = dayjs().endOf('month').toDate();
+    const allPartIds = Array.from(new Set([...mainParts.map((part) => part.id), ...linkedParts.map((part) => part.id)]));
+
+    const soldRows = allPartIds.length
+      ? await prisma.saleItem.findMany({
+          where: {
+            partId: { in: allPartIds },
+            sale: {
+              status: SaleStatus.CONFIRMED,
+              saleDate: { gte: currentMonthStart, lte: currentMonthEnd }
+            }
+          },
+          select: {
+            partId: true,
+            quantity: true,
+            quantityReturned: true
+          }
+        })
+      : [];
+
+    const reserveByGroup = new Map<string, number>();
+    for (const row of soldRows) {
+      const demandGroupKey = demandGroupKeyByPartId.get(row.partId) ?? `PART:${row.partId}`;
+      const netQty = Math.max(0, Number(row.quantity ?? 0) - Number(row.quantityReturned ?? 0));
+      reserveByGroup.set(demandGroupKey, (reserveByGroup.get(demandGroupKey) ?? 0) + netQty);
+    }
+
+    const openPurchaseRows = allPartIds.length
+      ? await prisma.purchaseOrderItem.findMany({
+          where: {
+            partId: { in: allPartIds },
+            purchaseOrder: {
+              status: {
+                in: [
+                  PurchaseOrderStatus.DRAFT,
+                  PurchaseOrderStatus.SUBMITTED,
+                  PurchaseOrderStatus.ORDERED,
+                  PurchaseOrderStatus.PARTIALLY_RECEIVED
+                ]
+              }
+            }
+          },
+          select: {
+            partId: true,
+            quantity: true,
+            receivedQty: true
+          }
+        })
+      : [];
+
+    const onOrderByGroup = new Map<string, number>();
+    for (const row of openPurchaseRows) {
+      const demandGroupKey = demandGroupKeyByPartId.get(row.partId) ?? `PART:${row.partId}`;
+      const pendingQty = Math.max(0, Number(row.quantity ?? 0) - Number(row.receivedQty ?? 0));
+      onOrderByGroup.set(demandGroupKey, (onOrderByGroup.get(demandGroupKey) ?? 0) + pendingQty);
+    }
+
+    res.json({
+      rows: mainParts.map((part) => {
+        const demandGroupKey = demandGroupKeyByPartId.get(part.id) ?? `PART:${part.id}`;
+        return {
+          partId: part.id,
+          reserveQty: Math.max(0, Math.ceil(reserveByGroup.get(demandGroupKey) ?? 0)),
+          onOrderQty: Math.max(0, Math.ceil(onOrderByGroup.get(demandGroupKey) ?? 0))
+        };
+      })
+    });
+  })
+);
+
+salesRouter.get(
   '/',
   validateQuery(saleListQuerySchema),
   asyncHandler(async (req, res) => {
@@ -1235,8 +1474,11 @@ salesRouter.post(
   requirePermission(PERMISSIONS.SALES_MANAGE),
   validateBody(saleReturnReviewSchema),
   asyncHandler(async (req, res) => {
-    if (!req.user?.roles.includes('System Admin')) {
-      throw new HttpError(403, 'System Admin access required to review return requests');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'sale-return')
+    ) {
+      throw new HttpError(403, 'Sale return review is restricted to approvers with sale-return queue access.');
     }
 
     const request = await prisma.saleReturnRequest.findUnique({
@@ -1321,6 +1563,17 @@ salesRouter.post(
 
         return { request: rejectedRequest, sale: null };
       }
+
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.shopId,
+        actionDate: new Date(),
+        actionLabel: 'sale return reversals'
+      });
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.shopId,
+        actionDate: request.sale.saleDate,
+        actionLabel: 'changes to recorded sales invoices'
+      });
 
       const returnedSale = await executeSaleReturn(
         tx,
@@ -2130,19 +2383,22 @@ salesRouter.post(
             }
           }
 
-          await createFinancialEntry(tx, {
-            shopId: updatedSale.shopId,
-            accountHeadCode: 'SALES',
-            source: FinancialSource.SALE,
-            sourceRefId: updatedSale.id,
-            description: `Sales invoice ${updatedSale.invoiceNo}`,
-            direction: FinancialDirection.CREDIT,
-            amount: netTotal,
-            createdById: req.user?.id
-          });
+          const draftPostingLines = [
+            ...buildSaleRevenueEntries({
+              shopId: updatedSale.shopId,
+              saleId: updatedSale.id,
+              invoiceNo: updatedSale.invoiceNo,
+              items: updatedSale.items,
+              discountTotal: updatedSale.discountTotal,
+              taxTotal: updatedSale.taxTotal,
+              direction: FinancialDirection.CREDIT,
+              createdById: req.user?.id,
+              descriptionPrefix: 'invoice'
+            })
+          ];
 
           if (paidTotal > 0) {
-            await createFinancialEntry(tx, {
+            draftPostingLines.push({
               shopId: updatedSale.shopId,
               accountHeadCode: getSalePaymentAccountHeadCode(updatedSale.paymentMethod),
               source: FinancialSource.SALE,
@@ -2155,7 +2411,7 @@ salesRouter.post(
           }
 
           if (dueTotal > 0) {
-            await createFinancialEntry(tx, {
+            draftPostingLines.push({
               shopId: updatedSale.shopId,
               accountHeadCode: 'RECEIVABLE',
               source: FinancialSource.SALE,
@@ -2164,6 +2420,12 @@ salesRouter.post(
               direction: FinancialDirection.DEBIT,
               amount: dueTotal,
               createdById: req.user?.id
+            });
+          }
+
+          if (draftPostingLines.length > 0) {
+            await createBalancedFinancialEntries(tx, draftPostingLines, {
+              label: `Draft sale confirm ${updatedSale.invoiceNo}`
             });
           }
 
@@ -2197,7 +2459,8 @@ salesRouter.post(
       throw new HttpError(500, 'Failed to generate invoice number. Please retry.');
     }
 
-    res.json(confirmedSale);
+    const sale = await attachFbrPosSnapshot(confirmedSale);
+    res.json(sale);
   })
 );
 
@@ -2371,9 +2634,18 @@ salesRouter.post(
 
 salesRouter.post(
   '/credit-void-requests/:id/review',
-  requireRole(['System Admin'], 'Credit sale void approval is restricted to System Admin'),
   validateBody(creditSaleVoidReviewSchema),
   asyncHandler(async (req, res) => {
+    const canReviewCreditVoid =
+      req.user?.roles.includes('System Admin') === true ||
+      ((req.user?.permissions.includes(PERMISSIONS.SALES_MANAGE) ||
+        req.user?.permissions.includes(PERMISSIONS.ACCOUNTS_MANAGE)) &&
+        hasApprovalAccess(req.user?.approvalAccess, 'credit-sale-void'));
+
+    if (!canReviewCreditVoid) {
+      throw new HttpError(403, 'Credit sale void approval is restricted to approvers with credit-sale-void queue access.');
+    }
+
     const existingRequest = await prisma.creditSaleVoidRequest.findUnique({
       where: { id: req.params.id }
     });
@@ -2388,6 +2660,17 @@ salesRouter.post(
 
     const reviewed = await prisma.$transaction(async (tx) => {
       if (req.body.decision === 'APPROVE') {
+        const sale = await getCreditSaleVoidCandidate(tx, existingRequest.saleId);
+        await assertFinancialPeriodOpen(tx, {
+          shopId: sale.shopId,
+          actionDate: new Date(),
+          actionLabel: 'credit sale void reversals'
+        });
+        await assertFinancialPeriodOpen(tx, {
+          shopId: sale.shopId,
+          actionDate: sale.saleDate,
+          actionLabel: 'changes to recorded sales invoices'
+        });
         await executeCreditSaleVoidFlow(tx, existingRequest.saleId, existingRequest.reason, req.user?.id);
       }
 
@@ -2617,7 +2900,10 @@ salesRouter.post(
   asyncHandler(async (req, res) => {
     assertShopAccess(req, req.body.shopId);
 
-    const sale = await prisma.$transaction((tx) => createSaleFlow(tx, req.body, req.user?.id));
+    const createdSale = await prisma.$transaction((tx) =>
+      createSaleFlow(tx, req.body, req.user?.id, { userRoles: req.user?.roles })
+    );
+    const sale = await attachFbrPosSnapshot(createdSale);
     res.status(201).json(sale);
   })
 );
@@ -2629,7 +2915,18 @@ salesRouter.get(
       where: { id: req.params.id },
       include: {
         customer: true,
-        shop: true,
+        shop: {
+          include: {
+            integrationConfigs: {
+              where: {
+                provider: IntegrationProvider.FBR_POS,
+                isActive: true
+              },
+              orderBy: { updatedAt: 'desc' },
+              take: 1
+            }
+          }
+        },
         serviceJob: {
           select: {
             id: true,
@@ -2688,6 +2985,41 @@ salesRouter.get(
   })
 );
 
+salesRouter.post(
+  '/:id/fbr-pos/retry',
+  asyncHandler(async (req, res) => {
+    const canRetryFbrPos =
+      req.user?.roles.includes('System Admin') ||
+      req.user?.permissions.includes(PERMISSIONS.SALES_MANAGE) ||
+      req.user?.permissions.includes(PERMISSIONS.SERVICE_MANAGE);
+
+    if (!canRetryFbrPos) {
+      throw new HttpError(403, 'Sales or Service access is required to retry FBR POS sync.');
+    }
+
+    const sale = await prisma.sale.findUniqueOrThrow({
+      where: { id: req.params.id },
+      select: {
+        id: true,
+        shopId: true,
+        invoiceNo: true,
+        status: true
+      }
+    });
+    assertShopAccess(req, sale.shopId);
+
+    if (sale.status !== SaleStatus.CONFIRMED) {
+      throw new HttpError(409, `FBR POS sync is allowed only for confirmed invoices. ${sale.invoiceNo} is ${sale.status}.`);
+    }
+
+    const snapshot = await syncSaleToFbrPos(prisma, sale.id);
+    res.json({
+      invoiceNo: sale.invoiceNo,
+      ...snapshot
+    });
+  })
+);
+
 salesRouter.get(
   '/:id/print',
   asyncHandler(async (req, res) => {
@@ -2695,7 +3027,18 @@ salesRouter.get(
       where: { id: req.params.id },
       include: {
         customer: true,
-        shop: true,
+        shop: {
+          include: {
+            integrationConfigs: {
+              where: {
+                provider: IntegrationProvider.FBR_POS,
+                isActive: true
+              },
+              orderBy: { updatedAt: 'desc' },
+              take: 1
+            }
+          }
+        },
         serviceJob: {
           select: {
             id: true,
@@ -2711,6 +3054,18 @@ salesRouter.get(
               select: {
                 fullName: true,
                 username: true
+              }
+            },
+            assignedEmployee: {
+              select: {
+                fullName: true,
+                employeeNo: true
+              }
+            },
+            platform: {
+              select: {
+                platformNo: true,
+                name: true
               }
             }
           }
@@ -2736,6 +3091,11 @@ salesRouter.get(
     const approvedCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.APPROVED;
     const pendingCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.REQUESTED;
     const rejectedCreditVoid = latestCreditVoidRequest?.status === CreditSaleVoidRequestStatus.REJECTED;
+    const fbrPrintSettings = parseFbrPosSettings(sale.shop.integrationConfigs[0]?.settings ?? null);
+    const shouldPrintPartsOnlyNote =
+      fbrPrintSettings.printPartsOnlyNote === true &&
+      sale.items.some((item) => Boolean(item.partId)) &&
+      sale.items.some((item) => !item.partId);
 
     // Payment label for bold display
     const dueAmount = Number(sale.dueTotal ?? 0);
@@ -2789,7 +3149,8 @@ salesRouter.get(
       isServiceInvoice ? 'SERVICE-BILL' : 'SALE-BILL',
       sale.invoiceNo
     );
-    const qrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
+    const trackingQrValue = buildTrackingUrl(req, trackingCode) || trackingCode;
+    const printQrValue = sale.fbrPosQrPayload?.trim() || trackingQrValue;
 
     await createPrintLog(prisma, {
       shopId: sale.shopId,
@@ -2797,10 +3158,12 @@ salesRouter.get(
       sourceId: sale.id,
       documentRef: sale.invoiceNo,
       trackingCode,
-      qrValue,
+      qrValue: printQrValue,
       printedById: req.user?.id,
       payloadSnapshot: {
         invoiceNo: sale.invoiceNo,
+        fbrPosInvoiceNo: sale.fbrPosInvoiceNo ?? null,
+        fbrPosStatus: sale.fbrPosStatus,
         businessName,
         customerName: contactName ?? null,
         regNumber: sale.serviceJob?.vehicleRegistrationNo ?? null,
@@ -2814,23 +3177,34 @@ salesRouter.get(
       brand: buildBrandProfile(sale.shop),
       metaLines: [
         `Invoice: ${sale.invoiceNo}`,
+        sale.fbrPosInvoiceNo ? { text: `FBR Invoice: ${sale.fbrPosInvoiceNo}`, bold: true } : '',
         `Bill Date & Time: ${dayjs(sale.saleDate).format('DD-MMM-YYYY hh:mm A')}`,
         { text: `${isServiceInvoice ? 'Reg Number' : 'Business Name'}: ${businessName}`, bold: true },
-        contactName && contactName !== businessName ? `Contact: ${contactName}` : '',
+        isServiceInvoice && contactName
+          ? { text: `Cust Name: ${contactName}`, bold: true }
+          : (!isServiceInvoice && contactName && contactName !== businessName ? `Cust Name: ${contactName}` : ''),
         { text: `Mobile: ${customerPhone}`, bold: true },
-        sale.customer?.address?.trim() ? `Address: ${sale.customer.address.trim()}` : '',
-        sale.serviceJob?.jobNo ? `Job Card: ${sale.serviceJob.jobNo}` : '',
+        isServiceInvoice && sale.serviceJob?.platform
+          ? `Platform: P-${sale.serviceJob.platform.platformNo} ${sale.serviceJob.platform.name}`
+          : '',
         sale.serviceJob?.vehicleChassisNo ? `Chassis #: ${sale.serviceJob.vehicleChassisNo}` : '',
         sale.serviceJob?.vehicleEngineNo ? `Engine #: ${sale.serviceJob.vehicleEngineNo}` : '',
         sale.serviceJob?.vehicleModel ? `Vehicle: ${[sale.serviceJob.vehicleType, sale.serviceJob.vehicleMake, sale.serviceJob.vehicleModel].filter(Boolean).join(' ')}` : '',
-        sale.serviceJob?.assignedTo?.fullName || sale.serviceJob?.assignedTo?.username
-          ? `Mechanic: ${sale.serviceJob?.assignedTo?.fullName ?? sale.serviceJob?.assignedTo?.username}`
+        sale.serviceJob?.assignedEmployee?.fullName || sale.serviceJob?.assignedTo?.fullName || sale.serviceJob?.assignedTo?.username
+          ? `Mechanic: ${sale.serviceJob?.assignedEmployee?.fullName ?? sale.serviceJob?.assignedTo?.fullName ?? sale.serviceJob?.assignedTo?.username}`
           : '',
-        sale.serviceJob?.odometerKm != null ? `Reading (KM): ${sale.serviceJob.odometerKm}` : '',
         sale.manualBookNo && sale.manualPageNo
           ? `Credit Voucher: B# ${sale.manualBookNo} | P# ${sale.manualPageNo} | Paid: ${formatMoney(paidAmount)} | Due: ${formatMoney(dueAmount)}`
           : ''
       ].filter(Boolean),
+      highlightLines:
+        isServiceInvoice && sale.serviceJob?.odometerKm != null
+          ? [
+              { label: 'READING KM', value: sale.serviceJob.odometerKm, emphasize: true },
+              { label: 'NEXT OIL KM', value: Number(sale.serviceJob.odometerKm) + 1000, emphasize: true },
+              { label: 'NEXT TUNING KM', value: Number(sale.serviceJob.odometerKm) + 1000, emphasize: true }
+            ]
+          : [],
       sections: isServiceInvoice
         ? [
             {
@@ -2890,7 +3264,16 @@ salesRouter.get(
           ? `VOIDED through approved admin control.${latestCreditVoidRequest?.reason ? ` Reason: ${latestCreditVoidRequest.reason}` : ''}`
           : '',
         sale.status === SaleStatus.CANCELLED && !approvedCreditVoid ? 'This invoice has been returned/cancelled.' : '',
-        latestCreditVoidRequest?.reviewNotes && !approvedCreditVoid ? `Review: ${latestCreditVoidRequest.reviewNotes}` : ''
+        latestCreditVoidRequest?.reviewNotes && !approvedCreditVoid ? `Review: ${latestCreditVoidRequest.reviewNotes}` : '',
+        sale.fbrPosStatus === FbrPosInvoiceStatus.FAILED
+          ? `FBR POS sync failed${sale.fbrPosError ? `: ${sale.fbrPosError}` : '. Retry sync before using this as a final FBR bill.'}`
+          : '',
+        sale.fbrPosStatus === FbrPosInvoiceStatus.PENDING
+          ? 'FBR POS sync is still pending. Retry sync before using this as a final FBR bill.'
+          : '',
+        shouldPrintPartsOnlyNote
+          ? 'FBR POS covers spare parts only.'
+          : ''
       ].filter(Boolean),
       statusBanner: approvedCreditVoid
         ? { kind: 'muted', text: `VOIDED ${sale.invoiceNo}` }
@@ -2904,9 +3287,11 @@ salesRouter.get(
                 }`
               }
             : null,
-      qrValue,
-      qrCaption: sale.shop.qrCaption?.trim() || 'Scan to Verify',
+      qrValue: printQrValue,
+      qrCaption: sale.fbrPosInvoiceNo ? 'FBR POS VERIFIED' : sale.shop.qrCaption?.trim() || 'Scan to Verify',
       trackingCode
+      ,
+      fbrPosInvoiceNo: sale.fbrPosInvoiceNo ?? undefined
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');

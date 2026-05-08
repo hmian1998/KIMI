@@ -6,34 +6,42 @@ import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
+import {
+  buildA4PrintBrandProfile,
+  renderA4MetaTable,
+  renderA4Panel,
+  renderA4ReportDocument
+} from '../../utils/a4-print.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
 import { HttpError } from '../../utils/errors.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
+import { allocateFifoCostBatches, materializeReferenceAllocationsAsIncomingBatches } from '../../utils/inventory-costing.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
 import { sendSMS } from '../../utils/sms.js';
+import { normalizeUppercaseText } from '../../utils/text-normalization.js';
 import {
-  buildBrandProfile,
   buildTrackingCode,
   buildTrackingUrl,
   createPrintLog,
-  renderThermalReceiptPage
+  escapeHtml
 } from '../../utils/thermal-print.js';
 
 const requestSchema = z.object({
   fromShopId: z.string().uuid(),
   toShopId: z.string().uuid(),
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
   items: z.array(
     z.object({
       partId: z.string().uuid(),
       quantityRequested: z.coerce.number().int().min(1),
-      notes: z.string().optional()
+      notes: z.string().trim().transform(normalizeUppercaseText).optional()
     })
   )
 });
 
 const reviewSchema = z.object({
   decision: z.enum(['APPROVE', 'REJECT']),
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
   items: z
     .array(
       z.object({
@@ -45,7 +53,7 @@ const reviewSchema = z.object({
 });
 
 const dispatchSchema = z.object({
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
   items: z.array(
     z.object({
       partId: z.string().uuid(),
@@ -55,7 +63,7 @@ const dispatchSchema = z.object({
 });
 
 const receiveSchema = z.object({
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
   items: z.array(
     z.object({
       partId: z.string().uuid(),
@@ -66,7 +74,7 @@ const receiveSchema = z.object({
 });
 
 const verifyReturnSchema = z.object({
-  notes: z.string().optional(),
+  notes: z.string().trim().transform(normalizeUppercaseText).optional(),
   items: z.array(
     z.object({
       partId: z.string().uuid(),
@@ -76,7 +84,7 @@ const verifyReturnSchema = z.object({
 });
 
 const cancelSchema = z.object({
-  notes: z.string().optional()
+  notes: z.string().trim().transform(normalizeUppercaseText).optional()
 });
 
 const requestsListQuerySchema = z.object({
@@ -93,9 +101,44 @@ const supplierCatalogQuerySchema = z.object({
 
 type ReceiveBody = z.infer<typeof receiveSchema>;
 type VerifyReturnBody = z.infer<typeof verifyReturnSchema>;
+type TransferCapabilityShop = {
+  id: string;
+  code: string;
+  name: string;
+  supportsInterShopTransfers: boolean;
+};
 
 export const transfersRouter = Router();
 transfersRouter.use(authRequired);
+
+async function getTransferCapabilityShopOrThrow(shopId: string, roleLabel: string): Promise<TransferCapabilityShop> {
+  const shop = await prisma.shop.findUnique({
+    where: { id: shopId },
+    select: {
+      id: true,
+      code: true,
+      name: true,
+      supportsInterShopTransfers: true
+    }
+  });
+
+  if (!shop) {
+    throw new HttpError(404, `${roleLabel} shop not found`);
+  }
+
+  if (!shop.supportsInterShopTransfers) {
+    throw new HttpError(400, `${shop.code} is not enabled for inter-shop transfers`);
+  }
+
+  return shop;
+}
+
+async function assertTransferPairEnabled(fromShopId: string, toShopId: string) {
+  await Promise.all([
+    getTransferCapabilityShopOrThrow(fromShopId, 'Requesting'),
+    getTransferCapabilityShopOrThrow(toShopId, 'Supplying')
+  ]);
+}
 
 async function generateTransferRequestNo(tx: Prisma.TransactionClient, offset = 0) {
   const latest = await tx.interShopRequest.findFirst({
@@ -104,42 +147,6 @@ async function generateTransferRequestNo(tx: Prisma.TransactionClient, offset = 
   });
 
   return nextCodeFromLatest('TRF', latest?.requestNo, offset);
-}
-
-function renderPrintPage(title: string, body: string) {
-  return `<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${title}</title>
-    <style>
-      @page { size: A4; margin: 12mm; }
-      body { font-family: Arial, sans-serif; margin: 0; color: #111; }
-      .sheet { max-width: 780px; margin: 0 auto; }
-      .head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
-      .title { font-size: 21px; font-weight: 700; margin: 0; }
-      .muted { color: #666; font-size: 12px; }
-      .meta { width: 100%; border-collapse: collapse; margin: 10px 0 12px; }
-      .meta td { border: 1px solid #ddd; padding: 7px; font-size: 13px; }
-      table.items { width: 100%; border-collapse: collapse; margin-top: 8px; }
-      table.items th, table.items td { border: 1px solid #ddd; padding: 7px; font-size: 13px; text-align: left; }
-      table.items th { background: #fafafa; }
-      .num { text-align: right; }
-      .note { margin-top: 12px; font-size: 13px; }
-      .print-note { margin-top: 16px; font-size: 11px; color: #666; }
-      @media print { .print-note { display: none; } }
-    </style>
-  </head>
-  <body>
-    <div class="sheet">${body}</div>
-    <script>
-      window.addEventListener('load', function () {
-        setTimeout(function () { window.print(); }, 160);
-      });
-    </script>
-  </body>
-</html>`;
 }
 
 async function ensureTransferReceivingPart(
@@ -234,6 +241,8 @@ transfersRouter.get(
     if (requestingShopId === supplyingShopId) {
       throw new HttpError(400, 'Supplying shop must be different from requesting shop');
     }
+
+    await assertTransferPairEnabled(requestingShopId, supplyingShopId);
 
     const searchFilter = searchTerm
       ? {
@@ -398,6 +407,8 @@ transfersRouter.post(
       throw new HttpError(400, 'Source and destination shop must be different');
     }
 
+    await assertTransferPairEnabled(fromShopId, toShopId);
+
     let request: Awaited<ReturnType<typeof prisma.interShopRequest.create>> & {
       fromShop: { phone: string | null; name: string };
       toShop: { phone: string | null; name: string };
@@ -514,6 +525,7 @@ transfersRouter.patch(
     }
 
     assertShopAccess(req, request.toShopId);
+    await assertTransferPairEnabled(request.fromShopId, request.toShopId);
 
     if (request.status !== InterShopRequestStatus.REQUESTED) {
       throw new HttpError(400, 'Only requested transfers can be reviewed');
@@ -707,38 +719,96 @@ transfersRouter.post(
     }
 
     assertShopAccess(req, request.toShopId);
+    await assertTransferPairEnabled(request.fromShopId, request.toShopId);
 
-    if (request.status !== InterShopRequestStatus.APPROVED) {
-      throw new HttpError(400, 'Transfer must be approved before dispatch');
+    const pendingDispatch = request.items.reduce(
+      (sum, item) => sum + Math.max(0, Number(item.quantityApproved) - Number(item.quantityDispatched)),
+      0
+    );
+
+    if (request.status === InterShopRequestStatus.DISPATCHED && pendingDispatch === 0) {
+      throw new HttpError(400, 'All approved items have already been dispatched for this transfer.');
+    }
+
+    if (
+      request.status !== InterShopRequestStatus.APPROVED &&
+      request.status !== InterShopRequestStatus.DISPATCHED
+    ) {
+      throw new HttpError(400, 'Transfer must be approved before dispatch.');
     }
 
     const dispatch = await prisma.$transaction(async (tx) => {
-      const claimResult = await tx.interShopRequest.updateMany({
-        where: {
-          id: request.id,
-          status: InterShopRequestStatus.APPROVED
-        },
-        data: {
-          status: InterShopRequestStatus.DISPATCHED,
-          dispatchedAt: new Date(),
-          dispatchedById: req.user?.id,
-          notes: req.body.notes ?? request.notes
+      const liveRequest = await tx.interShopRequest.findUniqueOrThrow({
+        where: { id: request.id },
+        include: {
+          fromShop: true,
+          toShop: true,
+          items: { include: { part: true } }
         }
       });
 
-      if (claimResult.count !== 1) {
-        throw new HttpError(409, 'This transfer has already been dispatched. Reload the desk before trying again.');
+      await assertFinancialPeriodOpen(tx, {
+        shopId: liveRequest.toShopId,
+        actionDate: new Date(),
+        actionLabel: 'inter-shop transfer dispatches'
+      });
+
+      const pendingDispatch = liveRequest.items.reduce(
+        (sum, item) => sum + Math.max(0, Number(item.quantityApproved) - Number(item.quantityDispatched)),
+        0
+      );
+
+      if (liveRequest.status === InterShopRequestStatus.DISPATCHED && pendingDispatch === 0) {
+        throw new HttpError(400, 'All approved items have already been dispatched for this transfer.');
+      }
+
+      if (
+        liveRequest.status !== InterShopRequestStatus.APPROVED &&
+        liveRequest.status !== InterShopRequestStatus.DISPATCHED
+      ) {
+        throw new HttpError(400, 'Transfer must be approved before dispatch.');
+      }
+
+      if (liveRequest.status === InterShopRequestStatus.APPROVED) {
+        // First dispatch — atomically claim and mark as DISPATCHED
+        const claimResult = await tx.interShopRequest.updateMany({
+          where: { id: liveRequest.id, status: InterShopRequestStatus.APPROVED },
+          data: {
+            status: InterShopRequestStatus.DISPATCHED,
+            dispatchedAt: new Date(),
+            dispatchedById: req.user?.id,
+            notes: req.body.notes ?? liveRequest.notes
+          }
+        });
+        if (claimResult.count !== 1) {
+          throw new HttpError(409, 'This transfer was just dispatched by someone else. Reload and try again.');
+        }
+      } else {
+        // Re-dispatch for remaining items — verify still in DISPATCHED state
+        const claimResult = await tx.interShopRequest.updateMany({
+          where: { id: liveRequest.id, status: InterShopRequestStatus.DISPATCHED },
+          data: {
+            dispatchedAt: new Date(),
+            dispatchedById: req.user?.id,
+            notes: req.body.notes ?? liveRequest.notes
+          }
+        });
+        if (claimResult.count !== 1) {
+          throw new HttpError(409, 'Transfer status changed unexpectedly. Reload and try again.');
+        }
       }
 
       const dispatchMap = new Map(req.body.items.map((item) => [item.partId, item.quantityDispatched]));
 
-      for (const item of request.items) {
+      for (const item of liveRequest.items) {
         const quantityToDispatch = Number(dispatchMap.get(item.partId) ?? 0);
         if (quantityToDispatch <= 0) {
           continue;
         }
 
-        if (item.quantityDispatched + quantityToDispatch > item.quantityApproved) {
+        const currentDispatched = Number(item.quantityDispatched);
+        const currentApproved = Number(item.quantityApproved);
+        if (currentDispatched + quantityToDispatch > currentApproved) {
           throw new HttpError(400, `Dispatch exceeds approved quantity for ${item.part.code}`);
         }
 
@@ -768,12 +838,12 @@ transfersRouter.post(
 
         const reservedReleaseQty = Math.min(Number(stock.reserved ?? 0), quantityToDispatch);
 
-        await tx.inventoryStock.update({
+        const stockUpdate = await tx.inventoryStock.updateMany({
           where: {
-            shopId_partId: {
-              shopId: request.toShopId,
-              partId: supplyPart.id
-            }
+            shopId: liveRequest.toShopId,
+            partId: supplyPart.id,
+            quantity: { gte: quantityToDispatch },
+            ...(reservedReleaseQty > 0 ? { reserved: { gte: reservedReleaseQty } } : {})
           },
           data: {
             quantity: { decrement: quantityToDispatch },
@@ -784,41 +854,53 @@ transfersRouter.post(
               : {})
           }
         });
+        if (stockUpdate.count !== 1) {
+          throw new HttpError(409, `Stock changed while dispatching ${item.part.code}. Reload and try again.`);
+        }
 
-        await tx.inventoryTransaction.create({
-          data: {
-            shopId: request.toShopId,
-            partId: supplyPart.id,
-            txnType: InventoryTxnType.TRANSFER_OUT,
-            quantity: quantityToDispatch,
-            referenceType: 'INTER_SHOP_TRANSFER',
-            referenceId: request.id,
-            notes: req.body.notes ?? `Dispatched for ${request.requestNo}`,
-            createdById: req.user?.id
-          }
-        });
-
-        await tx.interShopRequestItem.update({
-          where: { id: item.id },
+        const itemClaim = await tx.interShopRequestItem.updateMany({
+          where: {
+            id: item.id,
+            quantityDispatched: currentDispatched
+          },
           data: {
             quantityDispatched: {
               increment: quantityToDispatch
             }
           }
         });
+        if (itemClaim.count !== 1) {
+          throw new HttpError(409, `Dispatch state changed for ${item.part.code}. Reload and try again.`);
+        }
+
+        await tx.inventoryTransaction.create({
+          data: {
+            shopId: liveRequest.toShopId,
+            partId: supplyPart.id,
+            txnType: InventoryTxnType.TRANSFER_OUT,
+            quantity: quantityToDispatch,
+            referenceType: 'INTER_SHOP_TRANSFER',
+            referenceId: liveRequest.id,
+            notes: req.body.notes ?? `Dispatched for ${liveRequest.requestNo}`,
+            createdById: req.user?.id
+          }
+        });
+
+        await allocateFifoCostBatches(tx, {
+          shopId: liveRequest.toShopId,
+          partId: supplyPart.id,
+          quantity: quantityToDispatch,
+          fallbackUnitCost: supplyPart.purchasePrice,
+          referenceType: 'INTER_SHOP_TRANSFER',
+          referenceId: liveRequest.id,
+          referenceLineId: item.id,
+          notes: req.body.notes ?? `Dispatched for ${liveRequest.requestNo}`,
+          expectedStockQty: Number(stock.quantity)
+        });
       }
 
       const refreshed = await tx.interShopRequest.findUniqueOrThrow({
-        where: { id: request.id },
-        include: {
-          fromShop: true,
-          toShop: true,
-          items: { include: { part: true } }
-        }
-      });
-
-      const updated = await tx.interShopRequest.findUniqueOrThrow({
-        where: { id: request.id },
+        where: { id: liveRequest.id },
         include: {
           fromShop: true,
           toShop: true,
@@ -827,13 +909,13 @@ transfersRouter.post(
       });
 
       await audit(tx, {
-        shopId: request.toShopId,
+        shopId: liveRequest.toShopId,
         userId: req.user?.id,
         action: 'DISPATCH',
         entity: 'InterShopRequest',
-        entityId: request.id,
+        entityId: liveRequest.id,
         details: {
-          requestNo: request.requestNo,
+          requestNo: liveRequest.requestNo,
           dispatchedItems: refreshed.items.map((item) => ({
             partCode: item.part.code,
             quantityDispatched: item.quantityDispatched
@@ -841,18 +923,18 @@ transfersRouter.post(
         }
       });
 
-      if (request.fromShop.phone) {
+      if (liveRequest.fromShop.phone) {
         await sendSMS(tx, {
-          shopId: request.fromShopId,
-          phone: request.fromShop.phone,
-          message: `Transfer ${request.requestNo} dispatched from ${request.toShop.name}`,
+          shopId: liveRequest.fromShopId,
+          phone: liveRequest.fromShop.phone,
+          message: `Transfer ${liveRequest.requestNo} dispatched from ${liveRequest.toShop.name}`,
           triggerEvent: 'INTER_SHOP_TRANSFER_DISPATCHED',
           referenceType: 'InterShopRequest',
-          referenceId: request.id
+          referenceId: liveRequest.id
         });
       }
 
-      return updated;
+      return refreshed;
     });
 
     res.json(dispatch);
@@ -882,12 +964,19 @@ transfersRouter.post(
     }
 
     assertShopAccess(req, request.fromShopId);
+    await assertTransferPairEnabled(request.fromShopId, request.toShopId);
 
     if (request.status !== InterShopRequestStatus.DISPATCHED) {
       throw new HttpError(400, 'Transfer must be dispatched before receiving');
     }
 
     const receive = await prisma.$transaction(async (tx) => {
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.fromShopId,
+        actionDate: new Date(),
+        actionLabel: 'inter-shop transfer receipts'
+      });
+
       const payload = req.body as ReceiveBody;
 
       const receiveMap = new Map<string, { quantityReceived: number; quantityReturned: number }>(
@@ -966,6 +1055,18 @@ transfersRouter.post(
               notes: req.body.notes ?? `Received for ${request.requestNo}`,
               createdById: req.user?.id
             }
+          });
+
+          await materializeReferenceAllocationsAsIncomingBatches(tx, {
+            sourceShopId: request.toShopId,
+            sourcePartId: item.partId,
+            targetShopId: request.fromShopId,
+            targetPartId: receivingPart.id,
+            quantity: quantityReceived,
+            referenceType: 'INTER_SHOP_TRANSFER',
+            referenceId: request.id,
+            referenceLineId: item.id,
+            fallbackUnitCost: receivingPart.purchasePrice
           });
         }
 
@@ -1100,12 +1201,19 @@ transfersRouter.post(
     }
 
     assertShopAccess(req, request.toShopId);
+    await assertTransferPairEnabled(request.fromShopId, request.toShopId);
 
     if (request.status !== InterShopRequestStatus.RETURN_PENDING) {
       throw new HttpError(400, 'This transfer has no supplier return verification pending');
     }
 
     const verification = await prisma.$transaction(async (tx) => {
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.toShopId,
+        actionDate: new Date(),
+        actionLabel: 'inter-shop transfer return verification'
+      });
+
       const payload = req.body as VerifyReturnBody;
       const verifyMap = new Map<string, number>(
         payload.items.map((item) => [item.partId, Number(item.quantityReturned ?? 0)])
@@ -1161,6 +1269,18 @@ transfersRouter.post(
             notes: req.body.notes ?? `Supplier verified return for ${request.requestNo}`,
             createdById: req.user?.id
           }
+        });
+
+        await materializeReferenceAllocationsAsIncomingBatches(tx, {
+          sourceShopId: request.toShopId,
+          sourcePartId: item.partId,
+          targetShopId: request.toShopId,
+          targetPartId: item.partId,
+          quantity: quantityToVerify,
+          referenceType: 'INTER_SHOP_TRANSFER',
+          referenceId: request.id,
+          referenceLineId: item.id,
+          fallbackUnitCost: item.part.purchasePrice
         });
 
         await tx.interShopRequestItem.update({
@@ -1270,6 +1390,7 @@ transfersRouter.patch(
       include: { items: true }
     });
     assertShopAccess(req, request.fromShopId);
+    await assertTransferPairEnabled(request.fromShopId, request.toShopId);
 
     if (
       request.status !== InterShopRequestStatus.REQUESTED &&
@@ -1367,41 +1488,105 @@ transfersRouter.get(
       }
     });
 
-    const html = await renderThermalReceiptPage({
-      title: 'INTER SHOP TRANSFER',
-      brand: buildBrandProfile(request.fromShop),
-      metaLines: [
-        `Request: ${request.requestNo}`,
-        `Date: ${new Date(request.requestDate).toLocaleString()}`,
-        `Requesting Shop: ${request.fromShop.code} - ${request.fromShop.name}`,
-        `Supplying Shop: ${request.toShop.code} - ${request.toShop.name}`,
-        `Status: ${request.status}`
+    const totals = request.items.reduce(
+      (acc, item) => {
+        acc.requested += Number(item.quantityRequested ?? 0);
+        acc.approved += Number(item.quantityApproved ?? 0);
+        acc.dispatched += Number(item.quantityDispatched ?? 0);
+        acc.received += Number(item.quantityReceived ?? 0);
+        return acc;
+      },
+      { requested: 0, approved: 0, dispatched: 0, received: 0 }
+    );
+
+    const itemRows =
+      request.items.length > 0
+        ? request.items
+            .map(
+              (item) => `
+                <tr>
+                  <td>${escapeHtml(item.part.code)}</td>
+                  <td>${escapeHtml(item.part.name)}</td>
+                  <td class="num">${Number(item.quantityRequested ?? 0)}</td>
+                  <td class="num">${Number(item.quantityApproved ?? 0)}</td>
+                  <td class="num">${Number(item.quantityDispatched ?? 0)}</td>
+                  <td class="num">${Number(item.quantityReceived ?? 0)}</td>
+                </tr>
+              `
+            )
+            .join('')
+        : '<tr><td colspan="6">No transfer items found.</td></tr>';
+
+    const html = renderA4ReportDocument({
+      documentTitle: 'Inter Shop Transfer Request',
+      documentRef: request.requestNo,
+      heroEyebrow: 'Inventory Movement',
+      heroBadge: request.status.replaceAll('_', ' '),
+      brand: buildA4PrintBrandProfile(request.fromShop, request.fromShop.name),
+      summaryCards: [
+        { label: 'Part Types', value: String(request.items.length) },
+        { label: 'Requested Qty', value: String(totals.requested) },
+        { label: 'Approved Qty', value: String(totals.approved), tone: 'muted' },
+        { label: 'Dispatched Qty', value: String(totals.dispatched), tone: 'warning' },
+        { label: 'Received Qty', value: String(totals.received), tone: 'success' }
       ],
-      sections: [
-        {
-          title: 'ITEM DETAIL',
-          columns: [
-            { label: 'CODE' },
-            { label: 'ITEM' },
-            { label: 'REQ', align: 'right' },
-            { label: 'APP', align: 'right' },
-            { label: 'DSP', align: 'right' },
-            { label: 'RCV', align: 'right' }
-          ],
-          rows: request.items.map((item) => [
-            item.part.code,
-            item.part.name,
-            String(item.quantityRequested),
-            String(item.quantityApproved),
-            String(item.quantityDispatched),
-            String(item.quantityReceived)
+      bodyHtml: [
+        renderA4Panel(
+          'Request Overview',
+          renderA4MetaTable([
+            [
+              { label: 'Request No', value: request.requestNo },
+              { label: 'Request Date', value: new Date(request.requestDate).toLocaleString() }
+            ],
+            [
+              { label: 'Requesting Shop', value: `${request.fromShop.code} - ${request.fromShop.name}` },
+              { label: 'Supplying Shop', value: `${request.toShop.code} - ${request.toShop.name}` }
+            ],
+            [
+              { label: 'Status', value: request.status.replaceAll('_', ' ') },
+              { label: 'Tracking Code', value: trackingCode }
+            ]
           ])
-        }
-      ],
-      notes: [request.notes?.trim() ? `Notes: ${request.notes.trim()}` : 'Notes: -'],
-      qrValue,
-      qrCaption: 'Internal Transfer Tracking',
-      trackingCode
+        ),
+        renderA4Panel(
+          'Transfer Item Detail',
+          `
+            <table class="erp-a4-data-table">
+              <thead>
+                <tr>
+                  <th>Code</th>
+                  <th>Item</th>
+                  <th class="num">Requested</th>
+                  <th class="num">Approved</th>
+                  <th class="num">Dispatched</th>
+                  <th class="num">Received</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${itemRows}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td colspan="2">Total</td>
+                  <td class="num">${totals.requested}</td>
+                  <td class="num">${totals.approved}</td>
+                  <td class="num">${totals.dispatched}</td>
+                  <td class="num">${totals.received}</td>
+                </tr>
+              </tfoot>
+            </table>
+          `
+        ),
+        renderA4Panel(
+          'Notes & Tracking',
+          renderA4MetaTable([
+            [
+              { label: 'Notes', value: request.notes?.trim() || '-' },
+              { label: 'Tracking Link', value: qrValue }
+            ]
+          ])
+        )
+      ].join('')
     });
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');

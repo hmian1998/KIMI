@@ -1,0 +1,2 @@
+ALTER TABLE "Part"
+ADD COLUMN "applicableModels" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];

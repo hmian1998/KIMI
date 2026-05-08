@@ -5,13 +5,32 @@ import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { generateCustomerCode, CUSTOMER_PHONE_MESSAGE, isCustomerPhoneValid, normalizeCustomerPhone } from '../../utils/customer.js';
+import {
+  DEFAULT_CUSTOMER_RETENTION_COMPLAINT_HOURS,
+  DEFAULT_CUSTOMER_RETENTION_INACTIVE_DAYS,
+  DEFAULT_CUSTOMER_RETENTION_LIMIT,
+  DEFAULT_CUSTOMER_RETENTION_WARRANTY_DAYS,
+  loadCustomerRetentionDesk
+} from '../../utils/customer-retention.js';
+import { CNIC_REGEX, normalizeCnic } from '../../utils/cnic.js';
+import { hasApprovalAccess } from '../../utils/control-suite.js';
 import { HttpError } from '../../utils/errors.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
+import { normalizeOptionalEmail, normalizeUppercaseText } from '../../utils/text-normalization.js';
 
 const customerListQuerySchema = z.object({
   shopId: z.string().uuid().optional(),
   query: z.string().trim().max(120).optional(),
-  includeArchived: z.coerce.boolean().optional()
+  includeArchived: z.coerce.boolean().optional(),
+  lookup: z.coerce.boolean().optional()
+});
+
+const customerRetentionQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  inactiveDays: z.coerce.number().int().min(30).max(365).optional().default(DEFAULT_CUSTOMER_RETENTION_INACTIVE_DAYS),
+  warrantyDays: z.coerce.number().int().min(1).max(365).optional().default(DEFAULT_CUSTOMER_RETENTION_WARRANTY_DAYS),
+  complaintHours: z.coerce.number().int().min(1).max(720).optional().default(DEFAULT_CUSTOMER_RETENTION_COMPLAINT_HOURS),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(DEFAULT_CUSTOMER_RETENTION_LIMIT)
 });
 
 const optionalEmailSchema = z.preprocess(
@@ -25,12 +44,18 @@ const customerPhoneSchema = z
   .transform((value) => normalizeCustomerPhone(value))
   .refine((value) => isCustomerPhoneValid(value), CUSTOMER_PHONE_MESSAGE);
 
+const customerCnicSchema = z.preprocess(
+  (value) => (typeof value === 'string' && value.trim().length === 0 ? undefined : value),
+  z.string().trim().regex(CNIC_REGEX, 'CNIC must be in 00000-0000000-0 format').optional()
+);
+
 const customerCreateSchema = z.object({
   shopId: z.string().uuid(),
   code: z.string().trim().min(2).max(60).optional(),
   businessName: z.string().trim().min(2).max(160),
   fullName: z.string().trim().min(2).max(160),
   phone: customerPhoneSchema,
+  cnic: customerCnicSchema,
   email: optionalEmailSchema,
   address: z.string().trim().min(4).max(300),
   region: z.string().trim().min(2).max(80),
@@ -42,6 +67,7 @@ const customerUpdateSchema = z.object({
   businessName: z.string().trim().min(2).max(160).optional(),
   fullName: z.string().trim().min(2).max(160).optional(),
   phone: customerPhoneSchema.optional(),
+  cnic: customerCnicSchema,
   email: optionalEmailSchema,
   address: z.string().trim().min(4).max(300).optional(),
   region: z.string().trim().min(2).max(80).optional(),
@@ -93,6 +119,44 @@ async function assertUniqueCustomerCode(shopId: string, code: string, excludeId?
   }
 }
 
+function normalizeCustomerPayload<T extends {
+  businessName?: string;
+  fullName?: string;
+  address?: string;
+  region?: string;
+  salesManagerName?: string;
+  email?: string | undefined;
+  cnic?: string | undefined;
+}>(payload: T) {
+  const normalized: Record<string, unknown> = {
+    ...payload
+  };
+
+  if (payload.businessName !== undefined) {
+    normalized.businessName = normalizeUppercaseText(payload.businessName);
+  }
+  if (payload.fullName !== undefined) {
+    normalized.fullName = normalizeUppercaseText(payload.fullName);
+  }
+  if (payload.address !== undefined) {
+    normalized.address = normalizeUppercaseText(payload.address);
+  }
+  if (payload.region !== undefined) {
+    normalized.region = normalizeUppercaseText(payload.region);
+  }
+  if (payload.salesManagerName !== undefined) {
+    normalized.salesManagerName = normalizeUppercaseText(payload.salesManagerName);
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'email')) {
+    normalized.email = normalizeOptionalEmail(payload.email);
+  }
+  if (Object.prototype.hasOwnProperty.call(payload, 'cnic')) {
+    normalized.cnic = normalizeCnic(payload.cnic);
+  }
+
+  return normalized as T & { email?: string | null; cnic?: string | null };
+}
+
 async function assertMainStoreEntity(shopId: string) {
   const shop = await prisma.shop.findUnique({
     where: { id: shopId },
@@ -138,6 +202,8 @@ customersRouter.get(
   asyncHandler(async (req, res) => {
     const shopId = req.query.shopId as string | undefined;
     const searchTerm = typeof req.query.query === 'string' ? req.query.query.trim() : undefined;
+    const lookupOnly =
+      typeof req.query.lookup === 'boolean' ? req.query.lookup : req.query.lookup === 'true';
     const includeArchived =
       typeof req.query.includeArchived === 'boolean'
         ? req.query.includeArchived
@@ -146,29 +212,69 @@ customersRouter.get(
       assertShopAccess(req, shopId);
     }
 
+    const where = {
+      ...(shopId ? { shopId } : {}),
+      ...(includeArchived ? {} : { isArchived: false }),
+      ...(searchTerm
+        ? {
+            OR: [
+              { code: { contains: searchTerm, mode: 'insensitive' as const } },
+              { businessName: { contains: searchTerm, mode: 'insensitive' as const } },
+              { fullName: { contains: searchTerm, mode: 'insensitive' as const } },
+              { phone: { contains: searchTerm, mode: 'insensitive' as const } },
+              { cnic: { contains: searchTerm, mode: 'insensitive' as const } },
+              { email: { contains: searchTerm, mode: 'insensitive' as const } },
+              { address: { contains: searchTerm, mode: 'insensitive' as const } },
+              { region: { contains: searchTerm, mode: 'insensitive' as const } },
+              { salesManagerName: { contains: searchTerm, mode: 'insensitive' as const } }
+            ]
+          }
+        : {})
+    };
+
     const customers = await prisma.customer.findMany({
-      where: {
-        ...(shopId ? { shopId } : {}),
-        ...(includeArchived ? {} : { isArchived: false }),
-        ...(searchTerm
-          ? {
-              OR: [
-                { code: { contains: searchTerm, mode: 'insensitive' } },
-                { businessName: { contains: searchTerm, mode: 'insensitive' } },
-                { fullName: { contains: searchTerm, mode: 'insensitive' } },
-                { phone: { contains: searchTerm, mode: 'insensitive' } },
-                { email: { contains: searchTerm, mode: 'insensitive' } },
-                { address: { contains: searchTerm, mode: 'insensitive' } },
-                { region: { contains: searchTerm, mode: 'insensitive' } },
-                { salesManagerName: { contains: searchTerm, mode: 'insensitive' } }
-              ]
+      where,
+      ...(lookupOnly
+        ? {
+            select: {
+              id: true,
+              code: true,
+              businessName: true,
+              fullName: true,
+              phone: true,
+              cnic: true,
+              address: true,
+              region: true,
+              salesManagerName: true
             }
-          : {})
-      },
+          }
+        : {}),
       orderBy: [{ isArchived: 'asc' }, { createdAt: 'desc' }]
     });
 
     res.json(customers);
+  })
+);
+
+customersRouter.get(
+  '/retention',
+  requirePermission(PERMISSIONS.CUSTOMERS_MANAGE),
+  validateQuery(customerRetentionQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, inactiveDays, warrantyDays, complaintHours, limit } =
+      req.query as z.infer<typeof customerRetentionQuerySchema>;
+
+    assertShopAccess(req, shopId);
+
+    const retentionDesk = await loadCustomerRetentionDesk(prisma, {
+      shopId,
+      inactiveDays,
+      warrantyDays,
+      complaintHours,
+      limit
+    });
+
+    res.json(retentionDesk);
   })
 );
 
@@ -178,6 +284,7 @@ customersRouter.post(
   validateBody(customerCreateSchema),
   asyncHandler(async (req, res) => {
     assertShopAccess(req, req.body.shopId);
+    const payload = normalizeCustomerPayload(req.body);
 
     const code =
       typeof req.body.code === 'string' && req.body.code.trim().length > 0 ? req.body.code.trim() : generateCustomerCode();
@@ -187,7 +294,7 @@ customersRouter.post(
 
     const customer = await prisma.customer.create({
       data: {
-        ...req.body,
+        ...payload,
         code
       }
     });
@@ -202,6 +309,7 @@ customersRouter.put(
   asyncHandler(async (req, res) => {
     const existing = await prisma.customer.findUniqueOrThrow({ where: { id: req.params.id } });
     assertShopAccess(req, existing.shopId);
+    const payload = normalizeCustomerPayload(req.body);
 
     if (existing.isArchived && !req.user?.roles.includes('System Admin')) {
       throw new HttpError(403, 'Archived customers can only be updated by System Admin after unarchive.');
@@ -216,7 +324,7 @@ customersRouter.put(
     const customer = await prisma.customer.update({
       where: { id: req.params.id },
       data: {
-        ...req.body,
+        ...payload,
         code: nextCode
       }
     });
@@ -289,8 +397,11 @@ customersRouter.patch(
   requirePermission(PERMISSIONS.CUSTOMERS_MANAGE),
   validateBody(deleteRequestReviewSchema),
   asyncHandler(async (req, res) => {
-    if (!req.user?.roles.includes('System Admin')) {
-      throw new HttpError(403, 'System Admin approval is required.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'customer-delete')
+    ) {
+      throw new HttpError(403, 'Customer delete approval is restricted to approvers with customer-delete queue access.');
     }
 
     const request = await prisma.deleteRequest.findUnique({

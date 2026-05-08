@@ -179,6 +179,15 @@ function textOrNull(value: string | null | undefined): string {
   return normalized ? escapeHtml(normalized) : 'Null';
 }
 
+function formatDailySheetShopName(value: string | null | undefined): string {
+  const normalized = String(value || '')
+    .replace(/\b1S\s*SERVICE\s*SHOP\b/gi, '')
+    .replace(/\b1S\s*SERVICE\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return normalized || String(value || '').trim();
+}
+
 function hasText(value: string | null | undefined): boolean {
   return String(value || '').trim().length > 0;
 }
@@ -360,6 +369,7 @@ export async function renderServiceDailySheetPrintPage(input: {
   trackingCode: string;
   qrValue?: string | null;
 }): Promise<string> {
+  const printableShopName = formatDailySheetShopName(input.shop.name);
   const qrDataUrl = input.qrValue
     ? await QRCode.toDataURL(input.qrValue, {
         width: input.paperSize === 'A5' ? 112 : 138,
@@ -524,7 +534,7 @@ export async function renderServiceDailySheetPrintPage(input: {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${escapeHtml(`${input.shop.name} Daily Service Sheet`)}</title>
+    <title>${escapeHtml(`${printableShopName} Daily Service Sheet`)}</title>
     <style>
       @page { size: ${pageSize}; margin: ${input.paperSize === 'A5' ? '7mm' : '6mm'}; }
       * { box-sizing: border-box; }
@@ -657,7 +667,7 @@ export async function renderServiceDailySheetPrintPage(input: {
           <div class="sheet-meta"><span>${escapeHtml(input.shop.code)}</span><span>${escapeHtml(input.sheetNo)}</span></div>
         </div>
         <div class="title-box">
-          <h1>${escapeHtml(input.shop.name)} 1S Service</h1>
+          <h1>${escapeHtml(printableShopName)}</h1>
           <div class="sub">Manager Daily Workshop Sheet</div>
           <div class="sheet-meta"><span>${dateLabel}</span><span>${monthLabel}</span></div>
         </div>

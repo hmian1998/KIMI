@@ -1,28 +1,42 @@
 import {
+  FinancialDirection,
   FinancialSource,
   InventoryBulkImportRequestStatus,
   InventoryAdjustmentType,
   InventoryTxnType,
+  PartPackageChangeActionType,
+  PartPackageChangeRequestStatus,
+  PartPackageChangeResultAction,
+  PartVendorType,
   Prisma,
   ScrapEntryType,
   ScrapMetricUnit,
   StockAdjustmentRequestStatus
 } from '@prisma/client';
-import { Router } from 'express';
+import dayjs from 'dayjs';
+import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
   normalizeApplicableModels,
   toCanonicalVehicleModel,
   VEHICLE_MODELS
 } from '../../constants/vehicle-models.js';
+import { isManagerialDesignation } from '../../constants/hr.js';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/async-handler.js';
 import { assertShopAccess, authRequired, requirePermission, requireRole } from '../../middleware/auth.js';
 import { validateBody, validateQuery } from '../../middleware/validate.js';
 import { audit } from '../../utils/audit.js';
 import { nextCodeFromLatest } from '../../utils/codes.js';
+import { hasApprovalAccess } from '../../utils/control-suite.js';
 import { HttpError } from '../../utils/errors.js';
+import { assertFinancialPeriodOpen } from '../../utils/financial-period-lock.js';
+import { randomUUID } from 'crypto';
+import { allocateFifoCostBatches, createIncomingCostBatch } from '../../utils/inventory-costing.js';
+import { buildInventoryAssetPostingSplit, createBalancedFinancialEntries } from '../../utils/financial.js';
 import { PERMISSIONS } from '../../utils/permissions.js';
+import { normalizePurchaseSlabs } from '../../utils/purchase-slabs.js';
+import { normalizeOptionalUppercaseText, normalizeUppercaseText } from '../../utils/text-normalization.js';
 
 const MAIN_PRICE_MASTER_SHOP_CODE = 'MAIN';
 
@@ -32,17 +46,50 @@ const categorySchema = z.object({
   description: z.string().optional()
 });
 
+const categoryListQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  lookup: z.coerce.boolean().optional()
+});
+
 const partsQuerySchema = z.object({
   shopId: z.string().uuid(),
   vehicleModel: z.string().optional(),
   query: z.string().trim().max(120).optional(),
-  includeArchived: z.coerce.boolean().optional()
+  includeArchived: z.coerce.boolean().optional(),
+  lookup: z.coerce.boolean().optional()
+});
+
+const bulkReorderLevelUpdateSchema = z.object({
+  shopId: z.string().uuid(),
+  items: z
+    .array(
+      z.object({
+        partId: z.string().uuid(),
+        reorderLevel: z.coerce.number().int().nonnegative()
+      })
+    )
+    .min(1)
+    .max(300)
+});
+
+const reorderForecastQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  lookbackDays: z.coerce.number().int().min(7).max(180).optional().default(30),
+  coverageDays: z.coerce.number().int().min(7).max(120).optional().default(30),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(80)
+});
+
+const purchaseSlabSchema = z.object({
+  minQty: z.coerce.number().int().min(1),
+  unitCost: z.coerce.number().nonnegative(),
+  mrp: z.coerce.number().nonnegative().nullable().optional()
 });
 
 const partSchema = z.object({
   shopId: z.string().uuid(),
   categoryId: z.string().uuid(),
   code: z.string().min(2),
+  uniquePartId: z.string().trim().min(2).max(80).optional(),
   name: z.string().min(2),
   shelf: z.string().trim().max(180).optional(),
   description: z.string().optional(),
@@ -55,6 +102,7 @@ const partSchema = z.object({
   reorderLevel: z.coerce.number().int().nonnegative().default(0),
   isOnline: z.boolean().default(false),
   openingStock: z.coerce.number().int().optional().default(0),
+  purchaseSlabs: z.array(purchaseSlabSchema).optional(),
   masterSyncFields: z.array(z.enum(['PRICE', 'NAME', 'DATE'])).optional()
 });
 
@@ -72,6 +120,12 @@ const adjustmentSchema = z.object({
 
 const partHistoryQuerySchema = z.object({
   shopId: z.string().uuid()
+});
+
+const combinedPartAuditQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  query: z.string().trim().max(120).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional().default(60)
 });
 
 const partDeleteRequestSchema = z.object({
@@ -113,7 +167,25 @@ const scrapEntrySchema = z.object({
   approximate: z.boolean().optional().default(false),
   sourceLabel: z.string().trim().max(120).optional(),
   notes: z.string().trim().max(500).optional(),
-  modelSnapshot: z.string().trim().max(120).optional(),
+  modelSnapshot: z
+    .string()
+    .trim()
+    .max(120)
+    .optional()
+    .transform((value, ctx) => {
+      if (!value) {
+        return undefined;
+      }
+      const canonical = toCanonicalVehicleModel(value);
+      if (!canonical) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `Invalid vehicle model "${value}". Allowed: ${VEHICLE_MODELS.join(', ')}`
+        });
+        return z.NEVER;
+      }
+      return canonical;
+    }),
   partId: z.string().uuid().optional()
 });
 
@@ -181,7 +253,7 @@ interface PartBulkRow {
 }
 
 function normalizeShelfValue(value?: string | null) {
-  const raw = value?.trim();
+  const raw = normalizeOptionalUppercaseText(value);
   if (!raw) {
     return null;
   }
@@ -196,6 +268,16 @@ function normalizeShelfValue(value?: string | null) {
   }
 
   return Array.from(new Set(parts)).join(' | ');
+}
+
+function isLabourServiceEntry(value?: string | null) {
+  return String(value ?? '').toUpperCase().includes('LABOUR');
+}
+
+function assertNotLabourPartEntry(name?: string | null, description?: string | null) {
+  if (isLabourServiceEntry(name) || isLabourServiceEntry(description)) {
+    throw new HttpError(400, 'Entries containing LABOUR must be created as services, not parts.');
+  }
 }
 
 interface PartImportPlan {
@@ -226,6 +308,8 @@ type MasterSyncField = 'PRICE' | 'NAME' | 'DATE';
 
 const MIN_PART_WARRANTY_MONTHS = 3;
 const AHL_IMPORT_CATEGORY_NAME = 'AHL Price List Parts';
+const AHL_ATLAS_SUPPLIER_CODES = ['105234', '105948'] as const;
+const MARKET_SUPPLIER_CODE = 'MARKET';
 const STOCK_ADJUSTMENT_REQUEST_PREFIX = 'SAR';
 const BULK_IMPORT_REQUEST_PREFIX = 'BIR';
 const MAX_CODE_RETRIES = 12;
@@ -310,8 +394,13 @@ function normalizeMasterSyncFields(fields?: MasterSyncField[]) {
   return Array.from(new Set((fields ?? []).filter(Boolean)));
 }
 
+function normalizeUniquePartId(rawValue: string | null | undefined, fallbackCode: string) {
+  const candidate = (rawValue?.trim() || fallbackCode.trim()).replace(/\s+/g, '');
+  return candidate.toUpperCase();
+}
+
 async function assertUniquePartCode(shopId: string, code: string, excludeId?: string) {
-  const normalizedCode = code.trim();
+  const normalizedCode = normalizeUppercaseText(code);
   if (!normalizedCode) {
     return normalizedCode;
   }
@@ -337,6 +426,39 @@ async function assertUniquePartCode(shopId: string, code: string, excludeId?: st
   }
 
   return normalizedCode;
+}
+
+async function assertUniqueCombinedPartId(shopId: string, uniquePartId: string, excludeId?: string) {
+  const normalizedUniquePartId = normalizeUniquePartId(uniquePartId, uniquePartId);
+  if (!normalizedUniquePartId) {
+    return normalizedUniquePartId;
+  }
+
+  const existing = await prisma.part.findFirst({
+    where: {
+      shopId,
+      ...(excludeId ? { NOT: { id: excludeId } } : {}),
+      uniquePartId: {
+        equals: normalizedUniquePartId,
+        mode: Prisma.QueryMode.insensitive
+      }
+    },
+    select: {
+      id: true,
+      code: true,
+      name: true,
+      uniquePartId: true
+    }
+  });
+
+  if (existing) {
+    throw new HttpError(
+      409,
+      `ERROR: Combined Part ID ${existing.uniquePartId ?? normalizedUniquePartId} is already assigned to ${existing.code} - ${existing.name} in this shop.`
+    );
+  }
+
+  return normalizedUniquePartId;
 }
 
 async function assertMainStoreEntity(shopId: string, actionDescription = 'This action') {
@@ -407,6 +529,390 @@ async function generateBulkImportRequestNo(db: Prisma.TransactionClient | typeof
   });
 
   return nextCodeFromLatest(BULK_IMPORT_REQUEST_PREFIX, latest?.requestNo, offset);
+}
+
+const PACKAGE_CHANGE_REQUEST_PREFIX = 'PKG';
+
+async function generatePackageChangeRequestNo(db: Prisma.TransactionClient | typeof prisma, offset = 0) {
+  const latest = await db.partPackageChangeRequest.findFirst({
+    where: { requestNo: { startsWith: `${PACKAGE_CHANGE_REQUEST_PREFIX}-` } },
+    select: { requestNo: true },
+    orderBy: { requestNo: 'desc' }
+  });
+
+  return nextCodeFromLatest(PACKAGE_CHANGE_REQUEST_PREFIX, latest?.requestNo, offset);
+}
+
+function isPackageApprover(req: Request) {
+  if (req.user?.roles.includes('System Admin')) {
+    return true;
+  }
+
+  return isManagerialDesignation(req.user?.employeeProfile?.designation);
+}
+
+function canAccessPackageRequestDesk(req: Request) {
+  return Boolean(req.user?.roles.includes('System Admin') || req.user?.permissions.includes(PERMISSIONS.INVENTORY_MANAGE) || isPackageApprover(req));
+}
+
+async function assertNoPendingPackageChangeRequest(packageId: string) {
+  const existing = await prisma.partPackageChangeRequest.findFirst({
+    where: {
+      packageId,
+      status: PartPackageChangeRequestStatus.REQUESTED
+    }
+  });
+
+  if (existing) {
+    throw new HttpError(409, 'A package change request is already waiting for approval.');
+  }
+}
+
+function normalizePackageChangePayload(
+  payload: z.infer<typeof packageChangePayloadSchema>,
+  packageCode: string
+) {
+  const normalizedItems = payload.items.map((item) => ({
+    partId: item.partId,
+    quantity: item.quantity,
+    unitPrice: item.unitPrice
+  }));
+
+  const duplicatePartIds = normalizedItems
+    .map((item) => item.partId)
+    .filter((partId, index, list) => list.indexOf(partId) !== index);
+  if (duplicatePartIds.length > 0) {
+    throw new HttpError(400, 'A package cannot contain the same part more than once.');
+  }
+
+  return {
+    name: normalizeUppercaseText(payload.name),
+    description: normalizeOptionalUppercaseText(payload.description ?? null),
+    packageCost: Number(getPackageCostSubtotal(normalizedItems).toFixed(2)),
+    applicableModels: normalizeApplicableModels(payload.applicableModels ?? []).values,
+    isActive: payload.isActive,
+    items: normalizedItems,
+    code: packageCode
+  };
+}
+
+async function assertPackageDefinitionMasterShop(shopId: string) {
+  const shop = await prisma.shop.findUnique({
+    where: { id: shopId },
+    select: { id: true, code: true, name: true, supportsServices: true }
+  });
+
+  if (!shop) {
+    throw new HttpError(404, 'Shop not found.');
+  }
+
+  if (shop.supportsServices) {
+    throw new HttpError(400, 'Service shops do not manage package definitions.');
+  }
+
+  if (shop.code !== MAIN_PRICE_MASTER_SHOP_CODE) {
+    throw new HttpError(400, 'Package definitions are managed only in MAIN Store and synced to other non-service shops.');
+  }
+
+  return shop;
+}
+
+async function ensurePackageSyncTargetPart(
+  tx: Prisma.TransactionClient,
+  params: {
+    targetShopId: string;
+    sourcePartId: string;
+  }
+) {
+  const sourcePart = await tx.part.findUnique({
+    where: { id: params.sourcePartId },
+    select: {
+      id: true,
+      code: true,
+      uniquePartId: true,
+      name: true,
+      description: true,
+      purchasePrice: true,
+      salePrice: true,
+      wholesalePrice: true,
+      warrantyApplicable: true,
+      warrantyMonths: true,
+      reorderLevel: true,
+      isOnline: true,
+      applicableModels: true,
+      isArchived: true,
+      vendorType: true,
+      category: {
+        select: {
+          name: true,
+          description: true
+        }
+      }
+    }
+  });
+
+  if (!sourcePart) {
+    throw new HttpError(404, 'Package component part no longer exists.');
+  }
+
+  const normalizedUniquePartId = normalizeUniquePartId(sourcePart.uniquePartId, sourcePart.code);
+  const targetPart = normalizedUniquePartId
+    ? await tx.part.findFirst({
+        where: {
+          shopId: params.targetShopId,
+          OR: [
+            {
+              uniquePartId: {
+                equals: normalizedUniquePartId,
+                mode: Prisma.QueryMode.insensitive
+              }
+            },
+            {
+              code: {
+                equals: sourcePart.code,
+                mode: Prisma.QueryMode.insensitive
+              }
+            }
+          ]
+        },
+        select: { id: true }
+      })
+    : await tx.part.findFirst({
+        where: {
+          shopId: params.targetShopId,
+          code: {
+            equals: sourcePart.code,
+            mode: Prisma.QueryMode.insensitive
+          }
+        },
+        select: { id: true }
+      });
+
+  if (!targetPart) {
+    const targetCategory = await tx.partCategory.upsert({
+      where: {
+        shopId_name: {
+          shopId: params.targetShopId,
+          name: sourcePart.category.name
+        }
+      },
+      update: {
+        description: sourcePart.category.description ?? undefined
+      },
+      create: {
+        shopId: params.targetShopId,
+        name: sourcePart.category.name,
+        description: sourcePart.category.description ?? undefined
+      },
+      select: { id: true }
+    });
+
+    return tx.part.create({
+      data: {
+        shopId: params.targetShopId,
+        categoryId: targetCategory.id,
+        code: sourcePart.code,
+        uniquePartId: normalizedUniquePartId,
+        name: sourcePart.name,
+        description: sourcePart.description,
+        purchasePrice: sourcePart.purchasePrice,
+        salePrice: sourcePart.salePrice,
+        wholesalePrice: sourcePart.wholesalePrice,
+        warrantyApplicable: sourcePart.warrantyApplicable,
+        warrantyMonths: sourcePart.warrantyMonths,
+        reorderLevel: sourcePart.reorderLevel,
+        isOnline: sourcePart.isOnline,
+        applicableModels: sourcePart.applicableModels,
+        isArchived: sourcePart.isArchived,
+        vendorType: sourcePart.vendorType,
+        masterSyncDate: new Date()
+      },
+      select: { id: true }
+    });
+  }
+
+  return targetPart;
+}
+
+async function syncPackageDefinitionFromMain(
+  tx: Prisma.TransactionClient,
+  packageId: string
+) {
+  const sourcePackage = await tx.partPackage.findUnique({
+    where: { id: packageId },
+    include: {
+      shop: { select: { code: true } },
+      items: {
+        orderBy: { createdAt: 'asc' },
+        select: {
+          partId: true,
+          quantity: true,
+          unitPrice: true
+        }
+      }
+    }
+  });
+
+  if (!sourcePackage || sourcePackage.shop.code !== MAIN_PRICE_MASTER_SHOP_CODE) {
+    return;
+  }
+
+  const targetShops = await tx.shop.findMany({
+    where: {
+      id: { not: sourcePackage.shopId },
+      isActive: true,
+      supportsServices: false
+    },
+    select: { id: true }
+  });
+
+  for (const targetShop of targetShops) {
+    const targetItems = await Promise.all(
+      sourcePackage.items.map(async (item) => {
+        const targetPart = await ensurePackageSyncTargetPart(tx, {
+          targetShopId: targetShop.id,
+          sourcePartId: item.partId
+        });
+        return {
+          partId: targetPart.id,
+          quantity: Number(item.quantity),
+          unitPrice: Number(item.unitPrice ?? 0)
+        };
+      })
+    );
+
+    const packageCost = Number(getPackageCostSubtotal(targetItems).toFixed(2));
+    const targetExisting = await tx.partPackage.findUnique({
+      where: {
+        shopId_code: {
+          shopId: targetShop.id,
+          code: sourcePackage.code
+        }
+      }
+    });
+
+    if (targetExisting) {
+      await tx.partPackage.update({
+        where: { id: targetExisting.id },
+        data: {
+          name: sourcePackage.name,
+          description: sourcePackage.description,
+          packageCost,
+          applicableModels: sourcePackage.applicableModels,
+          isActive: sourcePackage.isActive,
+          isArchived: sourcePackage.isArchived,
+          archivedAt: sourcePackage.isArchived ? sourcePackage.archivedAt ?? new Date() : null
+        }
+      });
+      await tx.partPackageItem.deleteMany({ where: { packageId: targetExisting.id } });
+      if (targetItems.length > 0) {
+        await tx.partPackageItem.createMany({
+          data: targetItems.map((item) => ({
+            packageId: targetExisting.id,
+            partId: item.partId,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice
+          }))
+        });
+      }
+    } else {
+      const created = await tx.partPackage.create({
+        data: {
+          shopId: targetShop.id,
+          code: sourcePackage.code,
+          name: sourcePackage.name,
+          description: sourcePackage.description,
+          packageCost,
+          applicableModels: sourcePackage.applicableModels,
+          isActive: sourcePackage.isActive,
+          isArchived: sourcePackage.isArchived,
+          archivedAt: sourcePackage.isArchived ? sourcePackage.archivedAt ?? new Date() : null
+        }
+      });
+      if (targetItems.length > 0) {
+        await tx.partPackageItem.createMany({
+          data: targetItems.map((item) => ({
+            packageId: created.id,
+            partId: item.partId,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice
+          }))
+        });
+      }
+    }
+  }
+}
+
+async function deleteSyncedPackageDefinitionsFromMain(
+  tx: Prisma.TransactionClient,
+  params: {
+    sourceShopId: string;
+    packageCode: string;
+  }
+) {
+  const targetShops = await tx.shop.findMany({
+    where: {
+      id: { not: params.sourceShopId },
+      isActive: true,
+      supportsServices: false
+    },
+    select: { id: true }
+  });
+
+  for (const targetShop of targetShops) {
+    const targetPackage = await tx.partPackage.findUnique({
+      where: {
+        shopId_code: {
+          shopId: targetShop.id,
+          code: params.packageCode
+        }
+      },
+      include: { stockEntries: { select: { boxedQty: true } } }
+    });
+
+    if (!targetPackage) {
+      continue;
+    }
+
+    const boxedQty = targetPackage.stockEntries.reduce((sum, row) => sum + Number(row.boxedQty ?? 0), 0);
+    if (boxedQty > 0) {
+      await tx.partPackage.update({
+        where: { id: targetPackage.id },
+        data: {
+          isArchived: true,
+          archivedAt: new Date(),
+          isActive: false
+        }
+      });
+    } else {
+      await tx.partPackage.delete({ where: { id: targetPackage.id } });
+    }
+  }
+}
+
+async function recalculatePackageCost(
+  tx: Prisma.TransactionClient,
+  packageId: string
+) {
+  const items = await tx.partPackageItem.findMany({
+    where: { packageId },
+    select: { quantity: true, unitPrice: true }
+  });
+
+  const packageCost = Number(getPackageCostSubtotal(items).toFixed(2));
+
+  return tx.partPackage.update({
+    where: { id: packageId },
+    data: { packageCost }
+  });
+}
+
+function packageRequiresApproval(pkg: {
+  isActive: boolean;
+  isArchived?: boolean;
+  stockEntries?: Array<{ boxedQty: number }>;
+}) {
+  return Boolean(pkg.isArchived || pkg.isActive || (pkg.stockEntries?.length ?? 0) > 0);
 }
 
 function getSignedScrapQuantity(entryType: ScrapEntryType, quantity: number) {
@@ -607,6 +1113,7 @@ async function propagateMainStoreMasterFields(
     sourceShopId: string;
     sourcePart: {
       code: string;
+      uniquePartId?: string | null;
       name: string;
       purchasePrice: number;
       salePrice: number;
@@ -629,6 +1136,7 @@ async function propagateMainStoreMasterFields(
     return 0;
   }
 
+  const normalizedUniquePartId = normalizeUniquePartId(params.sourcePart.uniquePartId, params.sourcePart.code);
   const syncData: Prisma.PartUpdateManyMutationInput = {};
   if (syncFields.includes('PRICE')) {
     syncData.purchasePrice = params.sourcePart.purchasePrice;
@@ -640,11 +1148,30 @@ async function propagateMainStoreMasterFields(
   if (syncFields.includes('DATE')) {
     syncData.masterSyncDate = params.sourcePart.masterSyncDate ?? new Date();
   }
+  syncData.uniquePartId = normalizedUniquePartId;
 
   const synced = await tx.part.updateMany({
     where: {
       shopId: { not: params.sourceShopId },
-      code: params.sourcePart.code
+      OR: [
+        {
+          uniquePartId: {
+            equals: normalizedUniquePartId,
+            mode: Prisma.QueryMode.insensitive
+          }
+        },
+        {
+          AND: [
+            { uniquePartId: null },
+            {
+              code: {
+                equals: params.sourcePart.code,
+                mode: Prisma.QueryMode.insensitive
+              }
+            }
+          ]
+        }
+      ]
     },
     data: syncData
   });
@@ -920,6 +1447,8 @@ async function preparePartBulkImport(
       throw new HttpError(400, `Row ${row.rowNo}: part_code not found in selected shop (${row.partCode}).`);
     }
 
+    assertNotLabourPartEntry(row.partName ?? existing.name, row.description ?? existing.description);
+
     const partData: Prisma.PartUpdateInput = {};
     if (row.partName !== undefined && row.partName !== existing.name) {
       partData.name = row.partName;
@@ -1024,6 +1553,7 @@ async function applyPreparedPartBulkImport(
           sourceShopId: params.shopId,
           sourcePart: {
             code: updatedPart.code,
+            uniquePartId: updatedPart.uniquePartId,
             name: updatedPart.name,
             purchasePrice: Number(updatedPart.purchasePrice),
             salePrice: Number(updatedPart.salePrice),
@@ -1132,7 +1662,7 @@ function mapAhlModelToApplicableModels(rawModel: string | undefined) {
   }
 
   if (upper.includes('PRIDOR')) {
-    guessedModels.add('Pridor');
+    guessedModels.add('PRIDOR');
   }
   if (upper.includes('CB150') || upper.includes('CB-150')) {
     guessedModels.add('CB150F');
@@ -1149,16 +1679,24 @@ function mapAhlModelToApplicableModels(rawModel: string | undefined) {
     upper.includes('CHROME') ||
     upper.includes('GOLD')
   ) {
-    guessedModels.add('CG125S (Chrome)/ CG125S (Gold)');
+    guessedModels.add('CG125S');
   }
-  if (upper.includes('CG125') || upper.includes('CG-125') || upper.includes('CG DREAM')) {
+  if (upper.includes('CG125') || upper.includes('CG-125')) {
     guessedModels.add('CG125');
   }
-  if (upper.includes('CD DREAM') || upper.includes('CD70 DREAM') || upper.includes('CD-DREAM')) {
-    guessedModels.add('CD70 Dream');
+
+  if (upper.includes('CGDREAM') || upper.includes('CG DREAM') || upper.includes('CG-DREAM')) {
+    guessedModels.add('CG DREAM');
   }
-  if (upper.includes('CD70') || upper.includes('CD-70') || upper.includes('CD100')) {
+  if (upper.includes('CD DREAM') || upper.includes('CD70 DREAM') || upper.includes('CD-DREAM')) {
+    guessedModels.add('CD70 DREAM');
+  }
+  if (upper.includes('CD70') || upper.includes('CD-70')) {
     guessedModels.add('CD70');
+  }
+
+  if (upper.includes('CD100') || upper.includes('CD-100')) {
+    guessedModels.add('CD100');
   }
 
   if (guessedModels.size === 0) {
@@ -1179,17 +1717,40 @@ function buildAhlImportDescription(row: AhlPriceListRow) {
   return details.join(' | ');
 }
 
+function parseAhlQtySlab(value: string | undefined): number {
+  const normalized = String(value ?? '').trim();
+  if (!normalized) {
+    return 1;
+  }
+
+  const numericMatch = normalized.match(/\d+/);
+  if (!numericMatch) {
+    return 1;
+  }
+
+  return Math.max(1, Number.parseInt(numericMatch[0] ?? '1', 10));
+}
+
 export const inventoryRouter = Router();
 inventoryRouter.use(authRequired);
 
 inventoryRouter.get(
   '/categories',
+  validateQuery(categoryListQuerySchema),
   asyncHandler(async (req, res) => {
-    const shopId = req.query.shopId as string;
+    const { shopId, lookup } = req.query as z.infer<typeof categoryListQuerySchema>;
     assertShopAccess(req, shopId);
 
     const categories = await prisma.partCategory.findMany({
       where: { shopId },
+      ...(lookup
+        ? {
+            select: {
+              id: true,
+              name: true
+            }
+          }
+        : {}),
       orderBy: { name: 'asc' }
     });
     res.json(categories);
@@ -1203,7 +1764,14 @@ inventoryRouter.post(
   validateBody(categorySchema),
   asyncHandler(async (req, res) => {
     assertShopAccess(req, req.body.shopId);
-    const category = await prisma.partCategory.create({ data: req.body });
+    await assertMainStoreEntity(req.body.shopId, 'Product category management');
+    const category = await prisma.partCategory.create({
+      data: {
+        shopId: req.body.shopId,
+        name: normalizeUppercaseText(req.body.name),
+        description: normalizeOptionalUppercaseText(req.body.description)
+      }
+    });
     res.status(201).json(category);
   })
 );
@@ -1230,7 +1798,7 @@ inventoryRouter.post(
     const category = await prisma.scrapCategory.create({
       data: {
         shopId,
-        name: name.trim(),
+        name: normalizeUppercaseText(name),
         metricUnit,
         defaultRate: defaultRate ?? 0
       }
@@ -1399,6 +1967,8 @@ inventoryRouter.get(
     const shopId = req.query.shopId as string;
     const vehicleModelRaw = typeof req.query.vehicleModel === 'string' ? req.query.vehicleModel : undefined;
     const searchTerm = typeof req.query.query === 'string' ? req.query.query.trim() : undefined;
+    const lookupOnly =
+      typeof req.query.lookup === 'boolean' ? req.query.lookup : req.query.lookup === 'true';
     const includeArchived =
       typeof req.query.includeArchived === 'boolean'
         ? req.query.includeArchived
@@ -1447,17 +2017,41 @@ inventoryRouter.get(
       where.AND = andFilters;
     }
 
-    const parts = await prisma.part.findMany({
-      where,
-      include: {
-        category: true,
-        inventoryStocks: {
-          where: { shopId },
-          select: { quantity: true, reserved: true, shelf: true }
-        }
-      },
-      orderBy: { createdAt: 'desc' }
-    });
+    const parts = lookupOnly
+      ? await prisma.part.findMany({
+          where,
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            categoryId: true,
+            purchasePrice: true,
+            salePrice: true,
+            wholesalePrice: true,
+            applicableModels: true,
+            warrantyApplicable: true,
+            warrantyMonths: true,
+            inventoryStocks: {
+              where: { shopId },
+              select: { quantity: true, reserved: true, shelf: true }
+            }
+          },
+          orderBy: { createdAt: 'desc' }
+        })
+      : await prisma.part.findMany({
+          where,
+          include: {
+            category: true,
+            purchaseSlabs: {
+              orderBy: { minQty: 'asc' }
+            },
+            inventoryStocks: {
+              where: { shopId },
+              select: { quantity: true, reserved: true, shelf: true }
+            }
+          },
+          orderBy: { createdAt: 'desc' }
+        });
     res.json(
       parts.map((part) => ({
         ...part,
@@ -1470,6 +2064,142 @@ inventoryRouter.get(
         )
       }))
     );
+  })
+);
+
+inventoryRouter.get(
+  '/listing',
+  validateQuery(partsQuerySchema),
+  asyncHandler(async (req, res) => {
+    const shopId = req.query.shopId as string;
+    const vehicleModelRaw = typeof req.query.vehicleModel === 'string' ? req.query.vehicleModel : undefined;
+    const searchTerm = typeof req.query.query === 'string' ? req.query.query.trim() : undefined;
+    const includeArchived =
+      typeof req.query.includeArchived === 'boolean'
+        ? req.query.includeArchived
+        : req.query.includeArchived === 'true';
+    assertShopAccess(req, shopId);
+
+    const canonicalVehicleModel = toCanonicalVehicleModel(vehicleModelRaw);
+    const searchVehicleModel = searchTerm ? toCanonicalVehicleModel(searchTerm) : undefined;
+
+    if (vehicleModelRaw && !canonicalVehicleModel) {
+      throw new HttpError(
+        400,
+        `Invalid vehicle model: ${vehicleModelRaw}. Allowed: ${VEHICLE_MODELS.join(', ')}`
+      );
+    }
+
+    const where: Prisma.PartWhereInput = { shopId, ...(includeArchived ? {} : { isArchived: false }) };
+    const andFilters: Prisma.PartWhereInput[] = [];
+
+    if (searchTerm) {
+      andFilters.push({
+        OR: [
+          { code: { contains: searchTerm, mode: Prisma.QueryMode.insensitive } },
+          { name: { contains: searchTerm, mode: Prisma.QueryMode.insensitive } },
+          { description: { contains: searchTerm, mode: Prisma.QueryMode.insensitive } },
+          { category: { name: { contains: searchTerm, mode: Prisma.QueryMode.insensitive } } },
+          {
+            inventoryStocks: {
+              some: {
+                shopId,
+                shelf: { contains: searchTerm, mode: Prisma.QueryMode.insensitive }
+              }
+            }
+          },
+          ...(searchVehicleModel ? [{ applicableModels: { has: searchVehicleModel } }] : [])
+        ]
+      });
+    }
+
+    if (canonicalVehicleModel) {
+      andFilters.push({
+        OR: [{ applicableModels: { isEmpty: true } }, { applicableModels: { has: canonicalVehicleModel } }]
+      });
+    }
+
+    if (andFilters.length > 0) {
+      where.AND = andFilters;
+    }
+
+    const parts = await prisma.part.findMany({
+      where,
+      include: {
+        category: true,
+        purchaseSlabs: {
+          orderBy: { minQty: 'asc' }
+        },
+        inventoryStocks: {
+          where: { shopId },
+          select: {
+            id: true,
+            quantity: true,
+            reserved: true,
+            shelf: true,
+            updatedAt: true
+          }
+        }
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    const mappedParts = parts.map((part) => ({
+      id: part.id,
+      code: part.code,
+      uniquePartId: part.uniquePartId,
+      name: part.name,
+      categoryId: part.categoryId,
+      categoryName: part.category?.name ?? undefined,
+      category: part.category
+        ? {
+            id: part.category.id,
+            name: part.category.name
+          }
+        : undefined,
+      salePrice: part.salePrice,
+      wholesalePrice: part.wholesalePrice,
+      purchasePrice: part.purchasePrice,
+      masterSyncDate: part.masterSyncDate,
+      reorderLevel: part.reorderLevel,
+      applicableModels: part.applicableModels,
+      warrantyApplicable: part.warrantyApplicable,
+      warrantyMonths: part.warrantyMonths,
+      isOnline: part.isOnline,
+      description: part.description,
+      isArchived: part.isArchived,
+      archivedAt: part.archivedAt,
+      purchaseSlabs: part.purchaseSlabs,
+      stockQuantity: part.inventoryStocks[0]?.quantity ?? 0,
+      reservedQuantity: part.inventoryStocks[0]?.reserved ?? 0,
+      shelf: part.inventoryStocks[0]?.shelf ?? null,
+      availableQuantity: Math.max(
+        0,
+        Number(part.inventoryStocks[0]?.quantity ?? 0) - Number(part.inventoryStocks[0]?.reserved ?? 0)
+      )
+    }));
+
+    const partById = new Map(mappedParts.map((part) => [part.id, part]));
+    const stocks = parts
+      .flatMap((part) =>
+        part.inventoryStocks.map((stock) => ({
+          id: stock.id,
+          shopId,
+          partId: part.id,
+          quantity: stock.quantity,
+          reserved: stock.reserved,
+          shelf: stock.shelf,
+          updatedAt: stock.updatedAt,
+          part: partById.get(part.id)
+        }))
+      )
+      .filter((stock) => Boolean(stock.part));
+    stocks.sort((left, right) => String(left.part?.name ?? '').localeCompare(String(right.part?.name ?? '')));
+
+    res.json({
+      parts: mappedParts,
+      stocks
+    });
   })
 );
 
@@ -1521,8 +2251,9 @@ inventoryRouter.post(
   requirePermission(PERMISSIONS.INVENTORY_MANAGE),
   validateBody(partCreateSchema),
   asyncHandler(async (req, res) => {
-    const { openingStock, openingStockNote, masterSyncFields, shelf, ...data } = req.body;
+    const { openingStock, openingStockNote, masterSyncFields, shelf, uniquePartId, purchaseSlabs, ...data } = req.body;
     const normalizedMasterSyncFields = normalizeMasterSyncFields(masterSyncFields);
+    const normalizedPurchaseSlabs = normalizePurchaseSlabs(purchaseSlabs ?? []);
     const { values: normalizedApplicableModels, invalid: invalidApplicableModels } =
       normalizeApplicableModels(data.applicableModels);
     if (invalidApplicableModels.length > 0) {
@@ -1532,29 +2263,59 @@ inventoryRouter.post(
       );
     }
 
+    assertShopAccess(req, data.shopId);
+    await assertMainStoreEntity(data.shopId, 'Product master management');
+    const shop = await prisma.shop.findUniqueOrThrow({
+      where: { id: data.shopId },
+      select: { code: true }
+    });
+    const normalizedCode = await assertUniquePartCode(data.shopId, data.code);
+    const normalizedUniquePartId = normalizeUniquePartId(uniquePartId, normalizedCode);
+    if (uniquePartId && shop.code !== MAIN_PRICE_MASTER_SHOP_CODE) {
+      throw new HttpError(403, 'Combined Part ID can only be managed from MAIN Store.');
+    }
+    await assertUniqueCombinedPartId(data.shopId, normalizedUniquePartId);
+
     const normalizedData = {
       ...data,
-      code: data.code.trim(),
-      wholesalePrice: data.wholesalePrice && Number(data.wholesalePrice) > 0 ? data.wholesalePrice : data.salePrice,
+      code: normalizedCode,
+      uniquePartId: normalizedUniquePartId,
+      name: normalizeUppercaseText(data.name),
+      description: normalizeOptionalUppercaseText(data.description),
+      purchasePrice: Number(normalizedPurchaseSlabs[0]?.unitCost ?? data.purchasePrice),
+      salePrice: Number(normalizedPurchaseSlabs[0]?.mrp ?? data.salePrice),
+      wholesalePrice:
+        data.wholesalePrice && Number(data.wholesalePrice) > 0
+          ? data.wholesalePrice
+          : Number(normalizedPurchaseSlabs[0]?.mrp ?? data.salePrice),
       masterSyncDate: normalizedMasterSyncFields.includes('DATE') ? new Date() : undefined,
       applicableModels: normalizedApplicableModels,
       warrantyApplicable: true,
       warrantyMonths: Math.max(Number(data.warrantyMonths ?? MIN_PART_WARRANTY_MONTHS), MIN_PART_WARRANTY_MONTHS)
     };
-    assertShopAccess(req, normalizedData.shopId);
-    await assertUniquePartCode(normalizedData.shopId, normalizedData.code);
-
+    assertNotLabourPartEntry(normalizedData.name, normalizedData.description);
     if ((openingStock ?? 0) > 0 && !req.user?.roles.includes('System Admin')) {
       throw new HttpError(403, 'Opening stock can only be set by System Admin.');
     }
 
-    const normalizedOpeningStockNote = openingStockNote?.trim() || null;
+    const normalizedOpeningStockNote = normalizeOptionalUppercaseText(openingStockNote);
     if ((openingStock ?? 0) > 0 && (!normalizedOpeningStockNote || normalizedOpeningStockNote.length < 5)) {
       throw new HttpError(400, 'Opening stock note is required when opening stock is greater than zero.');
     }
 
     const part = await prisma.$transaction(async (tx) => {
       const created = await tx.part.create({ data: normalizedData });
+
+      if (normalizedPurchaseSlabs.length > 0) {
+        await tx.partPurchaseSlab.createMany({
+          data: normalizedPurchaseSlabs.map((slab) => ({
+            partId: created.id,
+            minQty: slab.minQty,
+            unitCost: slab.unitCost,
+            mrp: slab.mrp
+          }))
+        });
+      }
 
       await tx.inventoryStock.create({
         data: {
@@ -1578,12 +2339,20 @@ inventoryRouter.post(
             createdById: req.user?.id
           }
         });
+
+        await createIncomingCostBatch(tx, {
+          shopId: normalizedData.shopId,
+          partId: created.id,
+          quantity: openingStock ?? 0,
+          unitCost: created.purchasePrice
+        });
       }
 
       await propagateMainStoreMasterFields(tx, {
         sourceShopId: normalizedData.shopId,
         sourcePart: {
           code: created.code,
+          uniquePartId: created.uniquePartId,
           name: created.name,
           purchasePrice: Number(created.purchasePrice),
           salePrice: Number(created.salePrice),
@@ -1603,6 +2372,7 @@ inventoryRouter.post(
       entityId: part.id,
       details: {
         partCode: part.code,
+        uniquePartId: part.uniquePartId,
         openingStock: Number(openingStock ?? 0),
         ...(normalizedOpeningStockNote ? { openingStockNote: normalizedOpeningStockNote } : {})
       }
@@ -1619,6 +2389,7 @@ inventoryRouter.post(
   asyncHandler(async (req, res) => {
     const { shopId, csvContent } = req.body;
     assertShopAccess(req, shopId);
+    await assertMainStoreEntity(shopId, 'Product master bulk import');
 
     const prepared = await preparePartBulkImport(prisma, shopId, csvContent);
 
@@ -1703,8 +2474,11 @@ inventoryRouter.patch(
   requirePermission(PERMISSIONS.INVENTORY_MANAGE),
   validateBody(deleteRequestReviewSchema),
   asyncHandler(async (req, res) => {
-    if (!req.user?.roles.includes('System Admin')) {
-      throw new HttpError(403, 'System Admin approval is required.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'bulk-inventory-import')
+    ) {
+      throw new HttpError(403, 'Bulk import approval is restricted to approvers with bulk-inventory-import queue access.');
     }
 
     const request = await prisma.inventoryBulkImportRequest.findUnique({
@@ -1737,6 +2511,12 @@ inventoryRouter.patch(
           }
         });
       }
+
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.shopId,
+        actionDate: new Date(),
+        actionLabel: 'bulk inventory imports'
+      });
 
       const prepared = await preparePartBulkImport(tx, request.shopId, request.csvContent);
       const applied = await applyPreparedPartBulkImport(tx, {
@@ -1809,7 +2589,7 @@ inventoryRouter.post(
       select: { id: true, name: true }
     });
 
-    const dedupedByCode = new Map<string, AhlPriceListRow>();
+    const groupedByCode = new Map<string, AhlPriceListRow[]>();
     const duplicateNotes: string[] = [];
 
     for (const row of rows as AhlPriceListRow[]) {
@@ -1819,25 +2599,22 @@ inventoryRouter.post(
         partCode: normalizedCode,
         partName: row.partName.trim()
       };
-      const existing = dedupedByCode.get(normalizedCode);
-      if (existing) {
-        duplicateNotes.push(
-          `Duplicate code ${normalizedCode} at rows ${existing.rowNo ?? '-'} and ${row.rowNo ?? '-'}; kept the latest row.`
-        );
-      }
-      dedupedByCode.set(normalizedCode, normalizedRow);
+      const existingRows = groupedByCode.get(normalizedCode) ?? [];
+      existingRows.push(normalizedRow);
+      groupedByCode.set(normalizedCode, existingRows);
     }
 
     const existingParts = await prisma.part.findMany({
       where: {
         shopId,
-        code: { in: Array.from(dedupedByCode.keys()) }
+        code: { in: Array.from(groupedByCode.keys()) }
       },
       include: {
         inventoryStocks: {
           where: { shopId },
           select: { id: true }
-        }
+        },
+        purchaseSlabs: true
       }
     });
     const existingByCode = new Map(existingParts.map((part) => [part.code.trim().toUpperCase(), part]));
@@ -1847,33 +2624,101 @@ inventoryRouter.post(
     let syncedOtherShops = 0;
 
     await prisma.$transaction(async (tx) => {
-      for (const row of dedupedByCode.values()) {
-        const existing = existingByCode.get(row.partCode);
-        const applicableModels = mapAhlModelToApplicableModels(row.model);
-        const description = buildAhlImportDescription(row);
+      await tx.supplier.upsert({
+        where: { shopId_code: { shopId, code: AHL_ATLAS_SUPPLIER_CODES[0] } },
+        create: { shopId, code: AHL_ATLAS_SUPPLIER_CODES[0], name: 'Atlas Honda' },
+        update: { name: 'Atlas Honda' }
+      });
+      await tx.supplier.upsert({
+        where: { shopId_code: { shopId, code: AHL_ATLAS_SUPPLIER_CODES[1] } },
+        create: { shopId, code: AHL_ATLAS_SUPPLIER_CODES[1], name: 'Atlas Honda' },
+        update: { name: 'Atlas Honda' }
+      });
+      await tx.supplier.upsert({
+        where: { shopId_code: { shopId, code: MARKET_SUPPLIER_CODE } },
+        create: { shopId, code: MARKET_SUPPLIER_CODE, name: 'Market' },
+        update: { name: 'Market' }
+      });
+
+      await tx.part.updateMany({
+        where: {
+          shopId,
+          code: { notIn: Array.from(groupedByCode.keys()) }
+        },
+        data: {
+          vendorType: PartVendorType.MARKET
+        }
+      });
+
+      for (const [partCode, groupedRows] of groupedByCode.entries()) {
+        const existing = existingByCode.get(partCode);
+        const rowsByMinQty = new Map<number, AhlPriceListRow>();
+        for (const row of groupedRows) {
+          const minQty = parseAhlQtySlab(row.qtySlab);
+          const previous = rowsByMinQty.get(minQty);
+          if (previous) {
+            duplicateNotes.push(
+              `Duplicate slab ${partCode} @ min qty ${minQty} at rows ${previous.rowNo ?? '-'} and ${row.rowNo ?? '-'}; kept the latest row.`
+            );
+          }
+          rowsByMinQty.set(minQty, row);
+        }
+
+        const slabRows = normalizePurchaseSlabs(
+          Array.from(rowsByMinQty.entries()).map(([minQty, row]) => ({
+            minQty,
+            unitCost: row.dealerPrice,
+            mrp: row.mrp,
+            row
+          }))
+        );
+        const primaryRow = slabRows[0]?.row ?? groupedRows[0];
+        if (isLabourServiceEntry(primaryRow.partName)) {
+          duplicateNotes.push(`Skipped ${partCode} because LABOUR entries belong in Services, not Parts.`);
+          continue;
+        }
+        const applicableModels = mapAhlModelToApplicableModels(primaryRow.model);
+        const description = buildAhlImportDescription(primaryRow);
+        const basePurchasePrice = Number(slabRows[0]?.unitCost ?? primaryRow.dealerPrice);
+        const salePrice = Number(primaryRow.mrp ?? slabRows[0]?.mrp ?? 0);
 
         if (existing) {
           const updated = await tx.part.update({
             where: { id: existing.id },
             data: {
-              name: row.partName,
-              purchasePrice: row.dealerPrice,
-              salePrice: row.mrp,
+              uniquePartId: existing.uniquePartId ?? normalizeUniquePartId(undefined, partCode),
+              name: primaryRow.partName,
+              vendorType: PartVendorType.ATLAS_HONDA,
+              purchasePrice: basePurchasePrice,
+              salePrice,
               wholesalePrice:
                 Number((existing as typeof existing & { wholesalePrice?: Prisma.Decimal }).wholesalePrice ?? 0) > 0
                   ? Number((existing as typeof existing & { wholesalePrice?: Prisma.Decimal }).wholesalePrice ?? 0)
-                  : row.mrp,
+                  : salePrice,
               applicableModels: applicableModels.length > 0 ? applicableModels : existing.applicableModels,
               description: existing.description?.trim() ? existing.description : description,
               masterSyncDate: now
             },
-            select: { code: true, id: true, name: true, purchasePrice: true, salePrice: true, masterSyncDate: true }
+            select: { code: true, id: true, uniquePartId: true, name: true, purchasePrice: true, salePrice: true, masterSyncDate: true }
           });
+
+          await tx.partPurchaseSlab.deleteMany({ where: { partId: existing.id } });
+          if (slabRows.length > 0) {
+            await tx.partPurchaseSlab.createMany({
+              data: slabRows.map((slab) => ({
+                partId: existing.id,
+                minQty: slab.minQty,
+                unitCost: slab.unitCost,
+                mrp: slab.mrp
+              }))
+            });
+          }
 
           syncedOtherShops += await propagateMainStoreMasterFields(tx, {
             sourceShopId: shopId,
             sourcePart: {
               code: updated.code,
+              uniquePartId: updated.uniquePartId,
               name: updated.name,
               purchasePrice: Number(updated.purchasePrice),
               salePrice: Number(updated.salePrice),
@@ -1890,22 +2735,32 @@ inventoryRouter.post(
           data: {
             shopId,
             categoryId: category.id,
-            code: row.partCode,
-            name: row.partName,
+            code: partCode,
+            uniquePartId: normalizeUniquePartId(undefined, partCode),
+            name: primaryRow.partName,
             description,
-            purchasePrice: row.dealerPrice,
-            salePrice: row.mrp,
-            wholesalePrice: row.mrp,
+            vendorType: PartVendorType.ATLAS_HONDA,
+            purchasePrice: basePurchasePrice,
+            salePrice,
+            wholesalePrice: salePrice,
             applicableModels,
             warrantyApplicable: true,
             warrantyMonths: MIN_PART_WARRANTY_MONTHS,
             reorderLevel: 0,
             isOnline: false,
-            masterSyncDate: now
+            masterSyncDate: now,
+            purchaseSlabs: {
+              create: slabRows.map((slab) => ({
+                minQty: slab.minQty,
+                unitCost: slab.unitCost,
+                mrp: slab.mrp
+              }))
+            }
           },
           select: {
             id: true,
             code: true,
+            uniquePartId: true,
             name: true,
             purchasePrice: true,
             salePrice: true,
@@ -1926,6 +2781,7 @@ inventoryRouter.post(
           sourceShopId: shopId,
           sourcePart: {
             code: created.code,
+            uniquePartId: created.uniquePartId,
             name: created.name,
             purchasePrice: Number(created.purchasePrice),
             salePrice: Number(created.salePrice),
@@ -1947,7 +2803,7 @@ inventoryRouter.post(
       details: {
         source: 'ahl_price_list',
         importedRows: rows.length,
-        uniqueCodes: dedupedByCode.size,
+        uniqueCodes: groupedByCode.size,
         createdCount,
         updatedCount,
         syncedOtherShops,
@@ -1959,7 +2815,7 @@ inventoryRouter.post(
       message: 'AHL workbook import completed',
       categoryName: category.name,
       importedRows: rows.length,
-      uniqueCodes: dedupedByCode.size,
+      uniqueCodes: groupedByCode.size,
       createdCount,
       updatedCount,
       syncedOtherShops,
@@ -2013,12 +2869,18 @@ inventoryRouter.put(
   asyncHandler(async (req, res) => {
     const existing = await prisma.part.findUniqueOrThrow({ where: { id: req.params.id } });
     assertShopAccess(req, existing.shopId);
+    await assertMainStoreEntity(existing.shopId, 'Product master management');
     if (existing.isArchived && !req.user?.roles.includes('System Admin')) {
       throw new HttpError(403, 'Archived products can only be updated by System Admin after unarchive.');
     }
 
-    const { masterSyncFields, shelf, ...bodyData } = req.body;
+    const { masterSyncFields, shelf, uniquePartId, purchaseSlabs, ...bodyData } = req.body;
     const normalizedMasterSyncFields = normalizeMasterSyncFields(masterSyncFields);
+    const normalizedPurchaseSlabs = purchaseSlabs === undefined ? undefined : normalizePurchaseSlabs(purchaseSlabs);
+    const existingShop = await prisma.shop.findUniqueOrThrow({
+      where: { id: existing.shopId },
+      select: { code: true }
+    });
 
     const applicableModelsInput =
       bodyData.applicableModels !== undefined ? bodyData.applicableModels : existing.applicableModels;
@@ -2033,9 +2895,19 @@ inventoryRouter.put(
 
     const normalizedData: Prisma.PartUpdateInput = {
       ...bodyData,
-      ...(typeof bodyData.code === 'string' ? { code: bodyData.code.trim() } : {}),
+      ...(typeof bodyData.code === 'string' ? { code: normalizeUppercaseText(bodyData.code) } : {}),
+      ...(typeof bodyData.name === 'string' ? { name: normalizeUppercaseText(bodyData.name) } : {}),
+      ...(bodyData.description !== undefined ? { description: normalizeOptionalUppercaseText(bodyData.description) } : {}),
+      ...(normalizedPurchaseSlabs?.[0]
+        ? {
+            purchasePrice: normalizedPurchaseSlabs[0].unitCost,
+            ...(bodyData.salePrice === undefined && normalizedPurchaseSlabs[0].mrp != null
+              ? { salePrice: normalizedPurchaseSlabs[0].mrp }
+              : {})
+          }
+        : {}),
       ...((bodyData.wholesalePrice === undefined || Number(bodyData.wholesalePrice) <= 0)
-        ? { wholesalePrice: bodyData.salePrice ?? Number(existing.salePrice) }
+        ? { wholesalePrice: bodyData.salePrice ?? normalizedPurchaseSlabs?.[0]?.mrp ?? Number(existing.salePrice) }
         : {}),
       ...(normalizedMasterSyncFields.includes('DATE') ? { masterSyncDate: new Date() } : {}),
       applicableModels: normalizedApplicableModels,
@@ -2048,12 +2920,40 @@ inventoryRouter.put(
       normalizedData.warrantyMonths = MIN_PART_WARRANTY_MONTHS;
     }
 
+    const nextCode =
+      typeof bodyData.code === 'string' ? await assertUniquePartCode(existing.shopId, bodyData.code, existing.id) : existing.code;
     if (typeof bodyData.code === 'string') {
-      await assertUniquePartCode(existing.shopId, bodyData.code, existing.id);
+      normalizedData.code = nextCode;
     }
+
+    if (uniquePartId && existingShop.code !== MAIN_PRICE_MASTER_SHOP_CODE) {
+      throw new HttpError(403, 'Combined Part ID can only be managed from MAIN Store.');
+    }
+
+    const normalizedUniquePartId = normalizeUniquePartId(uniquePartId ?? existing.uniquePartId, nextCode);
+    await assertUniqueCombinedPartId(existing.shopId, normalizedUniquePartId, existing.id);
+    normalizedData.uniquePartId = normalizedUniquePartId;
+    assertNotLabourPartEntry(
+      typeof normalizedData.name === 'string' ? normalizedData.name : existing.name,
+      typeof normalizedData.description === 'string' ? normalizedData.description : existing.description
+    );
 
     const part = await prisma.$transaction(async (tx) => {
       const updated = await tx.part.update({ where: { id: req.params.id }, data: normalizedData });
+
+      if (normalizedPurchaseSlabs !== undefined) {
+        await tx.partPurchaseSlab.deleteMany({ where: { partId: existing.id } });
+        if (normalizedPurchaseSlabs.length > 0) {
+          await tx.partPurchaseSlab.createMany({
+            data: normalizedPurchaseSlabs.map((slab) => ({
+              partId: existing.id,
+              minQty: slab.minQty,
+              unitCost: slab.unitCost,
+              mrp: slab.mrp
+            }))
+          });
+        }
+      }
 
       if (shelf !== undefined) {
         await tx.inventoryStock.update({
@@ -2073,6 +2973,7 @@ inventoryRouter.put(
         sourceShopId: existing.shopId,
         sourcePart: {
           code: updated.code,
+          uniquePartId: updated.uniquePartId,
           name: updated.name,
           purchasePrice: Number(updated.purchasePrice),
           salePrice: Number(updated.salePrice),
@@ -2084,6 +2985,86 @@ inventoryRouter.put(
       return updated;
     });
     res.json(part);
+  })
+);
+
+inventoryRouter.patch(
+  '/parts/reorder-levels/bulk',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(bulkReorderLevelUpdateSchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, items } = req.body as z.infer<typeof bulkReorderLevelUpdateSchema>;
+    assertShopAccess(req, shopId);
+    await assertMainStoreEntity(shopId, 'Product reorder level management');
+
+    const normalizedItems = Array.from(
+      new Map(items.map((item) => [item.partId, { partId: item.partId, reorderLevel: Number(item.reorderLevel) }])).values()
+    );
+    const partIds = normalizedItems.map((item) => item.partId);
+    const parts = await prisma.part.findMany({
+      where: {
+        id: { in: partIds },
+        shopId
+      },
+      select: {
+        id: true,
+        code: true,
+        reorderLevel: true
+      }
+    });
+
+    if (parts.length !== partIds.length) {
+      throw new HttpError(404, 'One or more selected products were not found in this shop.');
+    }
+
+    const partsById = new Map(parts.map((part) => [part.id, part]));
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const changed: Array<{ partId: string; code: string; from: number; to: number }> = [];
+
+      for (const item of normalizedItems) {
+        const part = partsById.get(item.partId);
+        if (!part) {
+          continue;
+        }
+        const nextReorderLevel = Number(item.reorderLevel);
+        const currentReorderLevel = Number(part.reorderLevel ?? 0);
+        if (currentReorderLevel === nextReorderLevel) {
+          continue;
+        }
+
+        await tx.part.update({
+          where: { id: part.id },
+          data: { reorderLevel: nextReorderLevel }
+        });
+
+        changed.push({
+          partId: part.id,
+          code: part.code,
+          from: currentReorderLevel,
+          to: nextReorderLevel
+        });
+      }
+
+      return changed;
+    });
+
+    await audit(prisma, {
+      shopId,
+      userId: req.user?.id,
+      action: 'BULK_UPDATE_REORDER_LEVEL',
+      entity: 'Part',
+      entityId: shopId,
+      details: {
+        updatedCount: updated.length,
+        updated
+      }
+    });
+
+    res.json({
+      updatedCount: updated.length,
+      updated
+    });
   })
 );
 
@@ -2152,8 +3133,11 @@ inventoryRouter.patch(
   requirePermission(PERMISSIONS.INVENTORY_MANAGE),
   validateBody(deleteRequestReviewSchema),
   asyncHandler(async (req, res) => {
-    if (!req.user?.roles.includes('System Admin')) {
-      throw new HttpError(403, 'System Admin approval is required.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'product-delete')
+    ) {
+      throw new HttpError(403, 'Product delete approval is restricted to approvers with product-delete queue access.');
     }
 
     const request = await prisma.deleteRequest.findUnique({
@@ -2276,11 +3260,203 @@ inventoryRouter.get(
 
     const stocks = await prisma.inventoryStock.findMany({
       where: { shopId, ...(includeArchived ? {} : { part: { isArchived: false } }) },
-      include: { part: true },
+      select: {
+        id: true,
+        shopId: true,
+        partId: true,
+        quantity: true,
+        reserved: true,
+        shelf: true,
+        updatedAt: true,
+        part: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            description: true,
+            salePrice: true,
+            wholesalePrice: true,
+            reorderLevel: true,
+            applicableModels: true,
+            warrantyApplicable: true,
+            isArchived: true,
+            category: {
+              select: {
+                id: true,
+                name: true
+              }
+            }
+          }
+        }
+      },
       orderBy: { part: { name: 'asc' } }
     });
 
     res.json(stocks);
+  })
+);
+
+inventoryRouter.get(
+  '/parts/combined-audit',
+  requireRole(['System Admin'], 'Only System Admin can review the Combined Catalog audit.'),
+  validateQuery(combinedPartAuditQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, query, limit } = req.query as z.infer<typeof combinedPartAuditQuerySchema>;
+    assertShopAccess(req, shopId);
+    await assertMainStoreEntity(shopId, 'Combined catalog audit');
+
+    const normalizedQuery = query?.trim().toLowerCase() ?? '';
+
+    const sourceParts = await prisma.part.findMany({
+      where: {
+        shopId,
+        isArchived: false,
+        ...(normalizedQuery
+          ? {
+              OR: [
+                { code: { contains: normalizedQuery, mode: Prisma.QueryMode.insensitive } },
+                { name: { contains: normalizedQuery, mode: Prisma.QueryMode.insensitive } },
+                { uniquePartId: { contains: normalizedQuery, mode: Prisma.QueryMode.insensitive } }
+              ]
+            }
+          : {})
+      },
+      include: {
+        category: {
+          select: { name: true }
+        },
+        inventoryStocks: {
+          where: { shopId }
+        }
+      },
+      orderBy: { updatedAt: 'desc' },
+      take: limit
+    });
+
+    const normalizedIds = Array.from(
+      new Set(sourceParts.map((part) => normalizeUniquePartId(part.uniquePartId, part.code)))
+    );
+    const sourceCodes = Array.from(new Set(sourceParts.map((part) => part.code)));
+
+    const linkedParts = normalizedIds.length
+      ? await prisma.part.findMany({
+          where: {
+            OR: [
+              { uniquePartId: { in: normalizedIds } },
+              {
+                AND: [{ uniquePartId: null }, { code: { in: sourceCodes } }]
+              }
+            ]
+          },
+          include: {
+            shop: {
+              select: {
+                id: true,
+                code: true,
+                name: true
+              }
+            },
+            category: {
+              select: {
+                name: true
+              }
+            },
+            inventoryStocks: true
+          },
+          orderBy: [{ shop: { code: 'asc' } }, { code: 'asc' }]
+        })
+      : [];
+
+    const linkedRowsByCombinedId = new Map<
+      string,
+      Array<{
+        shopId: string;
+        shopCode: string;
+        shopName: string;
+        partId: string;
+        code: string;
+        uniquePartId: string;
+        name: string;
+        categoryName: string;
+        purchasePrice: number;
+        salePrice: number;
+        wholesalePrice: number;
+        quantity: number;
+        reserved: number;
+        shelf: string | null;
+        masterSyncDate: Date | null;
+        updatedAt: Date;
+        isSource: boolean;
+      }>
+    >();
+
+    for (const linkedPart of linkedParts) {
+      const combinedId = normalizeUniquePartId(linkedPart.uniquePartId, linkedPart.code);
+      const linkedStock =
+        linkedPart.inventoryStocks.find((entry) => entry.shopId === linkedPart.shopId) ?? linkedPart.inventoryStocks[0] ?? null;
+      if (!linkedRowsByCombinedId.has(combinedId)) {
+        linkedRowsByCombinedId.set(combinedId, []);
+      }
+      linkedRowsByCombinedId.get(combinedId)!.push({
+        shopId: linkedPart.shop.id,
+        shopCode: linkedPart.shop.code,
+        shopName: linkedPart.shop.name,
+        partId: linkedPart.id,
+        code: linkedPart.code,
+        uniquePartId: combinedId,
+        name: linkedPart.name,
+        categoryName: linkedPart.category.name,
+        purchasePrice: Number(linkedPart.purchasePrice),
+        salePrice: Number(linkedPart.salePrice),
+        wholesalePrice: Number(linkedPart.wholesalePrice),
+        quantity: Number(linkedStock?.quantity ?? 0),
+        reserved: Number(linkedStock?.reserved ?? 0),
+        shelf: linkedStock?.shelf ?? null,
+        masterSyncDate: linkedPart.masterSyncDate,
+        updatedAt: linkedStock?.updatedAt ?? linkedPart.updatedAt,
+        isSource: linkedPart.shopId === shopId
+      });
+    }
+
+    const groups = sourceParts.map((sourcePart) => {
+      const combinedId = normalizeUniquePartId(sourcePart.uniquePartId, sourcePart.code);
+      const sourceStock = sourcePart.inventoryStocks[0] ?? null;
+      const rows = (linkedRowsByCombinedId.get(combinedId) ?? [])
+        .sort((left, right) => {
+          if (left.isSource !== right.isSource) {
+            return left.isSource ? -1 : 1;
+          }
+          return left.shopCode.localeCompare(right.shopCode);
+        });
+
+      const nameMismatch = rows.some((row) => row.name !== sourcePart.name);
+      const priceMismatch = rows.some(
+        (row) =>
+          row.purchasePrice !== Number(sourcePart.purchasePrice) ||
+          row.salePrice !== Number(sourcePart.salePrice) ||
+          row.wholesalePrice !== Number(sourcePart.wholesalePrice)
+      );
+
+      return {
+        uniquePartId: combinedId,
+        sourcePartId: sourcePart.id,
+        sourceCode: sourcePart.code,
+        sourceName: sourcePart.name,
+        sourceCategoryName: sourcePart.category.name,
+        sourceQuantity: Number(sourceStock?.quantity ?? 0),
+        sourceReserved: Number(sourceStock?.reserved ?? 0),
+        linkedShops: rows.length,
+        linkedShopCodes: rows.map((row) => row.shopCode),
+        nameMismatch,
+        priceMismatch,
+        rows
+      };
+    });
+
+    res.json({
+      totalGroups: groups.length,
+      groups
+    });
   })
 );
 
@@ -2310,6 +3486,68 @@ inventoryRouter.get(
     }
 
     const stock = part.inventoryStocks[0] ?? null;
+    const normalizedUniquePartId = normalizeUniquePartId(part.uniquePartId, part.code);
+    const combinedAccessShopIds = req.user?.roles.includes('System Admin') ? null : (req.user?.shopIds ?? []);
+
+    const combinedParts = await prisma.part.findMany({
+      where: {
+        ...(combinedAccessShopIds ? { shopId: { in: combinedAccessShopIds } } : {}),
+        OR: [
+          { uniquePartId: normalizedUniquePartId },
+          {
+            uniquePartId: null,
+            code: part.code
+          }
+        ]
+      },
+      include: {
+        shop: {
+          select: {
+            id: true,
+            code: true,
+            name: true
+          }
+        },
+        category: {
+          select: {
+            name: true
+          }
+        },
+        inventoryStocks: true
+      }
+    });
+
+    const combinedLinks = combinedParts
+      .map((linkedPart) => {
+        const linkedStock =
+          linkedPart.inventoryStocks.find((entry) => entry.shopId === linkedPart.shopId) ?? linkedPart.inventoryStocks[0] ?? null;
+
+        return {
+          shopId: linkedPart.shop.id,
+          shopCode: linkedPart.shop.code,
+          shopName: linkedPart.shop.name,
+          partId: linkedPart.id,
+          code: linkedPart.code,
+          uniquePartId: normalizeUniquePartId(linkedPart.uniquePartId, linkedPart.code),
+          name: linkedPart.name,
+          categoryName: linkedPart.category.name,
+          purchasePrice: Number(linkedPart.purchasePrice),
+          salePrice: Number(linkedPart.salePrice),
+          wholesalePrice: Number(linkedPart.wholesalePrice),
+          quantity: Number(linkedStock?.quantity ?? 0),
+          reserved: Number(linkedStock?.reserved ?? 0),
+          shelf: linkedStock?.shelf ?? null,
+          masterSyncDate: linkedPart.masterSyncDate,
+          updatedAt: linkedStock?.updatedAt ?? linkedPart.updatedAt,
+          isCurrent: linkedPart.id === part.id
+        };
+      })
+      .sort((left, right) => {
+        if (left.isCurrent !== right.isCurrent) {
+          return left.isCurrent ? -1 : 1;
+        }
+        return left.shopCode.localeCompare(right.shopCode);
+      });
 
     const txns = await prisma.inventoryTransaction.findMany({
       where: {
@@ -2509,8 +3747,15 @@ inventoryRouter.get(
         ...serviceJobs.map((job) => job.saleId).filter((value): value is string => Boolean(value))
       ])
     );
+    const stockAdjustmentRequestIds = Array.from(
+      new Set(
+        txns
+          .filter((txn) => txn.referenceType === 'STOCK_ADJUSTMENT_REQUEST' && txn.referenceId)
+          .map((txn) => txn.referenceId as string)
+      )
+    );
 
-    const [purchaseFinancials, saleFinancials] = await Promise.all([
+    const [purchaseFinancials, saleFinancials, adjustmentFinancials] = await Promise.all([
       purchaseOrderIds.length
         ? prisma.financialTransaction.findMany({
             where: {
@@ -2530,6 +3775,19 @@ inventoryRouter.get(
               shopId,
               source: FinancialSource.SALE,
               sourceRefId: { in: saleIdsWithServiceLinks }
+            },
+            include: {
+              accountHead: true
+            },
+            orderBy: { transactionDate: 'asc' }
+          })
+        : [],
+      stockAdjustmentRequestIds.length
+        ? prisma.financialTransaction.findMany({
+            where: {
+              shopId,
+              source: FinancialSource.OTHER,
+              sourceRefId: { in: stockAdjustmentRequestIds }
             },
             include: {
               accountHead: true
@@ -2570,6 +3828,18 @@ inventoryRouter.get(
         saleFinancialBySaleId.set(key, []);
       }
       saleFinancialBySaleId.get(key)!.push(entry);
+    }
+
+    const adjustmentFinancialByRequestId = new Map<string, (typeof adjustmentFinancials)[number][]>();
+    for (const entry of adjustmentFinancials) {
+      const key = entry.sourceRefId ?? '';
+      if (!key) {
+        continue;
+      }
+      if (!adjustmentFinancialByRequestId.has(key)) {
+        adjustmentFinancialByRequestId.set(key, []);
+      }
+      adjustmentFinancialByRequestId.get(key)!.push(entry);
     }
 
     const entries = txns.map((txn) => {
@@ -2763,7 +4033,14 @@ inventoryRouter.get(
           sourceLabel: txn.txnType === InventoryTxnType.ADJUSTMENT_IN ? 'Stock Adjustment In' : 'Stock Adjustment Out',
           documentNo: `INVTXN-${txn.id.slice(0, 8).toUpperCase()}`,
           counterparty: baseEntry.createdByName,
-          detail: txn.notes ?? null
+          detail: txn.notes ?? null,
+          financialRefs: (adjustmentFinancialByRequestId.get(txn.referenceId ?? '') ?? []).map((entry) => ({
+            transactionNo: entry.transactionNo,
+            accountHeadCode: entry.accountHead.code,
+            accountHeadName: entry.accountHead.name,
+            direction: entry.direction,
+            amount: Number(entry.amount)
+          }))
         };
       }
 
@@ -2790,6 +4067,7 @@ inventoryRouter.get(
       part: {
         id: part.id,
         code: part.code,
+        uniquePartId: normalizedUniquePartId,
         name: part.name,
         description: part.description,
         categoryName: part.category.name,
@@ -2811,6 +4089,7 @@ inventoryRouter.get(
         lastInAt: inbound[0]?.createdAt ?? null,
         lastOutAt: outbound[0]?.createdAt ?? null
       },
+      combinedLinks,
       inbound,
       outbound
     });
@@ -2952,8 +4231,11 @@ inventoryRouter.patch(
   requirePermission(PERMISSIONS.INVENTORY_MANAGE),
   validateBody(deleteRequestReviewSchema),
   asyncHandler(async (req, res) => {
-    if (!req.user?.roles.includes('System Admin')) {
-      throw new HttpError(403, 'System Admin approval is required.');
+    if (
+      req.user?.roles.includes('System Admin') !== true &&
+      !hasApprovalAccess(req.user?.approvalAccess, 'stock-adjustment')
+    ) {
+      throw new HttpError(403, 'Stock adjustment approval is restricted to approvers with stock-adjustment queue access.');
     }
 
     const request = await prisma.stockAdjustmentRequest.findUnique({
@@ -3003,6 +4285,12 @@ inventoryRouter.patch(
         });
       }
 
+      await assertFinancialPeriodOpen(tx, {
+        shopId: request.shopId,
+        actionDate: new Date(),
+        actionLabel: 'stock adjustments'
+      });
+
       const stock = await tx.inventoryStock.findUnique({
         where: {
           shopId_partId: {
@@ -3016,11 +4304,30 @@ inventoryRouter.patch(
         throw new HttpError(404, 'Stock record not found for this adjustment request.');
       }
 
+      const partForCost = await tx.part.findUnique({
+        where: { id: request.partId },
+        select: {
+          purchasePrice: true,
+          category: {
+            select: {
+              name: true
+            }
+          }
+        }
+      });
+
       if (request.adjustmentType === InventoryAdjustmentType.OUT && stock.quantity < request.quantity) {
         throw new HttpError(409, `Available stock is now ${stock.quantity}. Adjust request or reject it.`);
       }
 
       const quantityDelta = request.adjustmentType === InventoryAdjustmentType.IN ? request.quantity : -request.quantity;
+      const stockAdjustmentValue = Math.round(request.quantity * Number(partForCost?.purchasePrice ?? 0) * 100) / 100;
+      const inventoryPostingLines = buildInventoryAssetPostingSplit([
+        {
+          categoryName: partForCost?.category?.name ?? null,
+          amount: stockAdjustmentValue
+        }
+      ]);
 
       await tx.inventoryTransaction.create({
         data: {
@@ -3038,6 +4345,26 @@ inventoryRouter.patch(
         }
       });
 
+      if (request.adjustmentType === InventoryAdjustmentType.IN) {
+        await createIncomingCostBatch(tx, {
+          shopId: request.shopId,
+          partId: request.partId,
+          quantity: request.quantity,
+          unitCost: partForCost?.purchasePrice ?? 0
+        });
+      } else {
+        await allocateFifoCostBatches(tx, {
+          shopId: request.shopId,
+          partId: request.partId,
+          quantity: request.quantity,
+          fallbackUnitCost: partForCost?.purchasePrice ?? 0,
+          referenceType: 'STOCK_ADJUSTMENT_REQUEST',
+          referenceId: request.id,
+          notes: request.notes,
+          expectedStockQty: Number(stock.quantity)
+        });
+      }
+
       await tx.inventoryStock.update({
         where: {
           shopId_partId: {
@@ -3049,6 +4376,45 @@ inventoryRouter.patch(
           quantity: stock.quantity + quantityDelta
         }
       });
+
+      if (stockAdjustmentValue > 0) {
+        for (const entry of inventoryPostingLines) {
+          await createBalancedFinancialEntries(
+            tx,
+            [
+              {
+                shopId: request.shopId,
+                accountHeadCode:
+                  request.adjustmentType === InventoryAdjustmentType.IN ? entry.accountHeadCode : 'TREASURY_ADJUSTMENT',
+                source: FinancialSource.OTHER,
+                sourceRefId: request.id,
+                description:
+                  request.adjustmentType === InventoryAdjustmentType.IN
+                    ? `Stock adjustment in ${request.requestNo} for ${request.part.name}`
+                    : `Stock adjustment out ${request.requestNo} for ${request.part.name}`,
+                direction: FinancialDirection.DEBIT,
+                amount: entry.amount,
+                createdById: req.user?.id
+              },
+              {
+                shopId: request.shopId,
+                accountHeadCode:
+                  request.adjustmentType === InventoryAdjustmentType.IN ? 'TREASURY_ADJUSTMENT' : entry.accountHeadCode,
+                source: FinancialSource.OTHER,
+                sourceRefId: request.id,
+                description:
+                  request.adjustmentType === InventoryAdjustmentType.IN
+                    ? `Stock adjustment reserve ${request.requestNo} for ${request.part.name}`
+                    : `Inventory relief ${request.requestNo} for ${request.part.name}`,
+                direction: FinancialDirection.CREDIT,
+                amount: entry.amount,
+                createdById: req.user?.id
+              }
+            ],
+            { label: `Stock adjustment ${request.requestNo}` }
+          );
+        }
+      }
 
       return tx.stockAdjustmentRequest.update({
         where: { id: request.id },
@@ -3101,152 +4467,1382 @@ inventoryRouter.get(
       include: { part: true }
     });
 
-    res.json(lowStock.filter((item) => item.quantity <= item.part.reorderLevel));
+    res.json(
+      lowStock.filter(
+        (item) =>
+          Number(item.part.reorderLevel ?? 0) > 0 &&
+          Number(item.quantity ?? 0) <= Number(item.part.reorderLevel ?? 0) &&
+          !item.part.isArchived &&
+          !String(item.part.code ?? '').startsWith('99999')
+      )
+    );
   })
 );
 
-// ── Parts Catalog Sync ───────────────────────────────────────────────────────
+inventoryRouter.get(
+  '/reorder-forecast',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateQuery(reorderForecastQuerySchema),
+  asyncHandler(async (req, res) => {
+    const { shopId, lookbackDays, coverageDays, limit } = req.query as z.infer<typeof reorderForecastQuerySchema>;
+    assertShopAccess(req, shopId);
 
-const syncCatalogSchema = z.object({
-  sourceShopId: z.string().uuid(),
+    const demandSince = dayjs().subtract(lookbackDays, 'day').startOf('day').toDate();
+    const demandTypes = [InventoryTxnType.SALE_OUT, InventoryTxnType.SERVICE_OUT, InventoryTxnType.TRANSFER_OUT] as const;
+
+    const [stockRows, groupedDemand] = await Promise.all([
+      prisma.inventoryStock.findMany({
+        where: {
+          shopId,
+          part: {
+            isArchived: false,
+            reorderLevel: { gt: 0 }
+          }
+        },
+        include: {
+          part: {
+            include: {
+              category: { select: { name: true } }
+            }
+          }
+        },
+        orderBy: [{ part: { name: 'asc' } }]
+      }),
+      prisma.inventoryTransaction.groupBy({
+        by: ['partId', 'txnType'],
+        where: {
+          shopId,
+          txnType: { in: [...demandTypes] },
+          createdAt: { gte: demandSince }
+        },
+        _sum: { quantity: true },
+        _max: { createdAt: true }
+      })
+    ]);
+
+    const demandByPartId = new Map<
+      string,
+      {
+        totalQty: number;
+        salesQty: number;
+        serviceQty: number;
+        transferQty: number;
+        lastDemandAt: Date | null;
+      }
+    >();
+
+    groupedDemand.forEach((row) => {
+      const current = demandByPartId.get(row.partId) ?? {
+        totalQty: 0,
+        salesQty: 0,
+        serviceQty: 0,
+        transferQty: 0,
+        lastDemandAt: null
+      };
+      const quantity = Number(row._sum.quantity ?? 0);
+      const lastDemandAt = row._max.createdAt ?? null;
+
+      current.totalQty += quantity;
+      if (row.txnType === InventoryTxnType.SALE_OUT) {
+        current.salesQty += quantity;
+      } else if (row.txnType === InventoryTxnType.SERVICE_OUT) {
+        current.serviceQty += quantity;
+      } else if (row.txnType === InventoryTxnType.TRANSFER_OUT) {
+        current.transferQty += quantity;
+      }
+      if (lastDemandAt && (!current.lastDemandAt || lastDemandAt > current.lastDemandAt)) {
+        current.lastDemandAt = lastDemandAt;
+      }
+      demandByPartId.set(row.partId, current);
+    });
+
+    const actionableRows = stockRows
+      .map((row) => {
+        const demand = demandByPartId.get(row.partId) ?? {
+          totalQty: 0,
+          salesQty: 0,
+          serviceQty: 0,
+          transferQty: 0,
+          lastDemandAt: null
+        };
+        const currentQty = Number(row.quantity ?? 0);
+        const reservedQty = Number(row.reserved ?? 0);
+        const reorderLevel = Number(row.part.reorderLevel ?? 0);
+        const avgDailyDemand = demand.totalQty > 0 ? Number((demand.totalQty / lookbackDays).toFixed(2)) : 0;
+        const projectedDemandQty = avgDailyDemand > 0 ? Math.ceil(avgDailyDemand * coverageDays) : 0;
+        const projectedBalance = currentQty - projectedDemandQty;
+        const daysOfCover = avgDailyDemand > 0 ? Number((currentQty / avgDailyDemand).toFixed(1)) : null;
+        const suggestedOrderQty = Math.max(projectedDemandQty + reorderLevel - currentQty, 0);
+        const state =
+          currentQty <= reorderLevel
+            ? 'DUE_NOW'
+            : projectedBalance <= reorderLevel && suggestedOrderQty > 0
+              ? 'PLAN_NOW'
+              : 'HEALTHY';
+
+        return {
+          stockId: row.id,
+          partId: row.partId,
+          code: row.part.code,
+          name: row.part.name,
+          categoryName: row.part.category?.name ?? 'Uncategorized',
+          currentQty,
+          reservedQty,
+          reorderLevel,
+          lookbackDemandQty: demand.totalQty,
+          salesDemandQty: demand.salesQty,
+          serviceDemandQty: demand.serviceQty,
+          transferDemandQty: demand.transferQty,
+          avgDailyDemand,
+          projectedDemandQty,
+          projectedBalance,
+          daysOfCover,
+          suggestedOrderQty,
+          lastDemandAt: demand.lastDemandAt,
+          state
+        };
+      })
+      .filter(
+        (row) =>
+          !String(row.code ?? '').startsWith('99999') &&
+          (row.state === 'DUE_NOW' || row.state === 'PLAN_NOW') &&
+          row.suggestedOrderQty > 0
+      )
+      .sort((left, right) => {
+        const priority = left.state === right.state ? 0 : left.state === 'DUE_NOW' ? -1 : 1;
+        if (priority !== 0) {
+          return priority;
+        }
+        const coverLeft = left.daysOfCover == null ? Number.POSITIVE_INFINITY : left.daysOfCover;
+        const coverRight = right.daysOfCover == null ? Number.POSITIVE_INFINITY : right.daysOfCover;
+        if (coverLeft !== coverRight) {
+          return coverLeft - coverRight;
+        }
+        return right.suggestedOrderQty - left.suggestedOrderQty;
+      })
+      .slice(0, limit);
+
+    res.json({
+      shopId,
+      lookbackDays,
+      coverageDays,
+      summary: {
+        trackedRows: stockRows.length,
+        actionableRows: actionableRows.length,
+        dueNowRows: actionableRows.filter((row) => row.state === 'DUE_NOW').length,
+        planNowRows: actionableRows.filter((row) => row.state === 'PLAN_NOW').length,
+        totalSuggestedOrderQty: actionableRows.reduce((sum, row) => sum + row.suggestedOrderQty, 0)
+      },
+      rows: actionableRows
+    });
+  })
+);
+
+// ── Combined Catalog Publish ─────────────────────────────────────────────────
+
+const combinedCatalogPublishSchema = z.object({
+  shopId: z.string().uuid(),
   targetShopIds: z.array(z.string().uuid()).min(1).max(20)
 });
+
+async function handleCombinedCatalogPublish(
+  req: Request,
+  res: Response
+) {
+  const { shopId, targetShopIds } = req.body as z.infer<typeof combinedCatalogPublishSchema>;
+  assertShopAccess(req, shopId);
+  await assertMainStoreEntity(shopId, 'Combined catalog publish');
+
+  const sourceShop = await prisma.shop.findUniqueOrThrow({
+    where: { id: shopId },
+    select: { id: true, code: true }
+  });
+
+  const targetShops = await prisma.shop.findMany({
+    where: { id: { in: targetShopIds } },
+    select: { id: true, code: true, name: true }
+  });
+  if (targetShops.length !== targetShopIds.length) {
+    throw new HttpError(400, 'One or more target shops were not found.');
+  }
+  if (targetShopIds.includes(shopId)) {
+    throw new HttpError(400, 'Main Store cannot also be a target shop.');
+  }
+
+  const rawSourceParts = await prisma.part.findMany({
+    where: { shopId, isArchived: false },
+    include: { category: { select: { name: true } } },
+    orderBy: { code: 'asc' }
+  });
+
+  const sourceParts = rawSourceParts.map((part) => ({
+    ...part,
+    normalizedUniquePartId: normalizeUniquePartId(part.uniquePartId, part.code)
+  }));
+
+  const duplicateCombinedIds: string[] = [];
+  const seenSourceCombinedIds = new Map<string, string>();
+  for (const part of sourceParts) {
+    const existingCode = seenSourceCombinedIds.get(part.normalizedUniquePartId);
+    if (existingCode) {
+      duplicateCombinedIds.push(`${part.normalizedUniquePartId} (${existingCode}, ${part.code})`);
+      continue;
+    }
+    seenSourceCombinedIds.set(part.normalizedUniquePartId, part.code);
+  }
+
+  if (duplicateCombinedIds.length > 0) {
+    throw new HttpError(
+      409,
+      `Combined catalog cannot publish while duplicate Combined Part IDs exist in MAIN: ${duplicateCombinedIds.slice(0, 5).join(', ')}${
+        duplicateCombinedIds.length > 5 ? '…' : ''
+      }`
+    );
+  }
+
+  const summary = {
+    totalSourceParts: sourceParts.length,
+    sourceBackfilled: 0,
+    categoriesCreated: 0,
+    partsCreated: 0,
+    partsUpdated: 0,
+    stocksInitialized: 0,
+    targetShops: targetShops.map((shop) => shop.code)
+  };
+
+  const BATCH_SIZE = 100;
+  const sourceBackfill = sourceParts.filter((part) => part.uniquePartId !== part.normalizedUniquePartId);
+  summary.sourceBackfilled = sourceBackfill.length;
+
+  for (let index = 0; index < sourceBackfill.length; index += BATCH_SIZE) {
+    const chunk = sourceBackfill.slice(index, index + BATCH_SIZE);
+    await prisma.$transaction(
+      chunk.map((part) =>
+        prisma.part.update({
+          where: { id: part.id },
+          data: { uniquePartId: part.normalizedUniquePartId }
+        })
+      )
+    );
+  }
+
+  for (const targetShop of targetShops) {
+    const targetShopId = targetShop.id;
+    const uniqueCategoryNames = [...new Set(sourceParts.map((part) => part.category.name))];
+    const existingCategories = await prisma.partCategory.findMany({
+      where: { shopId: targetShopId },
+      select: { id: true, name: true }
+    });
+    const existingCategoryNames = new Set(existingCategories.map((category) => category.name.toLowerCase()));
+    const missingCategoryNames = uniqueCategoryNames.filter((name) => !existingCategoryNames.has(name.toLowerCase()));
+    if (missingCategoryNames.length > 0) {
+      const createdCategories = await prisma.partCategory.createMany({
+        data: missingCategoryNames.map((name) => ({ shopId: targetShopId, name })),
+        skipDuplicates: true
+      });
+      summary.categoriesCreated += createdCategories.count;
+    }
+
+    const allCategories = await prisma.partCategory.findMany({
+      where: { shopId: targetShopId },
+      select: { id: true, name: true }
+    });
+    const categoryIdByName = new Map(allCategories.map((category) => [category.name.toLowerCase(), category.id]));
+
+    const existingParts = await prisma.part.findMany({
+      where: { shopId: targetShopId },
+      select: { id: true, code: true, uniquePartId: true }
+    });
+    const existingPartByCombinedId = new Map(
+      existingParts.map((part) => [normalizeUniquePartId(part.uniquePartId, part.code), part])
+    );
+
+    const toCreate = sourceParts.filter((part) => !existingPartByCombinedId.has(part.normalizedUniquePartId));
+    const toUpdate = sourceParts
+      .map((part) => ({
+        source: part,
+        target: existingPartByCombinedId.get(part.normalizedUniquePartId)
+      }))
+      .filter(
+        (entry): entry is { source: (typeof sourceParts)[number]; target: { id: string; code: string; uniquePartId: string | null } } =>
+          Boolean(entry.target)
+      );
+
+    for (let index = 0; index < toCreate.length; index += BATCH_SIZE) {
+      const chunk = toCreate.slice(index, index + BATCH_SIZE);
+      const createdParts = await prisma.part.createMany({
+        data: chunk.map((sourcePart) => ({
+          shopId: targetShopId,
+          categoryId: categoryIdByName.get(sourcePart.category.name.toLowerCase())!,
+          code: sourcePart.code,
+          uniquePartId: sourcePart.normalizedUniquePartId,
+          name: sourcePart.name,
+          description: sourcePart.description,
+          purchasePrice: sourcePart.purchasePrice,
+          salePrice: sourcePart.salePrice,
+          wholesalePrice: sourcePart.wholesalePrice,
+          masterSyncDate: sourcePart.masterSyncDate,
+          applicableModels: sourcePart.applicableModels,
+          warrantyApplicable: sourcePart.warrantyApplicable,
+          warrantyMonths: Math.max(sourcePart.warrantyMonths, MIN_PART_WARRANTY_MONTHS),
+          reorderLevel: sourcePart.reorderLevel,
+          isOnline: false
+        })),
+        skipDuplicates: true
+      });
+      summary.partsCreated += createdParts.count;
+
+      const createdTargetParts = await prisma.part.findMany({
+        where: {
+          shopId: targetShopId,
+          uniquePartId: {
+            in: chunk.map((sourcePart) => sourcePart.normalizedUniquePartId)
+          }
+        },
+        select: { id: true }
+      });
+      if (createdTargetParts.length > 0) {
+        const initializedStocks = await prisma.inventoryStock.createMany({
+          data: createdTargetParts.map((part) => ({
+            shopId: targetShopId,
+            partId: part.id,
+            quantity: 0,
+            reserved: 0
+          })),
+          skipDuplicates: true
+        });
+        summary.stocksInitialized += initializedStocks.count;
+      }
+    }
+
+    for (let index = 0; index < toUpdate.length; index += BATCH_SIZE) {
+      const chunk = toUpdate.slice(index, index + BATCH_SIZE);
+      await prisma.$transaction(
+        chunk.map(({ source, target }) =>
+          prisma.part.update({
+            where: { id: target.id },
+            data: {
+              uniquePartId: source.normalizedUniquePartId,
+              name: source.name,
+              categoryId: categoryIdByName.get(source.category.name.toLowerCase())!,
+              description: source.description,
+              purchasePrice: source.purchasePrice,
+              salePrice: source.salePrice,
+              wholesalePrice: source.wholesalePrice,
+              masterSyncDate: source.masterSyncDate,
+              applicableModels: source.applicableModels,
+              warrantyApplicable: source.warrantyApplicable,
+              warrantyMonths: Math.max(source.warrantyMonths, MIN_PART_WARRANTY_MONTHS),
+              reorderLevel: source.reorderLevel
+            }
+          })
+        )
+      );
+      summary.partsUpdated += chunk.length;
+    }
+
+    if (toUpdate.length > 0) {
+      const initializedStocks = await prisma.inventoryStock.createMany({
+        data: toUpdate.map(({ target }) => ({
+          shopId: targetShopId,
+          partId: target.id,
+          quantity: 0,
+          reserved: 0
+        })),
+        skipDuplicates: true
+      });
+      summary.stocksInitialized += initializedStocks.count;
+    }
+  }
+
+  await audit(prisma, {
+    shopId,
+    userId: req.user?.id,
+    action: 'CREATE',
+    entity: 'Part',
+    entityId: shopId,
+    details: {
+      operation: 'COMBINED_CATALOG_PUBLISH',
+      sourceShop: sourceShop.code,
+      ...summary
+    }
+  });
+
+  res.json(summary);
+}
+
+inventoryRouter.post(
+  '/parts/combined-publish',
+  requireRole(['System Admin'], 'Only System Admin can publish the combined catalog across shops.'),
+  validateBody(combinedCatalogPublishSchema),
+  asyncHandler(handleCombinedCatalogPublish)
+);
 
 inventoryRouter.post(
   '/parts/sync-catalog',
   requireRole(['System Admin'], 'Only System Admin can sync the parts catalog across shops.'),
-  validateBody(syncCatalogSchema),
-  asyncHandler(async (req, res) => {
-    const { sourceShopId, targetShopIds } = req.body as z.infer<typeof syncCatalogSchema>;
+  validateBody(combinedCatalogPublishSchema),
+  asyncHandler(handleCombinedCatalogPublish)
+);
 
-    const sourceShop = await prisma.shop.findUniqueOrThrow({
-      where: { id: sourceShopId },
-      select: { id: true, code: true }
-    });
+// ─── Part Packages ───────────────────────────────────────────────────────────
 
-    const targetShops = await prisma.shop.findMany({
-      where: { id: { in: targetShopIds } },
-      select: { id: true, code: true }
-    });
-    if (targetShops.length !== targetShopIds.length) {
-      throw new HttpError(400, 'One or more target shops were not found.');
+const packageListQuerySchema = z.object({
+  shopId: z.string().uuid()
+});
+
+const packageChangeRequestListQuerySchema = z.object({
+  shopId: z.string().uuid(),
+  status: z.nativeEnum(PartPackageChangeRequestStatus).optional()
+});
+
+const packageCreateSchema = z.object({
+  shopId: z.string().uuid(),
+  code: z.string().trim().min(1).max(40).toUpperCase(),
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(500).optional(),
+  applicableModels: z.array(z.string().min(1)).optional().default([]),
+  isActive: z.boolean().optional().default(true)
+});
+
+const packageUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  description: z.string().trim().max(500).nullable().optional(),
+  applicableModels: z.array(z.string().min(1)).optional(),
+  isActive: z.boolean().optional()
+});
+
+const packageItemAddSchema = z.object({
+  partId: z.string().uuid(),
+  quantity: z.coerce.number().int().min(1),
+  unitPrice: z.coerce.number().nonnegative()
+});
+
+const packageItemUpdateSchema = z
+  .object({
+    quantity: z.coerce.number().int().min(1).optional(),
+    unitPrice: z.coerce.number().nonnegative().optional()
+  })
+  .refine((value) => value.quantity !== undefined || value.unitPrice !== undefined, {
+    message: 'Quantity or unit price is required.'
+  });
+
+const packageChangeItemSchema = z.object({
+  partId: z.string().uuid(),
+  quantity: z.coerce.number().int().min(1),
+  unitPrice: z.coerce.number().nonnegative()
+});
+
+const packageChangePayloadSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(500).nullable().optional(),
+  applicableModels: z.array(z.string().min(1)).optional().default([]),
+  isActive: z.boolean(),
+  items: z.array(packageChangeItemSchema).min(1)
+});
+
+const packageChangeRequestCreateSchema = z.object({
+  actionType: z.nativeEnum(PartPackageChangeActionType),
+  reason: z.string().trim().max(400).optional(),
+  payload: z.unknown().optional()
+});
+
+const packageChangeRequestReviewSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT']),
+  reviewNotes: z.string().trim().max(500).optional()
+});
+
+const is99999PackageCode = (code?: string | null) => (code ?? '').trim().toUpperCase().startsWith('99999');
+
+// Sum of package-defined component costs × quantity.
+// The package item cost is the source of truth and only updates Part Master when unboxing happens.
+const getPackageCostSubtotal = (
+  items: Array<{
+    quantity: number;
+    unitPrice?: Prisma.Decimal | number | string | null;
+  }>
+) =>
+  items.reduce((sum, item) => {
+    const cost = Number(item.unitPrice ?? 0);
+    return sum + cost * Number(item.quantity ?? 0);
+  }, 0);
+
+const assertPackageReadyForStock = (
+  pkg: {
+    code: string;
+    items: Array<unknown>;
+  },
+  action: string
+) => {
+  if (pkg.items.length === 0) {
+    throw new HttpError(400, `Package "${pkg.code}" has no component parts defined. Add items before you ${action}.`);
+  }
+};
+
+// GET /inventory/package-change-requests?shopId=
+inventoryRouter.get(
+  '/package-change-requests',
+  validateQuery(packageChangeRequestListQuerySchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!canAccessPackageRequestDesk(req)) {
+      throw new HttpError(403, 'Inventory or manager access is required.');
     }
-    if (targetShopIds.includes(sourceShopId)) {
-      throw new HttpError(400, 'Source shop cannot also be a target shop.');
-    }
+    const { shopId, status } = req.query as { shopId: string; status?: PartPackageChangeRequestStatus };
+    await assertShopAccess(req, shopId);
 
-    const sourceParts = await prisma.part.findMany({
-      where: { shopId: sourceShopId, isArchived: false },
-      include: { category: { select: { name: true } } },
-      orderBy: { code: 'asc' }
+    const requests = await prisma.partPackageChangeRequest.findMany({
+      where: {
+        shopId,
+        ...(status ? { status } : {})
+      },
+      include: {
+        package: {
+          select: {
+            id: true,
+            code: true,
+            name: true,
+            isActive: true,
+            isArchived: true
+          }
+        },
+        requestedBy: { select: { id: true, fullName: true, username: true } },
+        reviewedBy: { select: { id: true, fullName: true, username: true } }
+      },
+      orderBy: { requestedAt: 'desc' }
     });
 
-    const summary = {
-      totalSourceParts: sourceParts.length,
-      categoriesCreated: 0,
-      partsCreated: 0,
-      partsUpdated: 0,
-      stocksInitialized: 0,
-      targetShops: targetShops.map((s) => s.code)
+    res.json(requests);
+  })
+);
+
+// GET /inventory/packages?shopId=
+inventoryRouter.get(
+  '/packages',
+  validateQuery(packageListQuerySchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { shopId } = req.query as { shopId: string };
+    await assertShopAccess(req, shopId);
+
+    const packages = await prisma.partPackage.findMany({
+      where: { shopId },
+      orderBy: { code: 'asc' },
+      include: {
+        items: {
+          orderBy: { createdAt: 'asc' },
+          include: {
+            part: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+                salePrice: true,
+                purchasePrice: true,
+                applicableModels: true,
+                inventoryStocks: {
+                  where: { shopId },
+                  select: { quantity: true }
+                }
+              }
+            }
+          }
+        },
+        stockEntries: {
+          where: { shopId },
+          select: { id: true, boxedQty: true }
+        }
+      }
+    });
+
+    res.json(packages);
+  })
+);
+
+// POST /inventory/packages
+inventoryRouter.post(
+  '/packages',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(packageCreateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { shopId, code, name, description, applicableModels, isActive } = req.body as {
+      shopId: string;
+      code: string;
+      name: string;
+      description?: string;
+      applicableModels: string[];
+      isActive: boolean;
+    };
+    await assertShopAccess(req, shopId);
+    await assertPackageDefinitionMasterShop(shopId);
+
+    const existing = await prisma.partPackage.findUnique({ where: { shopId_code: { shopId, code } } });
+    if (existing) {
+      throw new HttpError(409, `Package code "${code}" already exists in this shop.`);
+    }
+
+    if (!is99999PackageCode(code)) {
+      throw new HttpError(400, 'Package code must start with 99999.');
+    }
+
+    if (isActive) {
+      throw new HttpError(400, 'Create the package first, add its component parts, then activate it.');
+    }
+
+    const pkg = await prisma.$transaction(async (tx) => {
+      const created = await tx.partPackage.create({
+        data: {
+          shopId,
+          code,
+          name,
+          description,
+          packageCost: 0,
+          applicableModels: normalizeApplicableModels(applicableModels).values,
+          isActive
+        },
+        include: { items: true }
+      });
+
+      await syncPackageDefinitionFromMain(tx, created.id);
+      return created;
+    });
+
+    res.status(201).json(pkg);
+  })
+);
+
+// POST /inventory/packages/:id/change-request
+inventoryRouter.post(
+  '/packages/:id/change-request',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(packageChangeRequestCreateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const pkg = await prisma.partPackage.findUnique({
+      where: { id },
+      include: {
+        stockEntries: {
+          select: { boxedQty: true }
+        }
+      }
+    });
+    if (!pkg) {
+      throw new HttpError(404, 'Package not found.');
+    }
+    await assertShopAccess(req, pkg.shopId);
+    await assertPackageDefinitionMasterShop(pkg.shopId);
+    await assertNoPendingPackageChangeRequest(pkg.id);
+
+    const { actionType, reason } = req.body as {
+      actionType: PartPackageChangeActionType;
+      reason?: string;
+      payload?: unknown;
     };
 
-    for (const targetShopId of targetShopIds) {
-      // Build category name → id map for target shop
-      const existingCats = await prisma.partCategory.findMany({
-        where: { shopId: targetShopId },
-        select: { id: true, name: true }
-      });
-      const catByName = new Map(existingCats.map((c) => [c.name.toLowerCase(), c.id]));
+    let payload: Prisma.InputJsonValue | undefined;
+    if (actionType === PartPackageChangeActionType.UPDATE) {
+      const parsedPayload = packageChangePayloadSchema.parse((req.body as { payload?: unknown }).payload ?? {});
+      const normalized = normalizePackageChangePayload(parsedPayload, pkg.code);
 
-      // Ensure all source categories exist in target shop
-      const uniqueCatNames = [...new Set(sourceParts.map((p) => p.category.name))];
-      for (const catName of uniqueCatNames) {
-        if (!catByName.has(catName.toLowerCase())) {
-          const created = await prisma.partCategory.create({
-            data: { shopId: targetShopId, name: catName }
-          });
-          catByName.set(catName.toLowerCase(), created.id);
-          summary.categoriesCreated++;
-        }
-      }
-
-      // Build code → id map for existing parts in target shop
-      const existingParts = await prisma.part.findMany({
-        where: { shopId: targetShopId },
+      const partIds = normalized.items.map((item) => item.partId);
+      const parts = await prisma.part.findMany({
+        where: {
+          shopId: pkg.shopId,
+          id: { in: partIds }
+        },
         select: { id: true, code: true }
       });
-      const partByCode = new Map(existingParts.map((p) => [p.code.toLowerCase(), p.id]));
 
-      for (const src of sourceParts) {
-        const targetCatId = catByName.get(src.category.name.toLowerCase());
-        if (!targetCatId) continue;
-
-        const existingPartId = partByCode.get(src.code.toLowerCase());
-
-        if (existingPartId) {
-          // Update metadata but never touch quantities
-          await prisma.part.update({
-            where: { id: existingPartId },
-            data: {
-              name: src.name,
-              categoryId: targetCatId,
-              purchasePrice: src.purchasePrice,
-              salePrice: src.salePrice,
-              wholesalePrice: src.wholesalePrice,
-              applicableModels: src.applicableModels,
-              warrantyApplicable: src.warrantyApplicable,
-              warrantyMonths: src.warrantyMonths,
-              reorderLevel: src.reorderLevel
-            }
-          });
-          // Initialise stock record if missing (e.g. after first sync)
-          await prisma.inventoryStock.upsert({
-            where: { shopId_partId: { shopId: targetShopId, partId: existingPartId } },
-            update: {},
-            create: { shopId: targetShopId, partId: existingPartId, quantity: 0, reserved: 0 }
-          });
-          summary.partsUpdated++;
-        } else {
-          // Create the part record in the target shop
-          const created = await prisma.part.create({
-            data: {
-              shopId: targetShopId,
-              categoryId: targetCatId,
-              code: src.code,
-              name: src.name,
-              description: src.description,
-              purchasePrice: src.purchasePrice,
-              salePrice: src.salePrice,
-              wholesalePrice: src.wholesalePrice,
-              applicableModels: src.applicableModels,
-              warrantyApplicable: src.warrantyApplicable,
-              warrantyMonths: Math.max(src.warrantyMonths, MIN_PART_WARRANTY_MONTHS),
-              reorderLevel: src.reorderLevel,
-              isOnline: false
-            }
-          });
-          await prisma.inventoryStock.create({
-            data: { shopId: targetShopId, partId: created.id, quantity: 0, reserved: 0 }
-          });
-          summary.partsCreated++;
-          summary.stocksInitialized++;
-        }
+      if (parts.length !== partIds.length) {
+        throw new HttpError(400, 'One or more package parts no longer exist in this shop.');
       }
+
+      const invalidPackagePart = parts.find((part) => is99999PackageCode(part.code));
+      if (invalidPackagePart) {
+        throw new HttpError(400, 'A 99999 package part cannot be added inside another package.');
+      }
+
+      payload = normalized as Prisma.InputJsonValue;
+    } else if (actionType === PartPackageChangeActionType.ARCHIVE) {
+      if (pkg.isArchived) {
+        throw new HttpError(409, 'This package is already archived.');
+      }
+    } else if (actionType === PartPackageChangeActionType.DELETE) {
+      // no extra validation here; review step decides archive vs delete if stock exists
     }
 
-    await audit(prisma, {
-      shopId: sourceShopId,
-      userId: req.user?.id,
-      action: 'CREATE',
-      entity: 'Part',
-      entityId: sourceShopId,
-      details: {
-        operation: 'CATALOG_SYNC',
-        sourceShop: sourceShop.code,
-        ...summary
+    const created = await prisma.$transaction(async (tx) => {
+      const requestNo = await generatePackageChangeRequestNo(tx);
+      return tx.partPackageChangeRequest.create({
+        data: {
+          shopId: pkg.shopId,
+          packageId: pkg.id,
+          requestNo,
+          packageCode: pkg.code,
+          packageName: pkg.name,
+          actionType,
+          reason: reason?.trim() || null,
+          payload,
+          requestedById: req.user?.id
+        },
+        include: {
+          package: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              isActive: true,
+              isArchived: true
+            }
+          },
+          requestedBy: { select: { id: true, fullName: true, username: true } },
+          reviewedBy: { select: { id: true, fullName: true, username: true } }
+        }
+      });
+    });
+
+    res.status(201).json(created);
+  })
+);
+
+// PUT /inventory/packages/:id
+inventoryRouter.put(
+  '/packages/:id',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(packageUpdateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const pkg = await prisma.partPackage.findUnique({
+      where: { id },
+      include: {
+        stockEntries: { select: { boxedQty: true } },
+        items: {
+          include: {
+            part: {
+              select: {
+                salePrice: true
+              }
+            }
+          }
+        }
+      }
+    });
+    if (!pkg) {
+      throw new HttpError(404, 'Package not found.');
+    }
+    await assertShopAccess(req, pkg.shopId);
+    await assertPackageDefinitionMasterShop(pkg.shopId);
+    await assertNoPendingPackageChangeRequest(pkg.id);
+    if (packageRequiresApproval(pkg)) {
+      throw new HttpError(409, 'This package is now controlled by approval workflow. Submit a package change request instead.');
+    }
+
+    const { name, description, applicableModels, isActive } = req.body as {
+      name?: string;
+      description?: string | null;
+      applicableModels?: string[];
+      isActive?: boolean;
+    };
+
+    const updated = await prisma.$transaction(async (tx) => {
+      await tx.partPackage.update({
+        where: { id },
+        data: {
+          ...(name !== undefined && { name }),
+          ...(description !== undefined && { description }),
+          ...(applicableModels !== undefined && { applicableModels: normalizeApplicableModels(applicableModels).values }),
+          ...(isActive !== undefined && { isActive })
+        }
+      });
+      await recalculatePackageCost(tx, id);
+      await syncPackageDefinitionFromMain(tx, id);
+      return tx.partPackage.findUniqueOrThrow({
+        where: { id },
+        include: {
+          items: {
+            include: {
+              part: {
+                select: {
+                  id: true,
+                  code: true,
+                  name: true,
+                  salePrice: true,
+                  purchasePrice: true,
+                  applicableModels: true
+                }
+              }
+            }
+          }
+        }
+      });
+    });
+
+    res.json(updated);
+  })
+);
+
+// DELETE /inventory/packages/:id
+inventoryRouter.delete(
+  '/packages/:id',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const pkg = await prisma.partPackage.findUnique({ where: { id }, include: { stockEntries: { select: { boxedQty: true } } } });
+    if (!pkg) {
+      throw new HttpError(404, 'Package not found.');
+    }
+    await assertShopAccess(req, pkg.shopId);
+    await assertPackageDefinitionMasterShop(pkg.shopId);
+    await assertNoPendingPackageChangeRequest(pkg.id);
+    if (packageRequiresApproval(pkg)) {
+      throw new HttpError(409, 'This package is now controlled by approval workflow. Submit an archive or delete request instead.');
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.partPackage.delete({ where: { id } });
+      await deleteSyncedPackageDefinitionsFromMain(tx, {
+        sourceShopId: pkg.shopId,
+        packageCode: pkg.code
+      });
+    });
+    res.json({ success: true });
+  })
+);
+
+// PATCH /inventory/package-change-requests/:id/review
+inventoryRouter.patch(
+  '/package-change-requests/:id/review',
+  validateBody(packageChangeRequestReviewSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    if (!isPackageApprover(req)) {
+      throw new HttpError(403, 'Admin or manager approval is required.');
+    }
+
+    const request = await prisma.partPackageChangeRequest.findUnique({
+      where: { id: req.params.id },
+      include: {
+        package: {
+          include: {
+            stockEntries: { select: { boxedQty: true } }
+          }
+        }
+      }
+    });
+    if (!request) {
+      throw new HttpError(404, 'Package change request not found.');
+    }
+    await assertShopAccess(req, request.shopId);
+    await assertPackageDefinitionMasterShop(request.shopId);
+
+    if (request.status !== PartPackageChangeRequestStatus.REQUESTED) {
+      throw new HttpError(409, 'This package change request has already been reviewed.');
+    }
+
+    const reviewed = await prisma.$transaction(async (tx) => {
+      if (req.body.decision === 'REJECT') {
+        return tx.partPackageChangeRequest.update({
+          where: { id: request.id },
+          data: {
+            status: PartPackageChangeRequestStatus.REJECTED,
+            reviewNotes: req.body.reviewNotes?.trim() || null,
+            reviewedById: req.user?.id,
+            reviewedAt: new Date()
+          },
+          include: {
+            package: { select: { id: true, code: true, name: true, isActive: true, isArchived: true } },
+            requestedBy: { select: { id: true, fullName: true, username: true } },
+            reviewedBy: { select: { id: true, fullName: true, username: true } }
+          }
+        });
+      }
+
+      let resultAction: PartPackageChangeResultAction | null = null;
+
+      if (request.actionType === PartPackageChangeActionType.UPDATE) {
+        const payload = packageChangePayloadSchema.parse(request.payload ?? {});
+        const normalized = normalizePackageChangePayload(payload, request.packageCode);
+
+        if (!request.package) {
+          throw new HttpError(404, 'Package no longer exists.');
+        }
+
+        const partIds = normalized.items.map((item) => item.partId);
+        const parts = await tx.part.findMany({
+          where: { shopId: request.shopId, id: { in: partIds } },
+          select: { id: true, code: true }
+        });
+        if (parts.length !== partIds.length) {
+          throw new HttpError(400, 'One or more package parts no longer exist in this shop.');
+        }
+        const invalidPackagePart = parts.find((part) => is99999PackageCode(part.code));
+        if (invalidPackagePart) {
+          throw new HttpError(400, 'A 99999 package part cannot be added inside another package.');
+        }
+
+        await tx.partPackage.update({
+          where: { id: request.package.id },
+          data: {
+            name: normalized.name,
+            description: normalized.description,
+            packageCost: normalized.packageCost,
+            applicableModels: normalized.applicableModels,
+            isActive: normalized.isActive
+          }
+        });
+        await tx.partPackageItem.deleteMany({ where: { packageId: request.package.id } });
+        await tx.partPackageItem.createMany({
+          data: normalized.items.map((item) => ({
+            packageId: request.package!.id,
+            partId: item.partId,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice
+          }))
+        });
+        await syncPackageDefinitionFromMain(tx, request.package.id);
+        resultAction = PartPackageChangeResultAction.UPDATED;
+      } else if (request.actionType === PartPackageChangeActionType.ARCHIVE) {
+        if (!request.package) {
+          throw new HttpError(404, 'Package no longer exists.');
+        }
+
+        await tx.partPackage.update({
+          where: { id: request.package.id },
+          data: {
+            isArchived: true,
+            archivedAt: new Date(),
+            isActive: false
+          }
+        });
+        await syncPackageDefinitionFromMain(tx, request.package.id);
+        resultAction = PartPackageChangeResultAction.ARCHIVED;
+      } else if (request.actionType === PartPackageChangeActionType.DELETE) {
+        if (!request.package) {
+          resultAction = PartPackageChangeResultAction.DELETED;
+        } else {
+          const boxedQty = request.package.stockEntries.reduce((sum, row) => sum + Number(row.boxedQty ?? 0), 0);
+          if (boxedQty > 0) {
+            await tx.partPackage.update({
+              where: { id: request.package.id },
+              data: {
+                isArchived: true,
+                archivedAt: new Date(),
+                isActive: false
+              }
+            });
+            await syncPackageDefinitionFromMain(tx, request.package.id);
+            resultAction = PartPackageChangeResultAction.ARCHIVED;
+          } else {
+            await tx.partPackage.delete({ where: { id: request.package.id } });
+            await deleteSyncedPackageDefinitionsFromMain(tx, {
+              sourceShopId: request.shopId,
+              packageCode: request.package.code
+            });
+            resultAction = PartPackageChangeResultAction.DELETED;
+          }
+        }
+      }
+
+      return tx.partPackageChangeRequest.update({
+        where: { id: request.id },
+        data: {
+          status: PartPackageChangeRequestStatus.APPROVED,
+          resultAction,
+          reviewNotes: req.body.reviewNotes?.trim() || null,
+          reviewedById: req.user?.id,
+          reviewedAt: new Date(),
+          appliedAt: new Date()
+        },
+        include: {
+          package: { select: { id: true, code: true, name: true, isActive: true, isArchived: true } },
+          requestedBy: { select: { id: true, fullName: true, username: true } },
+          reviewedBy: { select: { id: true, fullName: true, username: true } }
+        }
+      });
+    });
+
+    res.json(reviewed);
+  })
+);
+
+// POST /inventory/packages/:id/items
+inventoryRouter.post(
+  '/packages/:id/items',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(packageItemAddSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { partId, quantity, unitPrice } = req.body as { partId: string; quantity: number; unitPrice: number };
+
+    const pkg = await prisma.partPackage.findUnique({ where: { id } });
+    if (!pkg) {
+      throw new HttpError(404, 'Package not found.');
+    }
+    await assertShopAccess(req, pkg.shopId);
+    await assertPackageDefinitionMasterShop(pkg.shopId);
+    await assertNoPendingPackageChangeRequest(pkg.id);
+    const packageState = await prisma.partPackage.findUnique({
+      where: { id },
+      include: { stockEntries: { select: { boxedQty: true } } }
+    });
+    if (packageState && packageRequiresApproval(packageState)) {
+      throw new HttpError(409, 'This package is now controlled by approval workflow. Submit a package change request instead.');
+    }
+
+    const part = await prisma.part.findFirst({ where: { id: partId, shopId: pkg.shopId } });
+    if (!part) {
+      throw new HttpError(404, 'Part not found in this shop.');
+    }
+
+    if (is99999PackageCode(part.code)) {
+      throw new HttpError(400, 'A 99999 package part cannot be added as a component inside another package.');
+    }
+
+    const existing = await prisma.partPackageItem.findUnique({ where: { packageId_partId: { packageId: id, partId } } });
+    if (existing) {
+      throw new HttpError(409, `Part "${part.code}" is already in this package. Update the existing quantity instead.`);
+    }
+
+    const item = await prisma.$transaction(async (tx) => {
+      const created = await tx.partPackageItem.create({
+        data: { packageId: id, partId, quantity, unitPrice },
+        include: {
+          part: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              salePrice: true,
+              purchasePrice: true,
+              applicableModels: true
+            }
+          }
+        }
+      });
+      await recalculatePackageCost(tx, id);
+      await syncPackageDefinitionFromMain(tx, id);
+      return created;
+    });
+
+    res.status(201).json(item);
+  })
+);
+
+// PATCH /inventory/packages/:id/items/:itemId
+inventoryRouter.patch(
+  '/packages/:id/items/:itemId',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(packageItemUpdateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id, itemId } = req.params;
+    const { quantity, unitPrice } = req.body as { quantity?: number; unitPrice?: number };
+
+    const item = await prisma.partPackageItem.findFirst({ where: { id: itemId, packageId: id } });
+    if (!item) {
+      throw new HttpError(404, 'Package item not found.');
+    }
+
+    const pkg = await prisma.partPackage.findUnique({ where: { id }, select: { shopId: true } });
+    if (pkg) {
+      await assertShopAccess(req, pkg.shopId);
+      await assertPackageDefinitionMasterShop(pkg.shopId);
+      await assertNoPendingPackageChangeRequest(id);
+    }
+    const packageState = await prisma.partPackage.findUnique({
+      where: { id },
+      include: { stockEntries: { select: { boxedQty: true } } }
+    });
+    if (packageState && packageRequiresApproval(packageState)) {
+      throw new HttpError(409, 'This package is now controlled by approval workflow. Submit a package change request instead.');
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const next = await tx.partPackageItem.update({
+        where: { id: itemId },
+        data: {
+          ...(quantity !== undefined && { quantity }),
+          ...(unitPrice !== undefined && { unitPrice })
+        },
+        include: {
+          part: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              salePrice: true,
+              purchasePrice: true,
+              applicableModels: true
+            }
+          }
+        }
+      });
+      await recalculatePackageCost(tx, id);
+      await syncPackageDefinitionFromMain(tx, id);
+      return next;
+    });
+
+    res.json(updated);
+  })
+);
+
+// DELETE /inventory/packages/:id/items/:itemId
+inventoryRouter.delete(
+  '/packages/:id/items/:itemId',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id, itemId } = req.params;
+
+    const item = await prisma.partPackageItem.findFirst({ where: { id: itemId, packageId: id } });
+    if (!item) {
+      throw new HttpError(404, 'Package item not found.');
+    }
+
+    const pkg = await prisma.partPackage.findUnique({ where: { id }, select: { shopId: true } });
+    if (pkg) {
+      await assertShopAccess(req, pkg.shopId);
+      await assertPackageDefinitionMasterShop(pkg.shopId);
+      await assertNoPendingPackageChangeRequest(id);
+    }
+    const packageState = await prisma.partPackage.findUnique({
+      where: { id },
+      include: { stockEntries: { select: { boxedQty: true } } }
+    });
+    if (packageState && packageRequiresApproval(packageState)) {
+      throw new HttpError(409, 'This package is now controlled by approval workflow. Submit a package change request instead.');
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await tx.partPackageItem.delete({ where: { id: itemId } });
+      await recalculatePackageCost(tx, id);
+      await syncPackageDefinitionFromMain(tx, id);
+    });
+    res.json({ success: true });
+  })
+);
+
+// POST /inventory/packages/:id/sync-prices — intentionally disabled because package component cost
+// is defined inside the package and only becomes Part Master cost when unboxing happens.
+inventoryRouter.post(
+  '/packages/:id/sync-prices',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const pkg = await prisma.partPackage.findUnique({ where: { id }, select: { shopId: true } });
+    if (!pkg) throw new HttpError(404, 'Package not found.');
+    await assertShopAccess(req, pkg.shopId);
+    throw new HttpError(
+      400,
+      'Package component cost is controlled inside the package definition. Part Master cost updates only when the package is unboxed.'
+    );
+  })
+);
+
+// POST /inventory/packages/:id/receive  — add boxed stock
+inventoryRouter.post(
+  '/packages/:id/receive',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(z.object({ quantity: z.coerce.number().int().min(1), notes: z.string().trim().max(300).optional() })),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { quantity, notes } = req.body as { quantity: number; notes?: string };
+
+    const pkg = await prisma.partPackage.findUnique({
+      where: { id },
+      include: {
+        items: {
+          include: {
+            part: { select: { id: true } }
+          }
+        }
+      }
+    });
+    if (!pkg) throw new HttpError(404, 'Package not found.');
+    await assertShopAccess(req, pkg.shopId);
+    assertPackageReadyForStock(pkg, 'receive boxed stock');
+
+    const stockEntry = await prisma.partPackageStock.upsert({
+      where: { shopId_packageId: { shopId: pkg.shopId, packageId: id } },
+      update: { boxedQty: { increment: quantity } },
+      create: { shopId: pkg.shopId, packageId: id, boxedQty: quantity }
+    });
+
+    res.json({ boxedQty: stockEntry.boxedQty, notes });
+  })
+);
+
+// POST /inventory/packages/:id/unbox  — convert boxed packages into loose inventory parts
+inventoryRouter.post(
+  '/packages/:id/unbox',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  validateBody(z.object({ quantity: z.coerce.number().int().min(1), notes: z.string().trim().max(300).optional() })),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+    const { quantity, notes } = req.body as { quantity: number; notes?: string };
+
+    const pkg = await prisma.partPackage.findUnique({
+      where: { id },
+      include: {
+        items: {
+          include: { part: { select: { id: true, code: true, name: true, purchasePrice: true } } }
+        },
+        stockEntries: { where: { shopId: { not: undefined } } }
+      }
+    });
+    if (!pkg) throw new HttpError(404, 'Package not found.');
+    await assertShopAccess(req, pkg.shopId);
+    assertPackageReadyForStock(pkg, 'unbox this package');
+
+    const stockEntry = await prisma.partPackageStock.findUnique({
+      where: { shopId_packageId: { shopId: pkg.shopId, packageId: id } }
+    });
+    const currentBoxed = stockEntry?.boxedQty ?? 0;
+    if (currentBoxed < quantity) {
+      throw new HttpError(400, `Not enough boxed stock. Available: ${currentBoxed}, requested: ${quantity}.`);
+    }
+
+    const unboxedResults: Array<{ partId: string; partCode: string; partName: string; addedQty: number; unitCost: number }> = [];
+    const unboxEventId = randomUUID();
+    const unboxedAt = new Date();
+
+    await prisma.$transaction(async (tx) => {
+      // Decrease boxed count
+      await tx.partPackageStock.update({
+        where: { shopId_packageId: { shopId: pkg.shopId, packageId: id } },
+        data: { boxedQty: { decrement: quantity } }
+      });
+
+      for (const item of pkg.items) {
+        const addedQty = item.quantity * quantity;
+        const unitCost = Number(item.unitPrice ?? 0);
+
+        // Upsert loose inventory stock
+        const existingStock = await tx.inventoryStock.findUnique({
+          where: { shopId_partId: { shopId: pkg.shopId, partId: item.partId } }
+        });
+
+        if (existingStock) {
+          await tx.inventoryStock.update({
+            where: { shopId_partId: { shopId: pkg.shopId, partId: item.partId } },
+            data: { quantity: { increment: addedQty } }
+          });
+        } else {
+          await tx.inventoryStock.create({
+            data: { shopId: pkg.shopId, partId: item.partId, quantity: addedQty }
+          });
+        }
+
+        // Package-defined component cost becomes the live Part Master cost only when unboxed.
+        await tx.part.update({
+          where: { id: item.partId },
+          data: { purchasePrice: unitCost }
+        });
+
+        // Create inventory transaction — referenceId groups all items in this unbox event
+        await tx.inventoryTransaction.create({
+          data: {
+            shopId: pkg.shopId,
+            partId: item.partId,
+            txnType: InventoryTxnType.ADJUSTMENT_IN,
+            quantity: addedQty,
+            referenceType: 'PACKAGE_UNBOX',
+            referenceId: unboxEventId,
+            notes: `Unboxed ${quantity} × ${pkg.code} (${pkg.name})${notes ? ` — ${notes}` : ''}`,
+            createdById: req.user?.id
+          }
+        });
+
+        // Create cost batch at purchase price so FIFO costing is tracked correctly
+        await createIncomingCostBatch(tx, {
+          shopId: pkg.shopId,
+          partId: item.partId,
+          quantity: addedQty,
+          unitCost
+        });
+
+        unboxedResults.push({
+          partId: item.partId,
+          partCode: item.part.code,
+          partName: item.part.name,
+          addedQty,
+          unitCost
+        });
       }
     });
 
-    res.json(summary);
+    res.json({
+      packageCode: pkg.code,
+      packageName: pkg.name,
+      unboxedPackages: quantity,
+      remainingBoxed: currentBoxed - quantity,
+      addedToInventory: unboxedResults,
+      eventId: unboxEventId,
+      unboxedAt: unboxedAt.toISOString(),
+      operator: req.user ? (req.user.fullName ?? req.user.username ?? null) : null,
+      notes: notes ?? null
+    });
+  })
+);
+
+// GET /inventory/packages/:id/unbox-history — list all unbox events for this package
+inventoryRouter.get(
+  '/packages/:id/unbox-history',
+  requirePermission(PERMISSIONS.INVENTORY_MANAGE),
+  asyncHandler(async (req: Request, res: Response) => {
+    const { id } = req.params;
+
+    const pkg = await prisma.partPackage.findUnique({ where: { id }, select: { id: true, shopId: true, code: true, name: true } });
+    if (!pkg) throw new HttpError(404, 'Package not found.');
+    await assertShopAccess(req, pkg.shopId);
+
+    // All unbox transactions for this package, identified by notes containing package code
+    const txns = await prisma.inventoryTransaction.findMany({
+      where: {
+        shopId: pkg.shopId,
+        referenceType: 'PACKAGE_UNBOX',
+        notes: { contains: `× ${pkg.code}` }
+      },
+      include: {
+        part: { select: { id: true, code: true, name: true } },
+        createdBy: { select: { id: true, fullName: true, username: true } }
+      },
+      orderBy: { createdAt: 'desc' }
+    });
+
+    // Group by referenceId (= one unbox event). Fall back to txn.id for legacy records without referenceId.
+    const eventMap = new Map<
+      string,
+      {
+        eventId: string;
+        unboxedQty: number;
+        createdAt: string;
+        operator: string | null;
+        notes: string | null;
+        items: Array<{ partId: string; partCode: string; partName: string; addedQty: number }>;
+      }
+    >();
+
+    for (const txn of txns) {
+      const eventId = txn.referenceId ?? txn.id;
+      if (!eventMap.has(eventId)) {
+        const match = txn.notes?.match(/^Unboxed (\d+) ×/);
+        const unboxedQty = match ? Number(match[1]) : 1;
+        const operatorName = txn.createdBy ? (txn.createdBy.fullName ?? txn.createdBy.username ?? null) : null;
+        const notesText = txn.notes?.replace(/^Unboxed \d+ × [^\s]+ \([^)]+\)/, '').replace(/^ — /, '').trim() || null;
+        eventMap.set(eventId, {
+          eventId,
+          unboxedQty,
+          createdAt: txn.createdAt.toISOString(),
+          operator: operatorName,
+          notes: notesText,
+          items: []
+        });
+      }
+      const event = eventMap.get(eventId)!;
+      event.items.push({
+        partId: txn.partId,
+        partCode: txn.part?.code ?? '',
+        partName: txn.part?.name ?? '',
+        addedQty: txn.quantity
+      });
+    }
+
+    res.json(Array.from(eventMap.values()));
   })
 );
