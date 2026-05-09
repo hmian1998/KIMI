@@ -1,0 +1,200 @@
+html,
+body {
+  margin: 0;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  background: #f6f8fb;
+  overscroll-behavior-x: none;
+}
+
+#root {
+  overscroll-behavior-x: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+@keyframes serviceAssignedPulse {
+  0% {
+    transform: translateY(6px) scale(0.97);
+    box-shadow: 0 0 0 0 rgba(22, 119, 255, 0.5);
+  }
+  45% {
+    transform: translateY(-2px) scale(1.01);
+    box-shadow: 0 0 0 10px rgba(22, 119, 255, 0);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    box-shadow: 0 0 0 0 rgba(22, 119, 255, 0);
+  }
+}
+
+@keyframes serviceInspectionPulse {
+  0% {
+    transform: translateX(8px) scale(0.98);
+    box-shadow: 0 0 0 0 rgba(56, 158, 13, 0.45);
+  }
+  45% {
+    transform: translateX(-2px) scale(1.01);
+    box-shadow: 0 0 0 10px rgba(56, 158, 13, 0);
+  }
+  100% {
+    transform: translateX(0) scale(1);
+    box-shadow: 0 0 0 0 rgba(56, 158, 13, 0);
+  }
+}
+
+.service-motion-assigned {
+  animation: serviceAssignedPulse 0.95s ease-out 2;
+  border-color: #1677ff !important;
+}
+
+.service-motion-inspection {
+  animation: serviceInspectionPulse 0.95s ease-out 2;
+  border-color: #389e0d !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .service-motion-assigned,
+  .service-motion-inspection {
+    animation: none;
+  }
+}
+
+.ant-table-tbody > tr.search-highlight-row > td {
+  background: linear-gradient(135deg, rgba(239, 246, 255, 0.92) 0%, rgba(224, 242, 254, 0.92) 100%) !important;
+}
+
+.ant-table-tbody > tr.search-highlight-row > td:first-child {
+  box-shadow: inset 4px 0 0 #1677ff;
+}
+
+.ant-table-tbody > tr.search-highlight-row:hover > td {
+  background: linear-gradient(135deg, rgba(230, 244, 255, 0.96) 0%, rgba(216, 240, 253, 0.96) 100%) !important;
+}
+
+:root {
+  --erp-form-modal-max-width: 1380px;
+  --erp-form-modal-desktop-gutter: 64px;
+  --erp-form-modal-mobile-gutter: 24px;
+  --erp-form-modal-column-gap: 18px;
+}
+
+.ant-modal.erp-form-modal,
+.ant-modal:has(.ant-form),
+.ant-modal:has(.ant-input),
+.ant-modal:has(.ant-select),
+.ant-modal:has(.ant-input-number),
+.ant-modal:has(.ant-picker),
+.ant-modal:has(textarea) {
+  max-width: calc(100vw - var(--erp-form-modal-mobile-gutter)) !important;
+}
+
+.ant-modal.erp-form-modal .ant-modal-body,
+.ant-modal:has(.ant-form) .ant-modal-body,
+.ant-modal:has(.ant-input) .ant-modal-body,
+.ant-modal:has(.ant-select) .ant-modal-body,
+.ant-modal:has(.ant-input-number) .ant-modal-body,
+.ant-modal:has(.ant-picker) .ant-modal-body,
+.ant-modal:has(textarea) .ant-modal-body {
+  max-height: calc(100vh - 180px);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  column-gap: var(--erp-form-modal-column-gap);
+  align-items: start;
+}
+
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > *,
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > * {
+  min-width: 0;
+}
+
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > :not(.ant-form-item),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > :not(.ant-form-item) {
+  grid-column: 1 / -1;
+}
+
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > .ant-form-item:has(textarea),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-select-multiple),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-picker-range),
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > .ant-form-item:has(.ant-checkbox-group) {
+  grid-column: 1 / -1;
+}
+
+.ant-modal.erp-form-modal .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline) > .ant-btn-block,
+.ant-modal:has(textarea) .ant-form:not(.ant-form-inline) > .ant-btn-block {
+  grid-column: 1 / -1;
+}
+
+@media (min-width: 992px) {
+  .ant-modal.erp-form-modal,
+  .ant-modal:has(.ant-form),
+  .ant-modal:has(.ant-input),
+  .ant-modal:has(.ant-select),
+  .ant-modal:has(.ant-input-number),
+  .ant-modal:has(.ant-picker),
+  .ant-modal:has(textarea) {
+    width: min(var(--erp-form-modal-max-width), calc(100vw - var(--erp-form-modal-desktop-gutter))) !important;
+    max-width: calc(100vw - var(--erp-form-modal-desktop-gutter)) !important;
+  }
+
+  .ant-modal.erp-form-modal .ant-form:not(.ant-form-inline),
+  .ant-modal:has(.ant-form) .ant-form:not(.ant-form-inline),
+  .ant-modal:has(.ant-input) .ant-form:not(.ant-form-inline),
+  .ant-modal:has(.ant-select) .ant-form:not(.ant-form-inline),
+  .ant-modal:has(.ant-input-number) .ant-form:not(.ant-form-inline),
+  .ant-modal:has(.ant-picker) .ant-form:not(.ant-form-inline),
+  .ant-modal:has(textarea) .ant-form:not(.ant-form-inline) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

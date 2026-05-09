@@ -1,0 +1,72 @@
+.shop-setup-modal .ant-modal-content {
+  border-radius: 24px;
+}
+
+.shop-setup-modal .ant-modal-header {
+  border-bottom-color: #e7edf6;
+}
+
+.shop-setup-modal .ant-modal-title {
+  font-size: 22px;
+  font-weight: 700;
+  color: #13253d;
+}
+
+.shop-setup-form {
+  display: block !important;
+}
+
+.shop-setup-layout {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+
+.shop-setup-column {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+}
+
+.shop-setup-panel {
+  border-radius: 18px;
+  border-color: #e6edf7;
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.05);
+}
+
+.shop-setup-panel .ant-card-head {
+  border-bottom-color: #edf2f8;
+}
+
+.shop-setup-panel .ant-card-head-title {
+  font-weight: 700;
+  color: #15304b;
+}
+
+.shop-setup-submit {
+  margin-top: 18px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+@media (max-width: 1200px) {
+  .shop-setup-layout {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .shop-setup-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .shop-setup-submit {
+    justify-content: stretch;
+  }
+
+  .shop-setup-submit .ant-btn {
+    width: 100%;
+  }
+}
